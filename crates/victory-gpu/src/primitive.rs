@@ -18,6 +18,13 @@
 //! direct, indexed and indirect draws alike. This expansion is what is
 //! left for a pipeline that could not get that stage.
 
+#[derive(Clone, Copy)]
+struct ResolvedElement {
+    offset: usize,
+    count: usize,
+    kind: Kind,
+}
+
 /// Expands `rects` rectangles of `stride`-byte vertices from `src` into six
 /// vertices each in `dst`: `(v0, v1, v2)` and `(v0, v2, v3)`, so both
 /// triangles turn the same way. `elements` are (byte offset, format).
@@ -25,30 +32,68 @@ pub(crate) fn expand_rects(
     src: &[u8],
     dst: &mut [u8],
     stride: usize,
-    elements: impl Iterator<Item = (u32, u32)> + Clone,
+    elements: impl Iterator<Item = (u32, u32)>,
 ) {
+    let resolved: smallvec::SmallVec<[ResolvedElement; 16]> = elements
+        .filter_map(|(offset, format)| {
+            let at = offset as usize;
+            let (n, kind) = components(format)?;
+            let inside = stride.saturating_sub(at) / kind.bytes();
+            let count = n.min(inside);
+            (count > 0).then_some(ResolvedElement { offset: at, count, kind })
+        })
+        .collect();
+
     for (rect, out) in src
         .chunks_exact(3 * stride)
         .zip(dst.chunks_exact_mut(6 * stride))
     {
-        let v = |i: usize| &rect[i * stride..(i + 1) * stride];
-        for (slot, i) in [0, 1, 2, 0, 2].into_iter().enumerate() {
-            out[slot * stride..(slot + 1) * stride].copy_from_slice(v(i));
-        }
+        let v0 = &rect[..stride];
+        let v1 = &rect[stride..2 * stride];
+        let v2 = &rect[2 * stride..];
+        out[..3 * stride].copy_from_slice(rect);
+        out[3 * stride..4 * stride].copy_from_slice(v0);
+        out[4 * stride..5 * stride].copy_from_slice(v2);
         let fourth = &mut out[5 * stride..];
-        fourth.copy_from_slice(v(0));
-        for (offset, format) in elements.clone() {
-            let at = offset as usize;
-            let Some((n, kind)) = components(format) else {
-                continue;
-            };
-            // Only the components inside the vertex: the rest belong to the
-            // next one.
-            let inside = stride.saturating_sub(at) / kind.bytes();
-            for c in 0..n.min(inside) {
-                let get = |i: usize| kind.read(&v(i)[at..], c);
-                let value = get(0) + get(2) - get(1);
-                kind.write(&mut fourth[at..], c, value);
+        fourth.copy_from_slice(v0);
+        for elem in &resolved {
+            let at = elem.offset;
+            match elem.kind {
+                Kind::F32 => {
+                    for c in 0..elem.count {
+                        let o = at + c * 4;
+                        let a = f32::from_le_bytes(v0[o..o + 4].try_into().unwrap());
+                        let b = f32::from_le_bytes(v1[o..o + 4].try_into().unwrap());
+                        let d = f32::from_le_bytes(v2[o..o + 4].try_into().unwrap());
+                        fourth[o..o + 4].copy_from_slice(&(a + d - b).to_le_bytes());
+                    }
+                }
+                Kind::F16 => {
+                    for c in 0..elem.count {
+                        let o = at + c * 2;
+                        let a = half_to_f32(u16::from_le_bytes([v0[o], v0[o + 1]]));
+                        let b = half_to_f32(u16::from_le_bytes([v1[o], v1[o + 1]]));
+                        let d = half_to_f32(u16::from_le_bytes([v2[o], v2[o + 1]]));
+                        fourth[o..o + 2].copy_from_slice(&f32_to_half(a + d - b).to_le_bytes());
+                    }
+                }
+                Kind::Unorm16 => {
+                    for c in 0..elem.count {
+                        let o = at + c * 2;
+                        let a = i32::from(u16::from_le_bytes([v0[o], v0[o + 1]]));
+                        let b = i32::from(u16::from_le_bytes([v1[o], v1[o + 1]]));
+                        let d = i32::from(u16::from_le_bytes([v2[o], v2[o + 1]]));
+                        fourth[o..o + 2]
+                            .copy_from_slice(&((a + d - b).clamp(0, 65535) as u16).to_le_bytes());
+                    }
+                }
+                Kind::Unorm8 => {
+                    for c in 0..elem.count {
+                        let o = at + c;
+                        fourth[o] = (i32::from(v0[o]) + i32::from(v2[o]) - i32::from(v1[o]))
+                            .clamp(0, 255) as u8;
+                    }
+                }
             }
         }
     }
@@ -87,32 +132,10 @@ impl Kind {
             Kind::Unorm8 => 1,
         }
     }
-
-    fn read(self, at: &[u8], c: usize) -> f32 {
-        let b = &at[c * self.bytes()..];
-        match self {
-            Kind::F32 => f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-            Kind::F16 => half_to_f32(u16::from_le_bytes([b[0], b[1]])),
-            Kind::Unorm16 => f32::from(u16::from_le_bytes([b[0], b[1]])) / 65535.0,
-            Kind::Unorm8 => f32::from(b[0]) / 255.0,
-        }
-    }
-
-    fn write(self, at: &mut [u8], c: usize, v: f32) {
-        let n = self.bytes();
-        let b = &mut at[c * n..(c + 1) * n];
-        match self {
-            Kind::F32 => b.copy_from_slice(&v.to_le_bytes()),
-            Kind::F16 => b.copy_from_slice(&f32_to_half(v).to_le_bytes()),
-            Kind::Unorm16 => {
-                b.copy_from_slice(&((v.clamp(0.0, 1.0) * 65535.0).round() as u16).to_le_bytes())
-            }
-            Kind::Unorm8 => b[0] = (v.clamp(0.0, 1.0) * 255.0).round() as u8,
-        }
-    }
 }
 
 pub(crate) fn half_to_f32(h: u16) -> f32 {
+    const HALF_SUBNORMAL_SCALE: f32 = f32::from_bits(0x3380_0000); // 2^-24
     let sign = u32::from(h >> 15) << 31;
     let exp = u32::from((h >> 10) & 0x1f);
     let man = u32::from(h & 0x3ff);
@@ -120,7 +143,7 @@ pub(crate) fn half_to_f32(h: u16) -> f32 {
         (0, 0) => sign,
         // Subnormal: scale the mantissa.
         (0, m) => {
-            let v = m as f32 * 2f32.powi(-24);
+            let v = m as f32 * HALF_SUBNORMAL_SCALE;
             return if sign != 0 { -v } else { v };
         }
         (31, m) => sign | 0x7f80_0000 | m << 13,

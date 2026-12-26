@@ -91,169 +91,196 @@ impl ClassBounds {
     };
 }
 
-/// Final ranges by start (they never overlap), paired with per-class live
-/// `[min, max)` bounds maintained in O(1) amortized.
-struct FinalsTable {
+/// One class's final ranges by start (they never overlap), paired with its
+/// live `[min, max)` bounds maintained in O(1) amortized.
+struct ClassTable {
     map: BTreeMap<usize, Arc<Final>>,
-    classes: [ClassBounds; 2],
+    bounds: ClassBounds,
 }
 
-impl FinalsTable {
+impl ClassTable {
     const fn new() -> Self {
         Self {
             map: BTreeMap::new(),
-            classes: [ClassBounds::EMPTY; 2],
+            bounds: ClassBounds::EMPTY,
         }
     }
 
     fn recompute_bounds(&mut self) {
-        self.classes = [ClassBounds::EMPTY; 2];
+        self.bounds = ClassBounds::EMPTY;
         for f in self.map.values() {
-            let c = &mut self.classes[f.class as usize];
-            c.count += 1;
-            c.min = c.min.min(f.start);
-            c.max = c.max.max(f.end);
+            self.bounds.count += 1;
+            self.bounds.min = self.bounds.min.min(f.start);
+            self.bounds.max = self.bounds.max.max(f.end);
         }
     }
 
-    /// Incrementally updates per-class bounds after removing `gone` from
-    /// `self.map`. Uses range-limited `BTreeMap` searches anchored at the
-    /// removed boundary so updating one class never walks past entries of the
-    /// other class sitting outside its address span, for both single- and
-    /// multi-range removals.
-    fn note_removed(&mut self, gone: &[Arc<Final>]) {
-        let mut removed_count = [0usize; 2];
-        let mut min_removed_start = [None::<usize>; 2];
-        let mut max_removed_start = [None::<usize>; 2];
-
-        for f in gone {
-            let idx = f.class as usize;
-            let c = self.classes[idx];
-            removed_count[idx] += 1;
-            if f.start == c.min {
-                min_removed_start[idx] = Some(f.start);
-            }
-            if f.end == c.max {
-                max_removed_start[idx] = Some(f.start);
-            }
+    fn finish_removed(&mut self, removed_count: usize, min_removed: bool, max_removed: bool) {
+        if removed_count == 0 {
+            return;
         }
-
-        for class in [Class::Streamed, Class::WcHeap] {
-            let idx = class as usize;
-            let n = removed_count[idx];
-            if n == 0 {
-                continue;
-            }
-            let c = &mut self.classes[idx];
-            c.count -= n;
-            if c.count == 0 {
-                *c = ClassBounds::EMPTY;
-                continue;
-            }
-            // Ranges do not overlap, so starts and ends are monotonically
-            // non-decreasing in key order: nothing of `class` lies below
-            // `old_min` or above `old_max_start`.
-            if let Some(old_min) = min_removed_start[idx] {
-                c.min = self
-                    .map
-                    .range(old_min..)
-                    .find(|(_, r)| r.class == class)
-                    .map_or(usize::MAX, |(_, r)| r.start);
-            }
-            if let Some(old_max_start) = max_removed_start[idx] {
-                c.max = self
-                    .map
-                    .range(..old_max_start)
-                    .rev()
-                    .find(|(_, r)| r.class == class)
-                    .map_or(0, |(_, r)| r.end);
-            }
+        self.bounds.count -= removed_count;
+        if self.bounds.count == 0 {
+            self.bounds = ClassBounds::EMPTY;
+            return;
+        }
+        if min_removed {
+            self.bounds.min = self.map.first_key_value().map_or(usize::MAX, |(_, r)| r.start);
+        }
+        if max_removed {
+            self.bounds.max = self.map.last_key_value().map_or(0, |(_, r)| r.end);
         }
     }
 
-    /// Removes all final ranges overlapping `[from, to)` and updates bounds.
-    fn remove_overlapping(&mut self, from: usize, to: usize) -> Vec<Arc<Final>> {
-        let gone = overlapping(&self.map, from, to);
-        if gone.is_empty() {
-            return gone;
+    /// Removes all ranges overlapping `[from, to)` and updates bounds.
+    /// When `COLLECT_GONE` is false (release builds), avoids `Vec<Arc<Final>>`
+    /// allocation and `Arc::clone()` churn for the common 0- or 1-entry case.
+    fn remove_overlapping<const COLLECT_GONE: bool>(&mut self, from: usize, to: usize) -> Vec<Arc<Final>> {
+        let mut first: Option<usize> = None;
+        let mut extra: Vec<usize> = Vec::new();
+        for (&start, f) in self.map.range(..to).rev() {
+            if f.end <= from {
+                break;
+            }
+            if first.is_none() {
+                first = Some(start);
+            } else {
+                extra.push(start);
+            }
         }
-        for f in &gone {
-            self.map.remove(&f.start);
+        let Some(first_start) = first else {
+            return Vec::new();
+        };
+        let mut gone = if COLLECT_GONE {
+            Vec::with_capacity(1 + extra.len())
+        } else {
+            Vec::new()
+        };
+        let mut removed_count = 0usize;
+        let mut min_removed = false;
+        let mut max_removed = false;
+        let old_min = self.bounds.min;
+        let old_max = self.bounds.max;
+        let mut take_key = |start: usize| {
+            if let Some(f) = self.map.remove(&start) {
+                removed_count += 1;
+                if f.start == old_min {
+                    min_removed = true;
+                }
+                if f.end == old_max {
+                    max_removed = true;
+                }
+                if COLLECT_GONE {
+                    gone.push(f);
+                }
+            }
+        };
+        for s in extra.into_iter().rev() {
+            take_key(s);
         }
-        self.note_removed(&gone);
+        take_key(first_start);
+        self.finish_removed(removed_count, min_removed, max_removed);
         gone
     }
 
-    /// Inserts `entry`, replacing any overlapping ranges, and updates bounds.
-    fn insert_replacing(&mut self, entry: Arc<Final>) -> Vec<Arc<Final>> {
-        let gone = self.remove_overlapping(entry.start, entry.end);
-        let class = entry.class;
+    /// Replaces an existing exact `[start, end)` entry in place without
+    /// rebalancing the B-tree or changing bounds. Returns `Err(entry)` if no
+    /// exact match exists.
+    fn try_replace_exact(&mut self, entry: Arc<Final>) -> Result<Option<Arc<Final>>, Arc<Final>> {
+        if let Some(existing) = self.map.get_mut(&entry.start)
+            && existing.end == entry.end
+            && existing.class == entry.class
+        {
+            let old = std::mem::replace(existing, entry);
+            return Ok(Some(old));
+        }
+        Err(entry)
+    }
+
+    fn insert_replacing<const COLLECT_GONE: bool>(&mut self, entry: Arc<Final>) -> Vec<Arc<Final>> {
+        let gone = self.remove_overlapping::<COLLECT_GONE>(entry.start, entry.end);
         let (start, end) = (entry.start, entry.end);
         let prev = self.map.insert(start, entry);
         if prev.is_some() {
             self.recompute_bounds();
         } else {
-            let c = &mut self.classes[class as usize];
-            c.count += 1;
-            c.min = c.min.min(start);
-            c.max = c.max.max(end);
+            self.bounds.count += 1;
+            self.bounds.min = self.bounds.min.min(start);
+            self.bounds.max = self.bounds.max.max(end);
         }
         gone
     }
 
-    /// Removes all ranges of `class` with `origin` starting at or above `origin`.
-    fn remove_origin(&mut self, class: Class, origin: usize) -> Vec<Arc<Final>> {
-        let starts: Vec<usize> = self
-            .map
-            .range(origin..)
-            .take_while(|(_, f)| f.class == class && f.origin == origin)
-            .map(|(&start, _)| start)
-            .collect();
-        if starts.is_empty() {
+    /// Removes all ranges with `origin` starting at or above `origin` in a
+    /// single B-tree walk (zero heap allocation in release for the 1-entry case).
+    fn remove_origin<const COLLECT_GONE: bool>(&mut self, origin: usize) -> Vec<Arc<Final>> {
+        let mut first: Option<usize> = None;
+        let mut extra: Vec<usize> = Vec::new();
+        for (&start, f) in self.map.range(origin..) {
+            if f.origin != origin {
+                break;
+            }
+            if first.is_none() {
+                first = Some(start);
+            } else {
+                extra.push(start);
+            }
+        }
+        let Some(first_start) = first else {
             return Vec::new();
+        };
+        let mut gone = if COLLECT_GONE {
+            Vec::with_capacity(1 + extra.len())
+        } else {
+            Vec::new()
+        };
+        let mut removed_count = 0usize;
+        let mut min_removed = false;
+        let mut max_removed = false;
+        let old_min = self.bounds.min;
+        let old_max = self.bounds.max;
+        let mut take_key = |start: usize| {
+            if let Some(f) = self.map.remove(&start) {
+                removed_count += 1;
+                if f.start == old_min {
+                    min_removed = true;
+                }
+                if f.end == old_max {
+                    max_removed = true;
+                }
+                if COLLECT_GONE {
+                    gone.push(f);
+                }
+            }
+        };
+        take_key(first_start);
+        for s in extra {
+            take_key(s);
         }
-        let gone: Vec<Arc<Final>> = starts.iter().filter_map(|s| self.map.remove(s)).collect();
-        if !gone.is_empty() {
-            self.note_removed(&gone);
-        }
+        self.finish_removed(removed_count, min_removed, max_removed);
         gone
     }
 }
 
-/// Cache-line-aligned seqlock summary of per-class live bounds in [`FinalsTable`].
-///
-/// `Class::Streamed` (streaming arena) and `Class::WcHeap` (write-combined
-/// heap) occupy separate regions of virtual memory; tracking each class's live
-/// `[min, max)` separately lets `touches()` reject graphics-heap, coherent-heap,
-/// alias-pool, and inter-heap queries without taking `FINALS.read()`.
+/// Cache-line-aligned seqlock summary of one class's live bounds.
 #[repr(align(64))]
-struct FinalsFast {
+struct ClassFast {
     seq: AtomicU64,
-    streamed_count: AtomicUsize,
-    streamed_min: AtomicUsize,
-    streamed_max: AtomicUsize,
-    wc_count: AtomicUsize,
-    wc_min: AtomicUsize,
-    wc_max: AtomicUsize,
+    count: AtomicUsize,
+    min: AtomicUsize,
+    max: AtomicUsize,
 }
 
-impl FinalsFast {
+impl ClassFast {
     const fn new() -> Self {
         Self {
             seq: AtomicU64::new(0),
-            streamed_count: AtomicUsize::new(0),
-            streamed_min: AtomicUsize::new(usize::MAX),
-            streamed_max: AtomicUsize::new(0),
-            wc_count: AtomicUsize::new(0),
-            wc_min: AtomicUsize::new(usize::MAX),
-            wc_max: AtomicUsize::new(0),
+            count: AtomicUsize::new(0),
+            min: AtomicUsize::new(usize::MAX),
+            max: AtomicUsize::new(0),
         }
     }
 
-    /// Marks a write in progress (odd `seq` + `fence(Release)`) *before* any
-    /// `FinalsTable` mutation so lock-free readers cannot accept the stale
-    /// pre-mutation bounds snapshot while bounds are expanding or shrinking.
-    /// Caller MUST hold `FinalsIndex::table.write()`.
     fn begin_publish(&self) -> u64 {
         let s = self.seq.load(Relaxed);
         debug_assert_eq!(s & 1, 0);
@@ -262,64 +289,50 @@ impl FinalsFast {
         s
     }
 
-    /// Publishes the updated bounds and restores an even `seq` (`Release`).
-    fn end_publish(&self, s: u64, table: &FinalsTable) {
-        let [streamed, wc] = table.classes;
-        self.streamed_count.store(streamed.count, Relaxed);
-        self.streamed_min.store(streamed.min, Relaxed);
-        self.streamed_max.store(streamed.max, Relaxed);
-        self.wc_count.store(wc.count, Relaxed);
-        self.wc_min.store(wc.min, Relaxed);
-        self.wc_max.store(wc.max, Relaxed);
+    fn end_publish(&self, s: u64, bounds: ClassBounds) {
+        self.count.store(bounds.count, Relaxed);
+        self.min.store(bounds.min, Relaxed);
+        self.max.store(bounds.max, Relaxed);
         self.seq.store(s.wrapping_add(2), Release);
     }
 
     #[inline]
-    fn snapshot(&self) -> Option<[ClassBounds; 2]> {
+    fn snapshot(&self) -> Option<ClassBounds> {
         let s1 = self.seq.load(Acquire);
         if s1 & 1 != 0 {
             return None;
         }
-        // Payload loads stay `Relaxed` so hot probes avoid 6 acquire loads on
-        // weak architectures; the trailing `fence(Acquire)` pairs with
-        // `begin_publish`'s `fence(Release)` (Boehm 2012 §4 / C++11
-        // `[atomics.fences]`) before the final `seq.load(Acquire)` re-check.
-        let streamed = ClassBounds {
-            count: self.streamed_count.load(Relaxed),
-            min: self.streamed_min.load(Relaxed),
-            max: self.streamed_max.load(Relaxed),
-        };
-        let wc = ClassBounds {
-            count: self.wc_count.load(Relaxed),
-            min: self.wc_min.load(Relaxed),
-            max: self.wc_max.load(Relaxed),
+        let bounds = ClassBounds {
+            count: self.count.load(Relaxed),
+            min: self.min.load(Relaxed),
+            max: self.max.load(Relaxed),
         };
         fence(Acquire);
-        if self.seq.load(Acquire) != s1 {
-            return None;
-        }
-        Some([streamed, wc])
+        (self.seq.load(Acquire) == s1).then_some(bounds)
     }
 }
 
-struct FinalsIndex {
-    table: RwLock<FinalsTable>,
-    fast: FinalsFast,
+/// Independent per-class shard so `Class::Streamed` and `Class::WcHeap`
+/// (which occupy disjoint virtual address spaces in production) never contend
+/// on a shared `RwLock` or `BTreeMap`.
+struct ClassShard {
+    table: RwLock<ClassTable>,
+    fast: ClassFast,
 }
 
-impl FinalsIndex {
+impl ClassShard {
     const fn new() -> Self {
         Self {
-            table: RwLock::new(FinalsTable::new()),
-            fast: FinalsFast::new(),
+            table: RwLock::new(ClassTable::new()),
+            fast: ClassFast::new(),
         }
     }
 
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, FinalsTable> {
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, ClassTable> {
         self.table.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn write(&self) -> std::sync::RwLockWriteGuard<'_, FinalsTable> {
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, ClassTable> {
         self.table.write().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -328,107 +341,215 @@ impl FinalsIndex {
         if from >= to {
             return false;
         }
-        let Some([streamed, wc]) = self.fast.snapshot() else {
+        let Some(c) = self.fast.snapshot() else {
             return true;
         };
-        (streamed.count > 0 && from < streamed.max && to > streamed.min)
-            || (wc.count > 0 && from < wc.max && to > wc.min)
-    }
-
-    #[inline]
-    fn may_meet_class(&self, class: Class, from: usize, to: usize) -> bool {
-        if from >= to {
-            return false;
-        }
-        let Some(classes) = self.fast.snapshot() else {
-            return true;
-        };
-        let c = classes[class as usize];
         c.count > 0 && from < c.max && to > c.min
     }
 
     #[inline]
-    fn may_have_origin_at_or_after(&self, class: Class, origin: usize) -> bool {
-        let Some(classes) = self.fast.snapshot() else {
+    fn may_have_origin_at_or_after(&self, origin: usize) -> bool {
+        let Some(c) = self.fast.snapshot() else {
             return true;
         };
-        let c = classes[class as usize];
         c.count > 0 && origin <= c.max
     }
 
     #[inline]
-    fn in_class(&self, class: Class, at: usize) -> bool {
+    fn contains(&self, at: usize) -> bool {
         let to = at.saturating_add(1);
-        if !self.may_meet_class(class, at, to) {
+        if !self.may_meet(at, to) {
             return false;
         }
-        self.read()
-            .map
-            .range(..=at)
-            .next_back()
-            .is_some_and(|(_, f)| at < f.end && f.class == class)
+        self.read().map.range(..=at).next_back().is_some_and(|(_, f)| at < f.end)
     }
 
-    fn insert_replacing(&self, entry: Arc<Final>) -> Vec<Arc<Final>> {
+    fn insert_replacing<const COLLECT_GONE: bool>(&self, entry: Arc<Final>) -> Vec<Arc<Final>> {
         let mut table = self.write();
-        let s = self.fast.begin_publish();
-        let gone = table.insert_replacing(entry);
-        self.fast.end_publish(s, &table);
-        gone
+        // Exact-range replacement fast path: bounds (`count`, `min`, `max`) do
+        // not change, so skip `begin_publish`/`end_publish` and B-tree rebalance.
+        match table.try_replace_exact(entry) {
+            Ok(Some(old)) => {
+                if COLLECT_GONE {
+                    vec![old]
+                } else {
+                    Vec::new()
+                }
+            }
+            Ok(None) => Vec::new(),
+            Err(entry) => {
+                let s = self.fast.begin_publish();
+                let gone = table.insert_replacing::<COLLECT_GONE>(entry);
+                self.fast.end_publish(s, table.bounds);
+                gone
+            }
+        }
     }
 
-    fn remove_overlapping(&self, from: usize, to: usize) -> Vec<Arc<Final>> {
+    fn remove_overlapping<const COLLECT_GONE: bool>(&self, from: usize, to: usize) -> Vec<Arc<Final>> {
+        if !self.may_meet(from, to) {
+            return Vec::new();
+        }
         let mut table = self.write();
         if !has_overlapping(&table.map, from, to) {
             return Vec::new();
         }
         let s = self.fast.begin_publish();
-        let gone = table.remove_overlapping(from, to);
-        self.fast.end_publish(s, &table);
+        let gone = table.remove_overlapping::<COLLECT_GONE>(from, to);
+        self.fast.end_publish(s, table.bounds);
         gone
     }
 
-    fn remove_origin(&self, class: Class, origin: usize) -> Vec<Arc<Final>> {
-        if !self.may_have_origin_at_or_after(class, origin) {
+    fn remove_origin<const COLLECT_GONE: bool>(&self, origin: usize) -> Vec<Arc<Final>> {
+        if !self.may_have_origin_at_or_after(origin) {
             return Vec::new();
         }
-        // Allocator/contiguity invariant (unchanged from original `end_origin`):
-        // each `(class, origin)` owns a disjoint chunk `[origin, origin + len)`,
-        // and the two classes occupy disjoint address spaces (`Streamed` arena
-        // vs `WcHeap`), so all live entries belonging to `(class, origin)` are
-        // strictly contiguous in `map` beginning at the first key `>= origin`.
         if !self
             .read()
             .map
             .range(origin..)
             .next()
-            .is_some_and(|(_, f)| f.class == class && f.origin == origin)
+            .is_some_and(|(_, f)| f.origin == origin)
         {
             return Vec::new();
         }
         let mut table = self.write();
-        if !table
-            .map
-            .range(origin..)
-            .next()
-            .is_some_and(|(_, f)| f.class == class && f.origin == origin)
-        {
+        if !table.map.range(origin..).next().is_some_and(|(_, f)| f.origin == origin) {
             return Vec::new();
         }
         let s = self.fast.begin_publish();
-        let gone = table.remove_origin(class, origin);
-        self.fast.end_publish(s, &table);
+        let gone = table.remove_origin::<COLLECT_GONE>(origin);
+        self.fast.end_publish(s, table.bounds);
         gone
     }
 }
 
-/// Final ranges by start; they never overlap.
+struct FinalsIndex {
+    shards: [ClassShard; 2],
+}
+
+impl FinalsIndex {
+    const fn new() -> Self {
+        Self {
+            shards: [ClassShard::new(), ClassShard::new()],
+        }
+    }
+
+    #[inline]
+    fn shard(&self, class: Class) -> &ClassShard {
+        &self.shards[class as usize]
+    }
+
+    #[inline]
+    fn may_meet(&self, from: usize, to: usize) -> bool {
+        if from >= to {
+            return false;
+        }
+        self.shards[0].may_meet(from, to) || self.shards[1].may_meet(from, to)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn may_meet_class(&self, class: Class, from: usize, to: usize) -> bool {
+        self.shard(class).may_meet(from, to)
+    }
+
+    #[inline]
+    fn in_class(&self, class: Class, at: usize) -> bool {
+        self.shard(class).contains(at)
+    }
+
+    fn insert_replacing_mode<const COLLECT_GONE: bool>(&self, entry: Arc<Final>) -> Vec<Arc<Final>> {
+        let own = entry.class as usize;
+        let other = 1 - own;
+        // In production Streamed and WcHeap live in disjoint VA ranges, so
+        // `may_meet` on the other shard returns `false` lock-free in ~2 ns.
+        let mut gone = if self.shards[other].may_meet(entry.start, entry.end) {
+            self.shards[other].remove_overlapping::<COLLECT_GONE>(entry.start, entry.end)
+        } else {
+            Vec::new()
+        };
+        let mut own_gone = self.shards[own].insert_replacing::<COLLECT_GONE>(entry);
+        if COLLECT_GONE && !own_gone.is_empty() {
+            if gone.is_empty() {
+                return own_gone;
+            }
+            gone.append(&mut own_gone);
+            gone.sort_unstable_by_key(|f| f.start);
+        }
+        gone
+    }
+
+    fn remove_overlapping_mode<const COLLECT_GONE: bool>(&self, from: usize, to: usize) -> Vec<Arc<Final>> {
+        let mut a = self.shards[0].remove_overlapping::<COLLECT_GONE>(from, to);
+        let mut b = self.shards[1].remove_overlapping::<COLLECT_GONE>(from, to);
+        if COLLECT_GONE {
+            if a.is_empty() {
+                return b;
+            }
+            if b.is_empty() {
+                return a;
+            }
+            a.append(&mut b);
+            a.sort_unstable_by_key(|f| f.start);
+        }
+        a
+    }
+
+    fn remove_origin_mode<const COLLECT_GONE: bool>(&self, class: Class, origin: usize) -> Vec<Arc<Final>> {
+        self.shard(class).remove_origin::<COLLECT_GONE>(origin)
+    }
+
+    fn overlapping_all(&self, from: usize, to: usize) -> Vec<Arc<Final>> {
+        let mut out = if self.shards[0].may_meet(from, to) {
+            overlapping(&self.shards[0].read().map, from, to)
+        } else {
+            Vec::new()
+        };
+        if self.shards[1].may_meet(from, to) {
+            let mut other = overlapping(&self.shards[1].read().map, from, to);
+            if out.is_empty() {
+                return other;
+            }
+            if !other.is_empty() {
+                out.append(&mut other);
+                out.sort_unstable_by_key(|f| f.start);
+            }
+        }
+        out
+    }
+
+    fn has_any_overlapping(&self, from: usize, to: usize) -> bool {
+        (self.shards[0].may_meet(from, to) && has_overlapping(&self.shards[0].read().map, from, to))
+            || (self.shards[1].may_meet(from, to) && has_overlapping(&self.shards[1].read().map, from, to))
+    }
+
+    #[cfg(test)]
+    fn insert_replacing(&self, entry: Arc<Final>) -> Vec<Arc<Final>> {
+        self.insert_replacing_mode::<true>(entry)
+    }
+
+    #[cfg(test)]
+    fn remove_overlapping(&self, from: usize, to: usize) -> Vec<Arc<Final>> {
+        self.remove_overlapping_mode::<true>(from, to)
+    }
+
+    #[cfg(test)]
+    fn remove_origin(&self, class: Class, origin: usize) -> Vec<Arc<Final>> {
+        self.remove_origin_mode::<true>(class, origin)
+    }
+
+    #[cfg(test)]
+    fn snapshot(&self) -> Option<[ClassBounds; 2]> {
+        Some([self.shards[0].fast.snapshot()?, self.shards[1].fast.snapshot()?])
+    }
+}
+
+/// Final ranges by start, sharded by class (`Streamed` / `WcHeap`).
 static FINALS: FinalsIndex = FinalsIndex::new();
 static GENERATION: AtomicU64 = AtomicU64::new(1);
 
-fn finals() -> std::sync::RwLockReadGuard<'static, FinalsTable> {
-    FINALS.read()
-}
+const COLLECT_GONE: bool = cfg!(feature = "diagnostics");
 
 /// Whether `[from, to)` may share a byte with a final range. No lock.
 #[inline]
@@ -465,7 +586,7 @@ pub(crate) fn meeting(from: usize, to: usize) -> Vec<Arc<Final>> {
     if !touches(from, to) {
         return Vec::new();
     }
-    overlapping(&finals().map, from, to)
+    FINALS.overlapping_all(from, to)
 }
 
 /// Why final ranges stopped being final.
@@ -517,29 +638,27 @@ pub(crate) fn end(from: usize, to: usize, why: Ended) {
     if !touches(from, to) {
         return;
     }
-    let map = finals();
-    if !has_overlapping(&map.map, from, to) {
+    if !FINALS.has_any_overlapping(from, to) {
         return;
     }
     // A lock of the title's is open and its pointer not yet back with the
     // title: the last moment the range's bytes are as its event left them.
     #[cfg(feature = "diagnostics")]
-    let checked = matches!(why, Ended::LockOpened).then(|| overlapping(&map.map, from, to));
-    drop(map);
-    #[cfg(feature = "diagnostics")]
-    if let Some(checked) = checked {
-        for f in &checked {
+    if matches!(why, Ended::LockOpened) {
+        for f in &FINALS.overlapping_all(from, to) {
             check::again(f, "the next lock");
         }
     }
-    gone_for(&FINALS.remove_overlapping(from, to), why);
+    let gone = FINALS.remove_overlapping_mode::<COLLECT_GONE>(from, to);
+    gone_for(&gone, why);
 }
 
 /// Ends the final ranges of `class` whose origin is `origin`, from `origin`
 /// on in address order (a buffer's: they lie in its allocation, which
 /// starts at its origin and holds no other buffer's).
 pub(crate) fn end_origin(class: Class, origin: usize, why: Ended) {
-    gone_for(&FINALS.remove_origin(class, origin), why);
+    let gone = FINALS.remove_origin_mode::<COLLECT_GONE>(class, origin);
+    gone_for(&gone, why);
 }
 
 /// `[start, end)` is final from now on, of `class`, with a new generation,
@@ -564,7 +683,7 @@ pub(crate) fn make(class: Class, start: usize, end: usize, origin: usize, how: &
         #[cfg(feature = "diagnostics")]
         check: Default::default(),
     });
-    let gone = FINALS.insert_replacing(entry);
+    let gone = FINALS.insert_replacing_mode::<COLLECT_GONE>(entry);
     gone_for(&gone, Ended::Replaced);
     #[cfg(feature = "diagnostics")]
     counts::made(class, end - start);
@@ -597,7 +716,7 @@ pub(crate) fn written(at: usize, len: usize, copy_back: bool) {
 pub(crate) fn remapped(at: usize, len: usize) {
     #[cfg(feature = "diagnostics")]
     if touches(at, at.saturating_add(len)) {
-        for f in overlapping(&finals().map, at, at.saturating_add(len)) {
+        for f in FINALS.overlapping_all(at, at.saturating_add(len)) {
             counts::add(f.class, counts::REMAPS, 1);
         }
     }
@@ -738,7 +857,7 @@ pub(crate) fn refresh(
     if !touches(from, to) {
         return None;
     }
-    let finals = overlapping(&finals().map, from, to);
+    let finals = FINALS.overlapping_all(from, to);
     if finals.is_empty() {
         return None;
     }
@@ -825,8 +944,9 @@ pub(crate) fn refresh(
 #[cfg(feature = "diagnostics")]
 pub(crate) fn view_bound(at: usize, len: usize) {
     let end = at.saturating_add(len.max(1));
-    let over: Vec<Arc<Final>> = if touches(at, end) {
-        overlapping(&finals().map, at, end).into_iter().filter(|f| f.class == Class::Streamed).collect()
+    let shard = FINALS.shard(Class::Streamed);
+    let over: Vec<Arc<Final>> = if shard.may_meet(at, end) {
+        overlapping(&shard.read().map, at, end)
     } else {
         Vec::new()
     };
@@ -884,7 +1004,7 @@ pub(crate) fn read(from: usize, len: usize) {
     if !touches(from, to) {
         return;
     }
-    for f in overlapping(&finals().map, from, to) {
+    for f in FINALS.overlapping_all(from, to) {
         counts::add(f.class, counts::READ_INSIDE + reader as usize, (f.end.min(to) - f.start.max(from)) as u64);
     }
 }
@@ -1102,7 +1222,7 @@ pub(crate) mod check {
         // The range ended while its bytes were read (a lock of the title's
         // opened, a release, a placement): what was read may be the next
         // write, which says nothing about this range.
-        if now != first && !super::finals().map.get(&f.start).is_some_and(|g| g.generation == f.generation) {
+        if now != first && !super::FINALS.shard(f.class).read().map.get(&f.start).is_some_and(|g| g.generation == f.generation) {
             return;
         }
         // A write of ours ends the range before it is made
@@ -1178,9 +1298,14 @@ mod tests {
         }
 
         fn assert_bounds_exact(idx: &FinalsIndex, context: &str) {
-            let snap = idx.fast.snapshot().expect("no concurrent writer");
-            let table = idx.read();
-            let expected = exact_bounds(&table.map);
+            let snap = idx.snapshot().expect("no concurrent writer");
+            let mut combined: BTreeMap<usize, Arc<Final>> = BTreeMap::new();
+            for class in [Class::Streamed, Class::WcHeap] {
+                for (&k, v) in &idx.shard(class).read().map {
+                    combined.insert(k, v.clone());
+                }
+            }
+            let expected = exact_bounds(&combined);
             for class in [Class::Streamed, Class::WcHeap] {
                 let a = snap[class as usize];
                 let b = expected[class as usize];
@@ -1192,7 +1317,7 @@ mod tests {
             }
             // Fast `may_meet` / `may_meet_class` must never return false whenever
             // the map-based overlap query finds any candidate.
-            for f in table.map.values() {
+            for f in combined.values() {
                 assert!(
                     idx.may_meet(f.start, f.end),
                     "false negative may_meet({:#x}..{:#x}) after {context}",
@@ -1214,7 +1339,7 @@ mod tests {
                 for slot in 0..16usize {
                     let from = probe_base + slot * 0x4000;
                     let to = from + 0x2800;
-                    let hits = overlapping(&table.map, from, to);
+                    let hits = overlapping(&combined, from, to);
                     if !hits.is_empty() {
                         assert!(
                             idx.may_meet(from, to),
@@ -1241,7 +1366,7 @@ mod tests {
         assert_bounds_exact(&idx, "insert sole WcHeap");
         idx.remove_overlapping(0x2000, 0x3000);
         assert_bounds_exact(&idx, "remove sole WcHeap");
-        assert_eq!(idx.fast.snapshot().unwrap()[Class::WcHeap as usize].count, 0);
+        assert_eq!(idx.snapshot().unwrap()[Class::WcHeap as usize].count, 0);
 
         // 2. Remove first range, then last range of the same class.
         idx.insert_replacing(make_final(Class::Streamed, 0x1000, 0x2000, 0x1000, next_gen()));
@@ -1296,7 +1421,7 @@ mod tests {
                 let end = start + width * 0x1000;
                 let origin = 0x1_0000 + ((next() % 8) as usize) * 0x1000;
                 // Keep non-overlapping most of the time by skipping if occupied; allow replace 1/4 of the time.
-                if step % 4 != 0 && has_overlapping(&idx.read().map, start, end) {
+                if step % 4 != 0 && idx.has_any_overlapping(start, end) {
                     continue;
                 }
                 idx.insert_replacing(make_final(class, start, end, origin, next_gen()));
@@ -1342,14 +1467,13 @@ mod tests {
                 if ref_any {
                     assert!(idx.may_meet(from, to), "false negative may_meet({from:#x}..{to:#x})");
                 }
-                assert_eq!(has_overlapping(&idx.read().map, from, to), ref_any);
+                assert_eq!(idx.has_any_overlapping(from, to), ref_any);
                 for class in [Class::Streamed, Class::WcHeap] {
                     let ref_in = overlapping(reference, from, from + 1).iter().any(|f| f.class == class);
                     assert_eq!(idx.in_class(class, from), ref_in, "in_class({class:?}, {from:#x})");
                 }
             }
             // Bounds must mirror reference exactly per class.
-            let t = idx.read();
             for class in [Class::Streamed, Class::WcHeap] {
                 let mut count = 0usize;
                 let mut min = usize::MAX;
@@ -1359,7 +1483,7 @@ mod tests {
                     min = min.min(f.start);
                     max = max.max(f.end);
                 }
-                let c = t.classes[class as usize];
+                let c = idx.shard(class).read().bounds;
                 assert_eq!((c.count, c.min, c.max), (count, min, max), "bounds for {class:?}");
             }
         };
@@ -1556,7 +1680,7 @@ mod tests {
         // both adjacent Streamed origins and the adjacent WcHeap origin 0x5000 intact.
         let gone = idx.remove_origin(Class::WcHeap, 0x2000);
         assert_eq!(gone.len(), 3);
-        let snap = idx.fast.snapshot().unwrap();
+        let snap = idx.snapshot().unwrap();
         assert_eq!((snap[Class::WcHeap as usize].count, snap[Class::WcHeap as usize].min, snap[Class::WcHeap as usize].max), (1, 0x5000, 0x6000));
         assert_eq!((snap[Class::Streamed as usize].count, snap[Class::Streamed as usize].min, snap[Class::Streamed as usize].max), (2, 0x1000, 0x7000));
         assert!(!idx.may_meet_class(Class::WcHeap, 0x2000, 0x5000));
@@ -1564,7 +1688,7 @@ mod tests {
 
         // Removing the last WcHeap origin resets WcHeap bounds to EMPTY without touching Streamed.
         assert_eq!(idx.remove_origin(Class::WcHeap, 0x5000).len(), 1);
-        let snap = idx.fast.snapshot().unwrap();
+        let snap = idx.snapshot().unwrap();
         assert_eq!((snap[Class::WcHeap as usize].count, snap[Class::WcHeap as usize].min, snap[Class::WcHeap as usize].max), (0, usize::MAX, 0));
         assert_eq!((snap[Class::Streamed as usize].count, snap[Class::Streamed as usize].min, snap[Class::Streamed as usize].max), (2, 0x1000, 0x7000));
     }
@@ -1622,7 +1746,7 @@ mod tests {
                     let mut hits = 0usize;
                     for i in 0..iters {
                         let (from, to) = probes[i & 3];
-                        let ok = idx.may_meet(from, to) && has_overlapping(&idx.read().map, from, to);
+                        let ok = idx.may_meet(from, to) && idx.has_any_overlapping(from, to);
                         hits += usize::from(ok);
                     }
                     std::hint::black_box(hits);

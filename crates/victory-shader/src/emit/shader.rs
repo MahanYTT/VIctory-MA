@@ -397,6 +397,8 @@ pub(crate) struct Shader {
     pub samplers: u32,
     /// Bit n: immediate sampler n is a comparison sampler.
     pub cmp_samplers: u64,
+    /// Cached immediate sampler handles emitted once in `self.entry`, keyed by `(n, cmp)`.
+    pub static_samplers: Vec<(u32, bool, V)>,
     /// Root CBVs read, by root parameter index, with their handles.
     pub root_cbvs: Vec<(u8, V)>,
     /// Root SRVs (raw buffers) read, likewise.
@@ -503,6 +505,7 @@ impl Shader {
             user_data: 0,
             samplers: 0,
             cmp_samplers: 0,
+            static_samplers: Vec::new(),
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             table_srvs: Vec::new(),
@@ -848,8 +851,12 @@ impl Shader {
     }
 
     /// The handle of immediate sampler `n` (a comparison sampler when its
-    /// bit in `cmp_samplers` is set).
-    pub fn sampler_handle(&mut self, block: usize, n: u32) -> V {
+    /// bit in `cmp_samplers` is set), emitted once in `self.entry` and cached.
+    pub fn sampler_handle(&mut self, _block: usize, n: u32) -> V {
+        let cmp = self.cmp_samplers >> n & 1 != 0;
+        if let Some(&(_, _, h)) = self.static_samplers.iter().find(|r| r.0 == n && r.1 == cmp) {
+            return h;
+        }
         let bind = [
             self.m.i32(n),
             self.m.i32(n),
@@ -858,6 +865,7 @@ impl Shader {
         ];
         let bind = self.m.aggregate(self.t.bind, &bind);
         let (i, f) = (self.m.i32(n), self.m.bool(false));
+        let block = self.entry;
         let h = self.op(
             block,
             "createHandleFromBinding",
@@ -866,12 +874,9 @@ impl Shader {
             217,
             &[bind, i, f],
         );
-        let cmp = if self.cmp_samplers >> n & 1 != 0 {
-            0x8000
-        } else {
-            0
-        };
-        self.annotate(block, h, 14 | cmp, 0)
+        let h = self.annotate(block, h, 14 | if cmp { 0x8000 } else { 0 }, 0);
+        self.static_samplers.push((n, cmp, h));
+        h
     }
 
     pub fn annotate(&mut self, block: usize, h: V, props0: u32, props1: u32) -> V {
@@ -1131,7 +1136,7 @@ impl Shader {
             let ty = self.m.named_struct("RootCbv", vec![blob]);
             let p = self.m.ptr(ty);
             let u = self.m.undef(p);
-            for (slot, _) in self.root_cbvs.clone() {
+            for (slot, _) in std::mem::take(&mut self.root_cbvs) {
                 let ops = vec![
                     Some(i32c(&mut self, cbv_list.len() as u32)),
                     Some(self.m.md_value(u)),
@@ -1161,7 +1166,7 @@ impl Shader {
                 let raw_p = self.m.ptr(raw_ty);
                 let raw_u = self.m.undef(raw_p);
                 let mut list = Vec::new();
-                for (slot, _) in self.root_srvs.clone() {
+                for (slot, _) in std::mem::take(&mut self.root_srvs) {
                     let id = list.len() as u32;
                     let rtas = super::sites::is_rtas_slot(slot);
                     let (u, shape, extra) = if rtas {
@@ -1191,7 +1196,7 @@ impl Shader {
                         dxil_kind: shape,
                     });
                 }
-                for (slot, shape, comp_type, _) in self.table_srvs.clone() {
+                for (slot, shape, comp_type, _) in std::mem::take(&mut self.table_srvs) {
                     let id = list.len() as u32;
                     let (u, extra, psv_kind) = if shape == 11 {
                         (raw_u, None, 4u32)
@@ -1249,15 +1254,16 @@ impl Shader {
             if !self.root_uavs.is_empty() || !self.table_uavs.is_empty() {
                 let no = self.m.bool(false);
                 let no = self.m.md_value(no);
+                let rw_raw_ty = self
+                    .m
+                    .named_struct("struct.RWByteAddressBuffer", vec![self.t.i32]);
+                let rw_raw_p = self.m.ptr(rw_raw_ty);
+                let rw_raw_u = self.m.undef(rw_raw_p);
                 let mut list = Vec::new();
-                for (reg, shape, comp_type, _) in self.table_uavs.clone() {
+                for (reg, shape, comp_type, _) in std::mem::take(&mut self.table_uavs) {
                     let id = list.len() as u32;
                     let (u, extra, psv_kind) = if shape == 11 {
-                        let ty = self
-                            .m
-                            .named_struct("struct.RWByteAddressBuffer", vec![self.t.i32]);
-                        let p = self.m.ptr(ty);
-                        (self.m.undef(p), None, 7u32)
+                        (rw_raw_u, None, 7u32)
                     } else {
                         let elem = if comp_type == 5 { self.t.i32 } else { self.t.f32 };
                         let vec4 = self.m.vector(4, elem);
@@ -1304,17 +1310,12 @@ impl Shader {
                         dxil_kind: u32::from(shape),
                     });
                 }
-                let ty = self
-                    .m
-                    .named_struct("struct.RWByteAddressBuffer", vec![self.t.i32]);
-                let p = self.m.ptr(ty);
-                let u = self.m.undef(p);
                 let first = list.len();
-                for (n, (slot, _)) in self.root_uavs.clone().into_iter().enumerate() {
+                for (n, (slot, _)) in std::mem::take(&mut self.root_uavs).into_iter().enumerate() {
                     let n = first + n;
                     let ops = vec![
                         Some(i32c(&mut self, n as u32)),
-                        Some(self.m.md_value(u)),
+                        Some(self.m.md_value(rw_raw_u)),
                         Some(empty),
                         Some(i32c(&mut self, ROOT_CBV_SPACE)),
                         Some(i32c(&mut self, u32::from(slot))),
@@ -1362,7 +1363,7 @@ impl Shader {
                     });
                 }
                 let mut declared: Vec<u8> = Vec::new();
-                for (reg, cmp, _) in self.table_samplers.clone() {
+                for (reg, cmp, _) in std::mem::take(&mut self.table_samplers) {
                     if declared.contains(&reg) {
                         continue;
                     }
@@ -1447,10 +1448,16 @@ impl Shader {
         }
 
         let sigs = if graphics {
-            let ins = self.signature_md(self.inputs.clone());
-            let outs = self.signature_md(self.outputs.clone());
-            let prims = self.signature_md(self.prims.clone());
-            Some(self.m.md_node(vec![ins, outs, prims]))
+            let inputs = std::mem::take(&mut self.inputs);
+            let outputs = std::mem::take(&mut self.outputs);
+            let prims = std::mem::take(&mut self.prims);
+            let ins = self.signature_md(&inputs);
+            let outs = self.signature_md(&outputs);
+            let prim_md = self.signature_md(&prims);
+            self.inputs = inputs;
+            self.outputs = outputs;
+            self.prims = prims;
+            Some(self.m.md_node(vec![ins, outs, prim_md]))
         } else {
             None
         };
@@ -1637,11 +1644,11 @@ impl Shader {
         self.m.replace_const(old, new);
     }
 
-    fn signature_md(&mut self, elements: Vec<SigElement>) -> Option<Md> {
+    fn signature_md(&mut self, elements: &[SigElement]) -> Option<Md> {
         if elements.is_empty() {
             return None;
         }
-        let mut list = Vec::new();
+        let mut list = Vec::with_capacity(elements.len());
         for (id, e) in elements.iter().enumerate() {
             let c32 = |s: &mut Self, v: u32| {
                 let c = s.m.i32(v);

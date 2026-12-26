@@ -6,10 +6,9 @@
 //! the immediate samplers, and directly indexed heaps.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::ffi::{CStr, CString};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use victory_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 use victory_shader::emit::host::PipelineDesc;
@@ -284,37 +283,68 @@ impl GraphicsState {
     /// its blob on disk and of the key a title pipeline has across runs.
     /// Cached across calls for the current state.
     pub(crate) fn describe(&self) -> &str {
-        self.described.get_or_init(|| self.format_description().into_boxed_str())
+        self.described.get_or_init(|| self.format_description())
     }
 
-    fn format_description(&self) -> String {
+    fn format_description(&self) -> Box<str> {
         use std::fmt::Write as _;
-        let mut out = String::with_capacity(512);
-        let bounds = if self.depth_bounds { " depth-bounds" } else { "" };
-        let _ = write!(
-            out,
-            "{:?} {} {:?} {:?}{bounds} [",
-            self.blend, self.sample_mask, self.rasterizer, self.depth,
-        );
-        let mut input = String::with_capacity(64);
-        for (i, (e, name)) in self.inputs.iter().zip(&self.names).enumerate() {
-            if i > 0 {
-                out.push_str(", ");
-            }
-            input.clear();
+        let write_into = |out: &mut String, input: &mut String| {
+            out.clear();
+            let bounds = if self.depth_bounds { " depth-bounds" } else { "" };
             let _ = write!(
-                input,
-                "{name:?} {} {} {} {} {} {}",
-                e.SemanticIndex, e.Format.0, e.InputSlot, e.AlignedByteOffset, e.InputSlotClass.0, e.InstanceDataStepRate
+                out,
+                "{:?} {} {:?} {:?}{bounds} [",
+                self.blend, self.sample_mask, self.rasterizer, self.depth,
             );
-            let _ = write!(out, "{input:?}");
+            for (i, (e, name)) in self.inputs.iter().zip(&self.names).enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                input.clear();
+                let _ = write!(
+                    input,
+                    "{name:?} {} {} {} {} {} {}",
+                    e.SemanticIndex, e.Format.0, e.InputSlot, e.AlignedByteOffset, e.InputSlotClass.0, e.InstanceDataStepRate
+                );
+                let _ = write!(out, "{input:?}");
+            }
+            let _ = write!(
+                out,
+                "] {} {} {:?} {} {:?}",
+                self.strip_cut.0, self.topology.0, self.targets, self.depth_format.0, self.samples
+            );
+        };
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<(String, String)> =
+                const { std::cell::RefCell::new((String::new(), String::new())) };
         }
-        let _ = write!(
-            out,
-            "] {} {} {:?} {} {:?}",
-            self.strip_cut.0, self.topology.0, self.targets, self.depth_format.0, self.samples
-        );
-        out
+        SCRATCH
+            .try_with(|cell| {
+                let mut pair = cell.borrow_mut();
+                let (out, input) = &mut *pair;
+                if out.capacity() < 2048 {
+                    out.reserve(2048 - out.len());
+                }
+                if input.capacity() < 64 {
+                    input.reserve(64 - input.len());
+                }
+                write_into(out, input);
+                let boxed: Box<str> = out.as_str().into();
+                // Cap retained scratch if an unusually huge input layout grew it.
+                if out.capacity() > 16 * 1024 {
+                    *out = String::new();
+                }
+                if input.capacity() > 1024 {
+                    *input = String::new();
+                }
+                boxed
+            })
+            .unwrap_or_else(|_| {
+                let mut out = String::with_capacity(2048);
+                let mut input = String::with_capacity(64);
+                write_into(&mut out, &mut input);
+                out.into_boxed_str()
+            })
     }
 
     #[cfg(test)]
@@ -349,10 +379,14 @@ impl GraphicsState {
         )
     }
 
-    /// The targets it draws to, as text: their formats and the depth
-    /// format (`make::listed`'s choice of quad mask variants).
-    pub(crate) fn target_set(&self) -> String {
-        format!("{:?} {}", self.targets, self.depth_format.0)
+    /// The targets it draws to: render-target count, their formats, and the
+    /// depth format (`make::listed`'s choice of quad mask variants).
+    pub(crate) fn target_set(&self) -> (u32, [i32; 8], i32) {
+        (
+            self.targets.NumRenderTargets,
+            self.targets.RTFormats.map(|f| f.0),
+            self.depth_format.0,
+        )
     }
 
     fn depth1(&self) -> D3D12_DEPTH_STENCIL_DESC1 {
@@ -912,17 +946,36 @@ impl BindTrace {
 /// With deferred lists several translation threads can bind the same new PSO
 /// at the same moment. On NVIDIA drivers two concurrent first binds of one PSO
 /// can race on internal driver state (`nvwgf2umx.dll` null deref at `+0x444` or
-/// `0xC0000409` fast-fail). One thread binds first while others for that PSO
-/// wait; every later bind skips the lock after a single acquire load. Striped
-/// by PSO address so unrelated first binds stay parallel.
+/// `0xC0000409` fast-fail). One thread claims the per-PSO `AtomicU8` state
+/// (`UNSEEN -> BINDING`) and executes `SetPipelineState` lock-free while only
+/// same-PSO contenders park on a cache-line-aligned `Condvar` bucket. Unrelated
+/// cold PSOs never block each other even when hashed to the same wait bucket.
 /// `VICTORY_PSO_FIRST_BIND_LOCK=0` disables it.
 #[derive(Default)]
-pub(crate) struct FirstBind(AtomicBool);
+pub(crate) struct FirstBind(std::sync::atomic::AtomicU8);
+
+const FIRST_BIND_UNSEEN: u8 = 0;
+const FIRST_BIND_BINDING: u8 = 1;
+const FIRST_BIND_WAITED: u8 = 2;
+const FIRST_BIND_DONE: u8 = 3;
 
 const FIRST_BIND_STRIPES: usize = 64;
 
-static FIRST_BIND_LOCKS: [Mutex<()>; FIRST_BIND_STRIPES] =
-    [const { Mutex::new(()) }; FIRST_BIND_STRIPES];
+#[repr(align(64))]
+struct FirstBindWaitBucket {
+    mtx: Mutex<()>,
+    cv: std::sync::Condvar,
+}
+
+static FIRST_BIND_WAITS: [FirstBindWaitBucket; FIRST_BIND_STRIPES] = [
+    const {
+        FirstBindWaitBucket {
+            mtx: Mutex::new(()),
+            cv: std::sync::Condvar::new(),
+        }
+    };
+    FIRST_BIND_STRIPES
+];
 
 fn first_bind_lock_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -942,19 +995,489 @@ fn first_bind_stripe(key: usize) -> usize {
 
 impl FirstBind {
     pub(crate) fn run<R>(&self, key: usize, bind: impl FnOnce() -> R) -> R {
-        if self.0.load(std::sync::atomic::Ordering::Acquire) || !first_bind_lock_enabled() {
+        if self.0.load(std::sync::atomic::Ordering::Acquire) == FIRST_BIND_DONE
+            || !first_bind_lock_enabled()
+        {
             return bind();
         }
-        self.run_locked(key, bind)
+        self.run_slow(key, bind)
     }
 
     #[cold]
     #[inline(never)]
-    fn run_locked<R>(&self, key: usize, bind: impl FnOnce() -> R) -> R {
-        let _held = FIRST_BIND_LOCKS[first_bind_stripe(key)].lock().unwrap_or_else(|e| e.into_inner());
-        let result = bind();
-        self.0.store(true, std::sync::atomic::Ordering::Release);
-        result
+    fn run_slow<R>(&self, key: usize, bind: impl FnOnce() -> R) -> R {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        struct ResetOnPanic<'a> {
+            state: &'a std::sync::atomic::AtomicU8,
+            bucket: &'a FirstBindWaitBucket,
+            armed: bool,
+        }
+        impl Drop for ResetOnPanic<'_> {
+            fn drop(&mut self) {
+                if self.armed && self.state.swap(FIRST_BIND_UNSEEN, AcqRel) == FIRST_BIND_WAITED {
+                    let _g = self.bucket.mtx.lock().unwrap_or_else(|e| e.into_inner());
+                    self.bucket.cv.notify_all();
+                }
+            }
+        }
+
+        let bucket = &FIRST_BIND_WAITS[first_bind_stripe(key)];
+        loop {
+            match self.0.compare_exchange(
+                FIRST_BIND_UNSEEN,
+                FIRST_BIND_BINDING,
+                AcqRel,
+                Acquire,
+            ) {
+                Ok(_) => {
+                    let mut guard = ResetOnPanic { state: &self.0, bucket, armed: true };
+                    let result = bind();
+                    guard.armed = false;
+                    if self.0.swap(FIRST_BIND_DONE, AcqRel) == FIRST_BIND_WAITED {
+                        let _g = bucket.mtx.lock().unwrap_or_else(|e| e.into_inner());
+                        bucket.cv.notify_all();
+                    }
+                    return result;
+                }
+                Err(FIRST_BIND_DONE) => return bind(),
+                Err(_) => {
+                    let mut g = bucket.mtx.lock().unwrap_or_else(|e| e.into_inner());
+                    // Always reload under `bucket.mtx`: a concurrent finisher
+                    // could have transitioned `WAITED -> DONE` (or panicked back
+                    // to `UNSEEN`) and notified before we acquired the mutex.
+                    let mut s = self.0.load(Acquire);
+                    loop {
+                        if s == FIRST_BIND_DONE {
+                            drop(g);
+                            return bind();
+                        }
+                        if s == FIRST_BIND_UNSEEN {
+                            break;
+                        }
+                        if s == FIRST_BIND_BINDING {
+                            match self.0.compare_exchange(
+                                FIRST_BIND_BINDING,
+                                FIRST_BIND_WAITED,
+                                AcqRel,
+                                Acquire,
+                            ) {
+                                Ok(_) => {}
+                                Err(next) => {
+                                    s = next;
+                                    continue;
+                                }
+                            }
+                        }
+                        g = bucket.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                        s = self.0.load(Acquire);
+                    }
+                }
+            }
+        }
+    }
+}
+
+const LINK_CACHE_SHARDS: usize = 32;
+const LINK_CACHE_MAX_PER_SHARD: usize = 512;
+
+#[repr(align(64))]
+struct LinkCacheShard<K, V> {
+    map: RwLock<Option<crate::host::FastMap<K, V>>>,
+    tick: std::sync::atomic::AtomicU64,
+}
+
+impl<K, V> LinkCacheShard<K, V> {
+    const fn new() -> Self {
+        Self {
+            map: RwLock::new(None),
+            tick: std::sync::atomic::AtomicU64::new(1),
+        }
+    }
+
+    #[inline]
+    fn next_tick(&self) -> u64 {
+        self.tick.fetch_add(1, Relaxed)
+    }
+}
+
+type LinkWait<T> = Arc<(Mutex<Option<Option<T>>>, std::sync::Condvar)>;
+
+enum LinkSlot<E, T> {
+    InFlight(LinkWait<T>),
+    Ready { entry: E, last_used: std::sync::atomic::AtomicU64 },
+}
+
+struct MeshLinkEntry {
+    ms: Weak<Shader>,
+    ps: Weak<Shader>,
+    dxil: Option<Arc<[u8]>>,
+}
+
+struct PixelLinkEntry {
+    ps: Weak<Shader>,
+    dxil: Arc<[u8]>,
+}
+
+struct RectGsEntry {
+    vs: Weak<Shader>,
+    ps: Option<Weak<Shader>>,
+    dxil: Arc<[u8]>,
+}
+
+static MESH_LINK_CACHE: [LinkCacheShard<(usize, usize, u8), LinkSlot<MeshLinkEntry, Option<Arc<[u8]>>>>; LINK_CACHE_SHARDS] =
+    [const { LinkCacheShard::new() }; LINK_CACHE_SHARDS];
+static PIXEL_LINK_CACHE: [LinkCacheShard<(usize, u8), LinkSlot<PixelLinkEntry, Arc<[u8]>>>; LINK_CACHE_SHARDS] =
+    [const { LinkCacheShard::new() }; LINK_CACHE_SHARDS];
+static RECT_GS_CACHE: [LinkCacheShard<(usize, usize, u8), LinkSlot<RectGsEntry, Arc<[u8]>>>; LINK_CACHE_SHARDS] =
+    [const { LinkCacheShard::new() }; LINK_CACHE_SHARDS];
+
+#[inline]
+fn link_cache_shard(key: usize) -> usize {
+    ((key as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 59) as usize & (LINK_CACHE_SHARDS - 1)
+}
+
+fn evict_link_shard<K: Eq + std::hash::Hash + Copy, E, T>(
+    map: &mut crate::host::FastMap<K, LinkSlot<E, T>>,
+    alive: impl Fn(&E) -> bool,
+) {
+    if map.len() < LINK_CACHE_MAX_PER_SHARD {
+        return;
+    }
+    map.retain(|_, v| match v {
+        LinkSlot::InFlight(_) => true,
+        LinkSlot::Ready { entry, .. } => alive(entry),
+    });
+    if map.len() < LINK_CACHE_MAX_PER_SHARD {
+        return;
+    }
+    // Evict only the oldest ~25% of Ready entries instead of clearing the whole shard.
+    let mut ages: Vec<(u64, K)> = map
+        .iter()
+        .filter_map(|(&k, v)| match v {
+            LinkSlot::Ready { last_used, .. } => Some((last_used.load(Relaxed), k)),
+            LinkSlot::InFlight(_) => None,
+        })
+        .collect();
+    let drop_count = (ages.len() / 4).max(1);
+    if drop_count < ages.len() {
+        ages.select_nth_unstable_by_key(drop_count, |&(t, _)| t);
+    }
+    for &(_, k) in &ages[..drop_count.min(ages.len())] {
+        map.remove(&k);
+    }
+}
+
+struct InFlightGuard<'a, K: Eq + std::hash::Hash + Copy, E, T> {
+    shard: &'a LinkCacheShard<K, LinkSlot<E, T>>,
+    key: K,
+    wait: LinkWait<T>,
+    armed: bool,
+}
+
+impl<K: Eq + std::hash::Hash + Copy, E, T> Drop for InFlightGuard<'_, K, E, T> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut guard = self.shard.map.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(map) = guard.as_mut()
+                && matches!(map.get(&self.key), Some(LinkSlot::InFlight(w)) if Arc::ptr_eq(w, &self.wait))
+            {
+                map.remove(&self.key);
+            }
+            drop(guard);
+            let mut done = self.wait.0.lock().unwrap_or_else(|e| e.into_inner());
+            if done.is_none() {
+                *done = Some(None);
+            }
+            self.wait.1.notify_all();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cached_link_mesh(
+    ms: &Arc<Shader>,
+    ps: &Arc<Shader>,
+    ms_dxil: &[u8],
+    ps_dxil: &[u8],
+    masked: bool,
+    fallback: bool,
+    lean_ms: bool,
+    lean_ps: bool,
+    original_host: &victory_shader::emit::HostShader,
+) -> Result<Option<Arc<[u8]>>, Option<victory_shader::ShaderError>> {
+    let bits = u8::from(masked)
+        | (u8::from(fallback) << 1)
+        | (u8::from(lean_ms) << 2)
+        | (u8::from(lean_ps) << 3);
+    let (ms_p, ps_p) = (Arc::as_ptr(ms) as usize, Arc::as_ptr(ps) as usize);
+    let key = (ms_p, ps_p, bits);
+    let shard = &MESH_LINK_CACHE[link_cache_shard(ms_p ^ ps_p.rotate_left(17) ^ usize::from(bits))];
+    let matches_entry = |e: &MeshLinkEntry| {
+        e.ms.as_ptr() as usize == ms_p
+            && e.ps.as_ptr() as usize == ps_p
+            && e.ms.strong_count() > 0
+            && e.ps.strong_count() > 0
+    };
+    loop {
+        if let Some(hit) = shard
+            .map
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|m| match m.get(&key)? {
+                LinkSlot::Ready { entry, last_used } if matches_entry(entry) => {
+                    last_used.store(shard.next_tick(), Relaxed);
+                    Some(entry.dxil.clone())
+                }
+                _ => None,
+            })
+        {
+            return Ok(hit);
+        }
+        let wait_existing = {
+            let mut guard = shard.map.write().unwrap_or_else(|e| e.into_inner());
+            let map = guard.get_or_insert_with(Default::default);
+            match map.get(&key) {
+                Some(LinkSlot::Ready { entry, last_used }) if matches_entry(entry) => {
+                    last_used.store(shard.next_tick(), Relaxed);
+                    return Ok(entry.dxil.clone());
+                }
+                Some(LinkSlot::InFlight(w)) => Some(Arc::clone(w)),
+                _ => {
+                    let w: LinkWait<Option<Arc<[u8]>>> =
+                        Arc::new((Mutex::new(None), std::sync::Condvar::new()));
+                    map.insert(key, LinkSlot::InFlight(Arc::clone(&w)));
+                    drop(guard);
+                    let mut inflight = InFlightGuard { shard, key, wait: Arc::clone(&w), armed: true };
+                    let dxil = match victory_shader::emit::link_mesh(&ms.container, ms_dxil, ps_dxil, lean_ms) {
+                        Ok(None) => None,
+                        Ok(Some(mut linked)) => {
+                            let bytes = std::mem::take(&mut linked.dxil);
+                            if linked != *original_host {
+                                return Err(None);
+                            }
+                            Some(Arc::from(bytes))
+                        }
+                        Err(e) => return Err(Some(e)),
+                    };
+                    let tick = shard.next_tick();
+                    {
+                        let mut guard = shard.map.write().unwrap_or_else(|e| e.into_inner());
+                        let map = guard.get_or_insert_with(Default::default);
+                        evict_link_shard(map, |v| v.ms.strong_count() > 0 && v.ps.strong_count() > 0);
+                        map.insert(
+                            key,
+                            LinkSlot::Ready {
+                                entry: MeshLinkEntry {
+                                    ms: Arc::downgrade(ms),
+                                    ps: Arc::downgrade(ps),
+                                    dxil: dxil.clone(),
+                                },
+                                last_used: std::sync::atomic::AtomicU64::new(tick),
+                            },
+                        );
+                    }
+                    inflight.armed = false;
+                    {
+                        let mut done = w.0.lock().unwrap_or_else(|e| e.into_inner());
+                        *done = Some(Some(dxil.clone()));
+                        w.1.notify_all();
+                    }
+                    return Ok(dxil);
+                }
+            }
+        };
+        if let Some(w) = wait_existing {
+            let mut done = w.0.lock().unwrap_or_else(|e| e.into_inner());
+            while done.is_none() {
+                done = w.1.wait(done).unwrap_or_else(|e| e.into_inner());
+            }
+            if let Some(Some(hit)) = done.as_ref() {
+                return Ok(hit.clone());
+            }
+        }
+    }
+}
+
+fn cached_link_pixel(
+    ps: &Arc<Shader>,
+    masked: bool,
+    lean_ps: bool,
+    pixel_host: &victory_shader::emit::HostShader,
+) -> Result<Arc<[u8]>, Option<victory_shader::ShaderError>> {
+    let bits = u8::from(masked) | (u8::from(lean_ps) << 1);
+    let ps_p = Arc::as_ptr(ps) as usize;
+    let key = (ps_p, bits);
+    let shard = &PIXEL_LINK_CACHE[link_cache_shard(ps_p ^ usize::from(bits))];
+    let matches_entry = |e: &PixelLinkEntry| e.ps.as_ptr() as usize == ps_p && e.ps.strong_count() > 0;
+    loop {
+        if let Some(hit) = shard
+            .map
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|m| match m.get(&key)? {
+                LinkSlot::Ready { entry, last_used } if matches_entry(entry) => {
+                    last_used.store(shard.next_tick(), Relaxed);
+                    Some(entry.dxil.clone())
+                }
+                _ => None,
+            })
+        {
+            return Ok(hit);
+        }
+        let wait_existing = {
+            let mut guard = shard.map.write().unwrap_or_else(|e| e.into_inner());
+            let map = guard.get_or_insert_with(Default::default);
+            match map.get(&key) {
+                Some(LinkSlot::Ready { entry, last_used }) if matches_entry(entry) => {
+                    last_used.store(shard.next_tick(), Relaxed);
+                    return Ok(entry.dxil.clone());
+                }
+                Some(LinkSlot::InFlight(w)) => Some(Arc::clone(w)),
+                _ => {
+                    let w: LinkWait<Arc<[u8]>> =
+                        Arc::new((Mutex::new(None), std::sync::Condvar::new()));
+                    map.insert(key, LinkSlot::InFlight(Arc::clone(&w)));
+                    drop(guard);
+                    let mut inflight = InFlightGuard { shard, key, wait: Arc::clone(&w), armed: true };
+                    let mut compact =
+                        victory_shader::emit::link_pixel(&ps.container, masked, lean_ps).map_err(Some)?;
+                    let bytes = std::mem::take(&mut compact.dxil);
+                    if compact != *pixel_host {
+                        return Err(None);
+                    }
+                    let dxil: Arc<[u8]> = Arc::from(bytes);
+                    let tick = shard.next_tick();
+                    {
+                        let mut guard = shard.map.write().unwrap_or_else(|e| e.into_inner());
+                        let map = guard.get_or_insert_with(Default::default);
+                        evict_link_shard(map, |v| v.ps.strong_count() > 0);
+                        map.insert(
+                            key,
+                            LinkSlot::Ready {
+                                entry: PixelLinkEntry {
+                                    ps: Arc::downgrade(ps),
+                                    dxil: dxil.clone(),
+                                },
+                                last_used: std::sync::atomic::AtomicU64::new(tick),
+                            },
+                        );
+                    }
+                    inflight.armed = false;
+                    {
+                        let mut done = w.0.lock().unwrap_or_else(|e| e.into_inner());
+                        *done = Some(Some(dxil.clone()));
+                        w.1.notify_all();
+                    }
+                    return Ok(dxil);
+                }
+            }
+        };
+        if let Some(w) = wait_existing {
+            let mut done = w.0.lock().unwrap_or_else(|e| e.into_inner());
+            while done.is_none() {
+                done = w.1.wait(done).unwrap_or_else(|e| e.into_inner());
+            }
+            if let Some(Some(hit)) = done.as_ref() {
+                return Ok(hit.clone());
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cached_rect_list_gs(
+    vs: &Arc<Shader>,
+    ps: Option<&Arc<Shader>>,
+    vs_dxil: &[u8],
+    ps_dxil: Option<&[u8]>,
+    bits: u8,
+) -> Result<Arc<[u8]>, victory_shader::ShaderError> {
+    let vs_p = Arc::as_ptr(vs) as usize;
+    let ps_p = ps.map_or(0, |s| Arc::as_ptr(s) as usize);
+    let key = (vs_p, ps_p, bits);
+    let shard = &RECT_GS_CACHE[link_cache_shard(vs_p ^ ps_p.rotate_left(13) ^ usize::from(bits))];
+    let matches_entry = |e: &RectGsEntry| {
+        e.vs.as_ptr() as usize == vs_p
+            && e.vs.strong_count() > 0
+            && match (&e.ps, ps) {
+                (None, None) => true,
+                (Some(w), Some(_)) => w.as_ptr() as usize == ps_p && w.strong_count() > 0,
+                _ => false,
+            }
+    };
+    loop {
+        if let Some(hit) = shard
+            .map
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|m| match m.get(&key)? {
+                LinkSlot::Ready { entry, last_used } if matches_entry(entry) => {
+                    last_used.store(shard.next_tick(), Relaxed);
+                    Some(entry.dxil.clone())
+                }
+                _ => None,
+            })
+        {
+            return Ok(hit);
+        }
+        let wait_existing = {
+            let mut guard = shard.map.write().unwrap_or_else(|e| e.into_inner());
+            let map = guard.get_or_insert_with(Default::default);
+            match map.get(&key) {
+                Some(LinkSlot::Ready { entry, last_used }) if matches_entry(entry) => {
+                    last_used.store(shard.next_tick(), Relaxed);
+                    return Ok(entry.dxil.clone());
+                }
+                Some(LinkSlot::InFlight(w)) => Some(Arc::clone(w)),
+                _ => {
+                    let w: LinkWait<Arc<[u8]>> =
+                        Arc::new((Mutex::new(None), std::sync::Condvar::new()));
+                    map.insert(key, LinkSlot::InFlight(Arc::clone(&w)));
+                    drop(guard);
+                    let mut inflight = InFlightGuard { shard, key, wait: Arc::clone(&w), armed: true };
+                    let gs: Arc<[u8]> = Arc::from(victory_shader::emit::rect_list_gs(vs_dxil, ps_dxil)?);
+                    let tick = shard.next_tick();
+                    {
+                        let mut guard = shard.map.write().unwrap_or_else(|e| e.into_inner());
+                        let map = guard.get_or_insert_with(Default::default);
+                        evict_link_shard(map, |v| {
+                            v.vs.strong_count() > 0
+                                && v.ps.as_ref().is_none_or(|p| p.strong_count() > 0)
+                        });
+                        map.insert(
+                            key,
+                            LinkSlot::Ready {
+                                entry: RectGsEntry {
+                                    vs: Arc::downgrade(vs),
+                                    ps: ps.map(Arc::downgrade),
+                                    dxil: gs.clone(),
+                                },
+                                last_used: std::sync::atomic::AtomicU64::new(tick),
+                            },
+                        );
+                    }
+                    inflight.armed = false;
+                    {
+                        let mut done = w.0.lock().unwrap_or_else(|e| e.into_inner());
+                        *done = Some(Some(gs.clone()));
+                        w.1.notify_all();
+                    }
+                    return Ok(gs);
+                }
+            }
+        };
+        if let Some(w) = wait_existing {
+            let mut done = w.0.lock().unwrap_or_else(|e| e.into_inner());
+            while done.is_none() {
+                done = w.1.wait(done).unwrap_or_else(|e| e.into_inner());
+            }
+            if let Some(Some(hit)) = done.as_ref() {
+                return Ok(hit.clone());
+            }
+        }
     }
 }
 
@@ -1224,9 +1747,10 @@ impl HostPipeline {
         lean: LeanStages,
     ) -> Option<HostPipeline> {
         let _zone = victory_tracy::zone!("host pipeline", "{shaders:?}");
-        // For the report when the host device is removed: what this thread
-        // has on disk from here on.
-        super::blobs::label(format!("{shaders:?}"));
+        // Format the shader list once and reuse it for diagnostics label,
+        // `BuiltPipeline::name`, and host debug naming.
+        let pso_name: Arc<str> = format!("{shaders:?}").into();
+        super::blobs::label_arc(Arc::clone(&pso_name));
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
         let compute = match shaders {
             [cs] if cs.stage == "compute" => Some(cs),
@@ -1284,6 +1808,9 @@ impl HostPipeline {
             let selected = translation(s, masked, fallback, lean.of(i))?;
             can_fallback |= lean.can_fallback(fallback, i, masked, selected.replaced);
         }
+        if compute.is_none() && g.is_none() {
+            return refuse("graphics state not kept (plain description)", shaders);
+        }
         let mut dxils: Vec<Option<Arc<[u8]>>> = stages
             .iter()
             .enumerate()
@@ -1296,38 +1823,41 @@ impl HostPipeline {
         if let Some(ms) = mesh.filter(|_| dxils.len() == 2) {
             let original = translation(ms, false, fallback, lean.of(0))?;
             if !original.replaced && !ms.container.is_empty() {
-                let linked = victory_shader::emit::link_mesh(
-                    &ms.container, dxils[0].as_deref()?, dxils[1].as_deref()?, lean.of(0),
+                let (ps, _, masked) = stages[1];
+                let linked = cached_link_mesh(
+                    ms,
+                    ps,
+                    dxils[0].as_deref()?,
+                    dxils[1].as_deref()?,
+                    masked,
+                    fallback,
+                    lean.of(0),
+                    lean.of(1),
+                    &original.host,
                 );
                 match linked {
                     Ok(None) => {}
-                    Ok(Some(mut linked)) => {
-                        let bytes = std::mem::take(&mut linked.dxil);
-                        if linked != original.host {
-                            return refuse("linked mesh binding ABI changed", shaders);
-                        }
-                        dxils[0] = Some(Arc::from(bytes));
-                        let (ps, _, masked) = stages[1];
+                    Ok(Some(linked_dxil)) => {
+                        dxils[0] = Some(linked_dxil);
                         let pixel = translation(ps, masked, fallback, lean.of(1))?;
                         if !pixel.replaced && !ps.container.is_empty() {
-                            let mut compact = victory_shader::emit::link_pixel(&ps.container, masked, lean.of(1))
-                                .map_err(|e| tracing::warn!(?shaders, %e, "pixel signature link failed")).ok()?;
-                            let bytes = std::mem::take(&mut compact.dxil);
-                            if compact != pixel.host {
-                                return refuse("linked pixel binding ABI changed", shaders);
+                            match cached_link_pixel(ps, masked, lean.of(1), &pixel.host) {
+                                Ok(compact_dxil) => dxils[1] = Some(compact_dxil),
+                                Err(None) => return refuse("linked pixel binding ABI changed", shaders),
+                                Err(Some(e)) => {
+                                    tracing::warn!(?shaders, %e, "pixel signature link failed");
+                                    return None;
+                                }
                             }
-                            dxils[1] = Some(Arc::from(bytes));
                         }
                     }
-                    Err(error) => {
+                    Err(None) => return refuse("linked mesh binding ABI changed", shaders),
+                    Err(Some(error)) => {
                         tracing::warn!(?shaders, %error, "mesh signature link failed");
                         return None;
                     }
                 }
             }
-        }
-        if compute.is_none() && g.is_none() {
-            return refuse("graphics state not kept (plain description)", shaders);
         }
         let host = host()?;
         let any_stage_stores = stages
@@ -1355,10 +1885,11 @@ impl HostPipeline {
         let mut shared_sys_srvs: Vec<(u8, u32)> = Vec::new();
 
         // The root signature the translated shaders' bindings define.
-        let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
-        // The ranges table parameters point at, alive until the root
-        // signature is made.
-        let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
+        let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::with_capacity(24);
+        // Inline stack storage for descriptor ranges (eliminates 6-16 Box allocs
+        // per PSO); pointers are patched once `ranges` stops growing.
+        let mut ranges: smallvec::SmallVec<[D3D12_DESCRIPTOR_RANGE1; 16]> = smallvec::SmallVec::new();
+        let mut table_patches: smallvec::SmallVec<[(usize, usize); 16]> = smallvec::SmallVec::new();
         let mut samplers = Vec::new();
         // Where the driver keeps the static samplers (`super::samplers`).
         let mut places: Vec<u8> = Vec::new();
@@ -1456,7 +1987,8 @@ impl HostPipeline {
                         } else {
                             D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
                         };
-                        ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                        let r_idx = ranges.len();
+                        ranges.push(D3D12_DESCRIPTOR_RANGE1 {
                             RangeType: if uav {
                                 D3D12_DESCRIPTOR_RANGE_TYPE_UAV
                             } else {
@@ -1467,15 +1999,16 @@ impl HostPipeline {
                             RegisterSpace: ROOT_CBV_SPACE,
                             Flags: range_flags,
                             OffsetInDescriptorsFromTableStart: 0,
-                        }));
-                        let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
-                        out.push((slot, params.len() as u32));
+                        });
+                        let p_idx = params.len();
+                        table_patches.push((p_idx, r_idx));
+                        out.push((slot, p_idx as u32));
                         params.push(D3D12_ROOT_PARAMETER1 {
                             ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
                             Anonymous: D3D12_ROOT_PARAMETER1_0 {
                                 DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
                                     NumDescriptorRanges: 1,
-                                    pDescriptorRanges: range,
+                                    pDescriptorRanges: std::ptr::null(),
                                 },
                             },
                             ShaderVisibility: visibility,
@@ -1558,29 +2091,31 @@ impl HostPipeline {
             let (own_tables, bundled) = t.table_srv_split();
             for &(t_reg, table_slot, entry, encoded_shape) in own_tables {
                 let range_flags = table_srv_range_flags([encoded_shape], any_stage_stores);
-                ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                let r_idx = ranges.len();
+                ranges.push(D3D12_DESCRIPTOR_RANGE1 {
                     RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
                     NumDescriptors: 1,
                     BaseShaderRegister: u32::from(t_reg),
                     RegisterSpace: victory_shader::emit::PROMOTED_TABLE_SRV_SPACE,
                     Flags: range_flags,
                     OffsetInDescriptorsFromTableStart: 0,
-                }));
-                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
+                });
                 let shift_idx = if encoded_shape == 11 {
                     15u8.saturating_sub(t_reg)
                 } else {
                     0xFF
                 };
+                let p_idx = params.len();
+                table_patches.push((p_idx, r_idx));
                 stage
                     .promoted_table_srvs
-                    .push((shift_idx, table_slot, entry, encoded_shape, params.len() as u32));
+                    .push((shift_idx, table_slot, entry, encoded_shape, p_idx as u32));
                 params.push(D3D12_ROOT_PARAMETER1 {
                     ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
                     Anonymous: D3D12_ROOT_PARAMETER1_0 {
                         DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
                             NumDescriptorRanges: 1,
-                            pDescriptorRanges: range,
+                            pDescriptorRanges: std::ptr::null(),
                         },
                     },
                     ShaderVisibility: visibility,
@@ -1588,17 +2123,19 @@ impl HostPipeline {
             }
             // The bundle: one range over the registers of its views.
             if let Some((first_reg, count)) = t.bundle_range() {
-                ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                let r_idx = ranges.len();
+                ranges.push(D3D12_DESCRIPTOR_RANGE1 {
                     RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
                     NumDescriptors: u32::from(count),
                     BaseShaderRegister: u32::from(first_reg),
                     RegisterSpace: victory_shader::emit::PROMOTED_TABLE_SRV_SPACE,
                     Flags: table_srv_range_flags(bundled.iter().map(|e| e.3), any_stage_stores),
                     OffsetInDescriptorsFromTableStart: 0,
-                }));
-                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
+                });
+                let p_idx = params.len();
+                table_patches.push((p_idx, r_idx));
                 stage.promoted_bundle = Some(BundlePlan {
-                    param: params.len() as u32,
+                    param: p_idx as u32,
                     count,
                     entries: bundled
                         .iter()
@@ -1617,7 +2154,7 @@ impl HostPipeline {
                     Anonymous: D3D12_ROOT_PARAMETER1_0 {
                         DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
                             NumDescriptorRanges: 1,
-                            pDescriptorRanges: range,
+                            pDescriptorRanges: std::ptr::null(),
                         },
                     },
                     ShaderVisibility: visibility,
@@ -1625,22 +2162,24 @@ impl HostPipeline {
             }
             // The promoted sampler tables: volatile descriptors in the host sampler heap.
             for &(s_reg, table_slot, first, count) in &t.promoted_samplers {
-                ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                let r_idx = ranges.len();
+                ranges.push(D3D12_DESCRIPTOR_RANGE1 {
                     RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER,
                     NumDescriptors: u32::from(count),
                     BaseShaderRegister: u32::from(s_reg),
                     RegisterSpace: victory_shader::emit::PROMOTED_TABLE_SRV_SPACE,
                     Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE,
                     OffsetInDescriptorsFromTableStart: 0,
-                }));
-                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
-                stage.promoted_samplers.push((table_slot, first, count, params.len() as u32));
+                });
+                let p_idx = params.len();
+                table_patches.push((p_idx, r_idx));
+                stage.promoted_samplers.push((table_slot, first, count, p_idx as u32));
                 params.push(D3D12_ROOT_PARAMETER1 {
                     ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
                     Anonymous: D3D12_ROOT_PARAMETER1_0 {
                         DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
                             NumDescriptorRanges: 1,
-                            pDescriptorRanges: range,
+                            pDescriptorRanges: std::ptr::null(),
                         },
                     },
                     ShaderVisibility: visibility,
@@ -1655,29 +2194,31 @@ impl HostPipeline {
                 } else {
                     D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
                 };
-                ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                let r_idx = ranges.len();
+                ranges.push(D3D12_DESCRIPTOR_RANGE1 {
                     RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
                     NumDescriptors: 1,
                     BaseShaderRegister: u32::from(u_reg),
                     RegisterSpace: victory_shader::emit::PROMOTED_TABLE_SRV_SPACE,
                     Flags: flags,
                     OffsetInDescriptorsFromTableStart: 0,
-                }));
-                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
+                });
                 let shift_idx = if (encoded_shape & 0x3F) == 11 {
                     15u8.saturating_sub(t.raw_uav_shift_base).saturating_sub(u_reg)
                 } else {
                     0xFF
                 };
+                let p_idx = params.len();
+                table_patches.push((p_idx, r_idx));
                 stage
                     .promoted_table_uavs
-                    .push((shift_idx, table_slot, entry, encoded_shape, params.len() as u32));
+                    .push((shift_idx, table_slot, entry, encoded_shape, p_idx as u32));
                 params.push(D3D12_ROOT_PARAMETER1 {
                     ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
                     Anonymous: D3D12_ROOT_PARAMETER1_0 {
                         DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
                             NumDescriptorRanges: 1,
-                            pDescriptorRanges: range,
+                            pDescriptorRanges: std::ptr::null(),
                         },
                     },
                     ShaderVisibility: visibility,
@@ -1696,17 +2237,19 @@ impl HostPipeline {
                 } else {
                     D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
                 };
-                ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                let r_idx = ranges.len();
+                ranges.push(D3D12_DESCRIPTOR_RANGE1 {
                     RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
                     NumDescriptors: u32::from(count),
                     BaseShaderRegister: u32::from(first_u),
                     RegisterSpace: victory_shader::emit::PROMOTED_TABLE_SRV_SPACE,
                     Flags: flags,
                     OffsetInDescriptorsFromTableStart: 0,
-                }));
-                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
+                });
+                let p_idx = params.len();
+                table_patches.push((p_idx, r_idx));
                 stage.promoted_uav_bundle = Some(BundlePlan {
-                    param: params.len() as u32,
+                    param: p_idx as u32,
                     count,
                     entries: t
                         .promoted_table_uavs
@@ -1726,7 +2269,7 @@ impl HostPipeline {
                     Anonymous: D3D12_ROOT_PARAMETER1_0 {
                         DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
                             NumDescriptorRanges: 1,
-                            pDescriptorRanges: range,
+                            pDescriptorRanges: std::ptr::null(),
                         },
                     },
                     ShaderVisibility: visibility,
@@ -1791,7 +2334,10 @@ impl HostPipeline {
             }
             return refuse("root signature still exceeds 64 DWORDs", shaders);
         }
-        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, flags) {
+        for &(p_idx, r_idx) in &table_patches {
+            params[p_idx].Anonymous.DescriptorTable.pDescriptorRanges = &ranges[r_idx];
+        }
+        let (root, root_unk, root_blob) = match root_signature(&host.device, &params, &samplers, flags) {
             Ok(root) => root,
             Err(e) if can_fallback => {
                 tracing::warn!(
@@ -1887,7 +2433,7 @@ impl HostPipeline {
                 Err(e) => return rejected("compute", e),
             };
             tracing::trace!(?shaders, "host pipeline: made");
-            crate::host::name(&pso, || format!("{shaders:?}"));
+            crate::host::name(&pso, || pso_name.to_string());
             let group_base = bound.first().and_then(|stage| {
                 let (param, _) = stage.user_data?;
                 let base = victory_shader::RootType::Other(victory_shader::emit::USER_GROUP_BASE);
@@ -1895,7 +2441,6 @@ impl HostPipeline {
                 Some((param, word.index))
             });
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
-            let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Some(HostPipeline {
                 bind_trace: BindTrace::new(name),
                 compute: true,
@@ -1905,7 +2450,7 @@ impl HostPipeline {
                 pso_unk,
                 root_unk,
                 stages: bound,
-                name: format!("{shaders:?}").into(),
+                name: pso_name,
                 slots: 0,
                 inputs: Arc::from([]),
                 input_ranges: [(0, 0); 32],
@@ -1960,9 +2505,8 @@ impl HostPipeline {
                 Err(e) => return rejected("mesh", e),
             };
             tracing::trace!(?shaders, "host mesh pipeline: made");
-            crate::host::name(&pso, || format!("{shaders:?}"));
+            crate::host::name(&pso, || pso_name.to_string());
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
-            let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Some(HostPipeline {
                 bind_trace: BindTrace::new(name),
                 compute: false,
@@ -1972,7 +2516,7 @@ impl HostPipeline {
                 pso_unk,
                 root_unk,
                 stages: bound,
-                name: format!("{shaders:?}").into(),
+                name: pso_name,
                 slots: 0,
                 inputs: Arc::from([]),
                 input_ranges: [(0, 0); 32],
@@ -1991,10 +2535,17 @@ impl HostPipeline {
         // shader made — unless a zero-GS vertex replacement is active and
         // expands each rectangle directly into two CCW triangles (`3 -> 6`
         // vertices), eliminating NVIDIA Ampere's GS VPC/serializer overhead.
-        let mut rect_gs = None;
+        let mut rect_gs: Option<Arc<[u8]>> = None;
         if g.topology.0 == RECTANGLES && !zero_gs_rect {
-            let vs = dxils[0].as_deref()?;
-            match victory_shader::emit::rect_list_gs(vs, dxils.get(1).and_then(|o| o.as_deref())) {
+            let vs_dxil = dxils[0].as_deref()?;
+            let ps_dxil = dxils.get(1).and_then(|o| o.as_deref());
+            let vs_shader = stages[0].0;
+            let ps_shader = stages.get(1).map(|&(s, _, _)| s);
+            let gs_bits = u8::from(fallback)
+                | (u8::from(lean.of(0)) << 1)
+                | (u8::from(stages.get(1).is_some_and(|s| s.2)) << 2)
+                | (u8::from(lean.of(1)) << 3);
+            match cached_rect_list_gs(vs_shader, ps_shader, vs_dxil, ps_dxil, gs_bits) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
             }
@@ -2039,11 +2590,11 @@ impl HostPipeline {
         };
         // A pipeline with the geometry stage or zero-GS rectangle expansion
         // has a name of its own on disk; the others keep theirs.
-        let name = |gs: Option<&Vec<u8>>| match gs {
+        let name = |gs: Option<&[u8]>| match gs {
             Some(gs) => super::blobs::name(
                 "graphics rectangles",
                 &root_blob,
-                &[code_bytes(&code(0)), code_bytes(&code(1)), &gs[..]],
+                &[code_bytes(&code(0)), code_bytes(&code(1)), gs],
                 &state,
             ),
             None if zero_gs_rect => super::blobs::name(
@@ -2077,7 +2628,7 @@ impl HostPipeline {
         // Before the host compiles it: a crash in the driver's compiler
         // leaves this line without the "made" line after it.
         tracing::trace!(?shaders, "host pipeline: creating");
-        let mut blob = name(rect_gs.as_ref());
+        let mut blob = name(rect_gs.as_deref());
         let mut made = make(&desc, &blob);
         if made.is_err() && super::blobs::passed_over() {
             // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
@@ -2097,7 +2648,7 @@ impl HostPipeline {
             Err(e) => return rejected("graphics", e),
         };
         tracing::trace!(?shaders, "host pipeline: made");
-        crate::host::name(&pso, || format!("{shaders:?}"));
+        crate::host::name(&pso, || pso_name.to_string());
         tracing::trace!(
             ?shaders,
             depth = ?g.depth,
@@ -2110,7 +2661,6 @@ impl HostPipeline {
         );
         let (inputs, input_ranges) = input_layout(if zero_gs_rect { Vec::new() } else { g.elements() });
         let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
-        let root_unk = root.cast::<windows::core::IUnknown>().ok();
         Some(HostPipeline {
             bind_trace: BindTrace::new(blob),
             compute: false,
@@ -2120,7 +2670,7 @@ impl HostPipeline {
             pso_unk,
             root_unk,
             stages: bound,
-            name: format!("{shaders:?}").into(),
+            name: pso_name,
             slots: if zero_gs_rect { 0 } else { g.slots() },
             inputs,
             input_ranges,
@@ -2136,6 +2686,7 @@ impl HostPipeline {
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
             group_base: None,
+            #[cfg(feature = "diagnostics")]
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
@@ -2164,6 +2715,8 @@ impl HostPipeline {
                     b.RenderTargetWriteMask
                 )
             },
+            #[cfg(not(feature = "diagnostics"))]
+            state: String::new(),
         })
     }
 }
@@ -2197,13 +2750,33 @@ fn with_cached<D>(
 #[repr(C, align(8))]
 struct Sub<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
 
+struct CachedDevice2(usize, ID3D12Device2);
+// SAFETY: `ID3D12Device2` is free-threaded and lives for the process.
+unsafe impl Send for CachedDevice2 {}
+// SAFETY: as above.
+unsafe impl Sync for CachedDevice2 {}
+
+static DEVICE2_CACHE: OnceLock<CachedDevice2> = OnceLock::new();
+
+fn device2_for(device: &ID3D12Device) -> windows::core::Result<ID3D12Device2> {
+    use windows::core::Interface;
+    let raw = device.as_raw() as usize;
+    if let Some(c) = DEVICE2_CACHE.get()
+        && c.0 == raw
+    {
+        return Ok(c.1.clone());
+    }
+    let d2 = device.cast::<ID3D12Device2>()?;
+    let _ = DEVICE2_CACHE.set(CachedDevice2(raw, d2.clone()));
+    Ok(d2)
+}
+
 fn stream_pipeline<S>(
     device: &ID3D12Device,
     stream: &mut S,
     name: &str,
     kind: &str,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    use windows::core::Interface;
     /// The stream with a cached pipeline after its subobjects
     /// (`pipeline::blobs`).
     #[repr(C)]
@@ -2215,7 +2788,7 @@ fn stream_pipeline<S>(
         SizeInBytes: size_of::<S>(),
         pPipelineStateSubobjectStream: std::ptr::from_mut(stream).cast(),
     };
-    let device = device.cast::<ID3D12Device2>()?;
+    let device = device2_for(device)?;
     super::blobs::pipeline(
         name,
         kind,
@@ -2448,17 +3021,44 @@ struct StaticSamplerKey {
 struct RootKey {
     device: usize,
     flags: i32,
-    params: Vec<RootParamKey>,
-    samplers: Vec<StaticSamplerKey>,
+    params: smallvec::SmallVec<[RootParamKey; 24]>,
+    samplers: smallvec::SmallVec<[StaticSamplerKey; 12]>,
 }
 
-struct CachedRoot(ID3D12RootSignature, Arc<[u8]>);
+struct CachedRoot {
+    root: ID3D12RootSignature,
+    root_unk: Option<windows::core::IUnknown>,
+    bytes: Arc<[u8]>,
+}
 // SAFETY: D3D12 root signatures are immutable, free-threaded COM objects.
 unsafe impl Send for CachedRoot {}
 // SAFETY: as above.
 unsafe impl Sync for CachedRoot {}
 
-static ROOT_CACHE: RwLock<Option<HashMap<RootKey, CachedRoot>>> = RwLock::new(None);
+const ROOT_CACHE_SHARDS: usize = 32;
+
+#[repr(align(64))]
+struct RootCacheShard(RwLock<Option<crate::host::FastMap<RootKey, CachedRoot>>>);
+
+static ROOT_CACHE: [RootCacheShard; ROOT_CACHE_SHARDS] =
+    [const { RootCacheShard(RwLock::new(None)) }; ROOT_CACHE_SHARDS];
+
+#[inline]
+fn root_cache_shard(key: &RootKey) -> usize {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    key.device.hash(&mut h);
+    key.flags.hash(&mut h);
+    key.params.len().hash(&mut h);
+    key.samplers.len().hash(&mut h);
+    if let Some(first) = key.params.first() {
+        first.hash(&mut h);
+    }
+    if let Some(last) = key.params.last() {
+        last.hash(&mut h);
+    }
+    (h.finish() as usize) & (ROOT_CACHE_SHARDS - 1)
+}
 
 fn root_key(
     device: &ID3D12Device,
@@ -2547,15 +3147,17 @@ fn root_signature(
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     flags: D3D12_ROOT_SIGNATURE_FLAGS,
-) -> windows::core::Result<(ID3D12RootSignature, Arc<[u8]>)> {
+) -> windows::core::Result<(ID3D12RootSignature, Option<windows::core::IUnknown>, Arc<[u8]>)> {
     let key = root_key(device, params, samplers, flags);
-    if let Some(cached) = ROOT_CACHE
+    let shard = &ROOT_CACHE[root_cache_shard(&key)];
+    if let Some(cached) = shard
+        .0
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .and_then(|map| map.get(&key))
     {
-        return Ok((cached.0.clone(), cached.1.clone()));
+        return Ok((cached.root.clone(), cached.root_unk.clone(), cached.bytes.clone()));
     }
     let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
         Version: windows::Win32::Graphics::Direct3D12::D3D_ROOT_SIGNATURE_VERSION_1_1,
@@ -2587,11 +3189,15 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        (device.CreateRootSignature(0, bytes)?, Arc::<[u8]>::from(bytes))
+        (device.CreateRootSignature::<ID3D12RootSignature>(0, bytes)?, Arc::<[u8]>::from(bytes))
     };
-    let mut cache = ROOT_CACHE.write().unwrap_or_else(|e| e.into_inner());
-    let entry = cache.get_or_insert_with(HashMap::new).entry(key).or_insert_with(|| CachedRoot(root, bytes));
-    Ok((entry.0.clone(), entry.1.clone()))
+    let root_unk = root.cast::<windows::core::IUnknown>().ok();
+    let mut cache = shard.0.write().unwrap_or_else(|e| e.into_inner());
+    let entry = cache
+        .get_or_insert_with(Default::default)
+        .entry(key)
+        .or_insert_with(|| CachedRoot { root, root_unk, bytes });
+    Ok((entry.root.clone(), entry.root_unk.clone(), entry.bytes.clone()))
 }
 
 #[cfg(test)]

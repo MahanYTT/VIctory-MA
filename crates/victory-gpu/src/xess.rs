@@ -341,7 +341,9 @@ struct State {
     exposure_multiplier: f32,
     /// Only a successful immediately preceding dispatch preserves history.
     evaluated: bool,
-    zero_mask: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+    /// Fallback zero responsive mask plus whether it was created directly in
+    /// `D3D12_BARRIER_LAYOUT_SHADER_RESOURCE` (needing zero per-frame barriers).
+    zero_mask: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool)>,
 }
 
 // SAFETY: the runtime's context is used under `state`'s lock alone.
@@ -568,7 +570,7 @@ fn ensure_zero_mask(
     s: &mut State,
     list: &crate::host::HostList,
     max_render: [u32; 2],
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool)> {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
     if list.compute {
@@ -579,37 +581,71 @@ fn ensure_zero_mask(
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         let w = max_render[0].max(1);
         let h = max_render[1].max(1);
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: u64::from(w),
-            Height: h,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: DXGI_FORMAT_R8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
-            Flags: D3D12_RESOURCE_FLAG_NONE,
-            ..Default::default()
-        };
         let mut tex: Option<ID3D12Resource> = None;
-        // SAFETY: committed zero-initialized default-heap R8_UNORM fallback mask texture
-        // (no CREATE_NOT_ZEROED flag, so D3D12 zeroes backing memory on creation).
-        let created = unsafe {
-            host.device.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &desc,
-                D3D12_RESOURCE_STATE_COMMON,
-                None,
-                &mut tex,
-            )
+        let mut always_srv = false;
+        let created = if let Ok(device10) = host.device.cast::<ID3D12Device10>() {
+            let desc1 = D3D12_RESOURCE_DESC1 {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: u64::from(w),
+                Height: h,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                Flags: D3D12_RESOURCE_FLAG_NONE,
+                ..Default::default()
+            };
+            // SAFETY: committed zero-initialized default-heap R8_UNORM fallback mask texture
+            // created directly in `SHADER_RESOURCE` (read-only for its lifetime, no `CREATE_NOT_ZEROED`).
+            let res = unsafe {
+                device10.CreateCommittedResource3(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc1,
+                    D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+                    None,
+                    None,
+                    None,
+                    &mut tex,
+                )
+            };
+            if res.is_ok() {
+                always_srv = true;
+            }
+            res
+        } else {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: u64::from(w),
+                Height: h,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                Flags: D3D12_RESOURCE_FLAG_NONE,
+                ..Default::default()
+            };
+            // SAFETY: committed zero-initialized default-heap R8_UNORM fallback mask texture
+            // (no CREATE_NOT_ZEROED flag, so D3D12 zeroes backing memory on creation).
+            unsafe {
+                host.device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut tex,
+                )
+            }
         };
         match created {
             Ok(()) => {
-                if let Some(ref t) = tex {
-                    crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, t);
+                if let Some(t) = tex {
+                    crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
+                    s.zero_mask = Some((t, always_srv));
                 }
-                s.zero_mask = tex;
             }
             Err(err) => {
                 static SAID: AtomicBool = AtomicBool::new(false);
@@ -625,21 +661,24 @@ fn ensure_zero_mask(
             }
         }
     }
-    let tex = s.zero_mask.clone()?;
-    // Per-dispatch COMMON -> SHADER_RESOURCE (restored after execute) avoids a
-    // recording-time readiness latch breaking if an earlier command list is dropped.
-    list.note_gpu_work();
-    list.flush_pending_barriers();
-    crate::barriers::record_textures(
-        &list.list,
-        &[crate::barriers::whole_texture(
-            &tex,
-            [crate::barriers::SYNC_ALL, crate::barriers::SYNC_ALL_SHADING],
-            [crate::barriers::ACCESS_COMMON, crate::barriers::ACCESS_SHADER_RESOURCE],
-            [crate::barriers::LAYOUT_COMMON, crate::barriers::LAYOUT_SHADER_RESOURCE],
-        )],
-    );
-    Some(tex)
+    let (tex, always_srv) = s.zero_mask.as_ref()?;
+    let tex = tex.clone();
+    if !*always_srv {
+        // Fallback when `ID3D12Device10` is unavailable: transition COMMON -> SHADER_RESOURCE
+        // with `SYNC_NONE`/`ACCESS_NO_ACCESS` (read-only resource, no prior writer to drain).
+        list.note_gpu_work();
+        list.flush_pending_barriers();
+        crate::barriers::record_textures(
+            &list.list,
+            &[crate::barriers::whole_texture(
+                &tex,
+                [crate::barriers::SYNC_NONE, crate::barriers::SYNC_ALL_SHADING],
+                [crate::barriers::ACCESS_NO_ACCESS, crate::barriers::ACCESS_SHADER_RESOURCE],
+                [crate::barriers::LAYOUT_COMMON, crate::barriers::LAYOUT_SHADER_RESOURCE],
+            )],
+        );
+    }
+    Some((tex, *always_srv))
 }
 
 /// The jitter as passed: the title's, or flipped (`VICTORY_XESS_JITTER=negate`).
@@ -748,10 +787,12 @@ pub(crate) fn dispatch(
         let mask_ptr = if let Some(r) = eff_reactive {
             Some(r.as_raw())
         } else if crate::worldprops::enabled() {
-            if let Some(z) = ensure_zero_mask(&mut s, list, ctx.max_render) {
+            if let Some((z, always_srv)) = ensure_zero_mask(&mut s, list, ctx.max_render) {
                 let raw_z = z.as_raw();
                 list.keep(&z);
-                used_zero_mask = Some(z);
+                if !always_srv {
+                    used_zero_mask = Some(z);
+                }
                 Some(raw_z)
             } else {
                 None
@@ -849,8 +890,8 @@ pub(crate) fn dispatch(
                     &list.list,
                     &[crate::barriers::whole_texture(
                         z,
-                        [crate::barriers::SYNC_ALL_SHADING, crate::barriers::SYNC_ALL],
-                        [crate::barriers::ACCESS_SHADER_RESOURCE, crate::barriers::ACCESS_COMMON],
+                        [crate::barriers::SYNC_ALL_SHADING, crate::barriers::SYNC_NONE],
+                        [crate::barriers::ACCESS_SHADER_RESOURCE, crate::barriers::ACCESS_NO_ACCESS],
                         [crate::barriers::LAYOUT_SHADER_RESOURCE, crate::barriers::LAYOUT_COMMON],
                     )],
                 );
@@ -895,8 +936,8 @@ pub(crate) fn dispatch(
                 &list.list,
                 &[crate::barriers::whole_texture(
                     z,
-                    [crate::barriers::SYNC_ALL_SHADING, crate::barriers::SYNC_ALL],
-                    [crate::barriers::ACCESS_SHADER_RESOURCE, crate::barriers::ACCESS_COMMON],
+                    [crate::barriers::SYNC_ALL_SHADING, crate::barriers::SYNC_NONE],
+                    [crate::barriers::ACCESS_SHADER_RESOURCE, crate::barriers::ACCESS_NO_ACCESS],
                     [crate::barriers::LAYOUT_SHADER_RESOURCE, crate::barriers::LAYOUT_COMMON],
                 )],
             );

@@ -63,10 +63,39 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
     // A piece's address is not memory: its system copy is read
     // (`crate::pieces`).
     let ib = crate::pieces::readable(ib, 12, crate::pieces::Reader::PackedIndices);
-    let (Some(d0), Some(d1)) = (read::<u32>(ib), read::<u32>(ib + 4)) else {
+    let Some([d0, d1]) = read::<[u32; 2]>(ib) else {
         return 0;
     };
-    packed_len_read(d0, d1, |records| read_records((ib + 12) as *const u8, records))
+    let total = (u64::from(d0 & 0x1FFFF) * 16) as usize;
+    if total <= RECORDS_SCRATCH_KEEP {
+        return packed_len_read(d0, d1, |records| read_records((ib + 12) as *const u8, records));
+    }
+    // Stream >256 KiB record tables through the retained TLS scratch without
+    // outlier heap allocation / zero-fill / shrink churn, stopping as soon as
+    // the format maximum placement (0x1FFFF) is observed.
+    let base = (ib + 12) as *const u8;
+    let mut furthest = 0u32;
+    let ok = with_records_scratch(RECORDS_SCRATCH_KEEP, |chunk| {
+        let mut offset = 0usize;
+        while offset < total {
+            let n = (total - offset).min(RECORDS_SCRATCH_KEEP);
+            let slice = &mut chunk[..n];
+            // SAFETY: `offset < total`, staying within the record table bounds;
+            // `read_records` is VEH-guarded / kernel-backed.
+            if !read_records(unsafe { base.add(offset) }, slice) {
+                return false;
+            }
+            furthest = furthest.max(max_placement(slice));
+            if furthest == 0x1FFFF {
+                return true;
+            }
+            offset += n;
+        }
+        true
+    });
+    let blocks = u64::from(d0 & 0x1FFFF);
+    let indices = 12 + 16 * blocks + 4 * u64::from(d1);
+    indices + 2 * u64::from(if ok { furthest } else { 0x1FFFF }) + 256 + 4
 }
 
 /// [`packed_indices`] for header dwords `d0`, `d1`, its block records read
@@ -131,6 +160,21 @@ fn read_records_with(
     in_place(src, dst.as_mut_ptr(), dst.len()) || kernel(src, dst)
 }
 
+#[inline]
+fn max_placement(records: &[u8]) -> u32 {
+    let mut furthest = 0u32;
+    for r in records.chunks_exact(16) {
+        // Bit 14 of LE u32 `x` is bit 6 of `r[1]`, shifted to bit 16 (0x1_0000).
+        let x_bit = u32::from(r[1] & 0x40) << 10;
+        let y_lo = u32::from(u16::from_le_bytes([r[4], r[5]]));
+        furthest = furthest.max(x_bit | y_lo);
+        if furthest == 0x1FFFF {
+            break;
+        }
+    }
+    furthest
+}
+
 /// [`packed_indices`]'s arithmetic, for header dwords `d0`, `d1` and the
 /// block records read (none: there are none or they could not be read,
 /// and the furthest placement is the format's furthest).
@@ -138,16 +182,8 @@ fn packed_indices_len(d0: u32, d1: u32, records: &[u8]) -> u64 {
     let blocks = u64::from(d0 & 0x1FFFF);
     let triangles = 12 + 16 * blocks;
     let indices = triangles + 4 * u64::from(d1);
-    let mut furthest = 0u64;
-    for r in records.chunks_exact(16) {
-        let x = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
-        let y = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
-        furthest = furthest.max(u64::from(((x << 2) & 0x1_0000) | (y & 0xFFFF)));
-    }
-    if records.is_empty() {
-        furthest = 0x1FFFF;
-    }
-    indices + 2 * furthest + 256 + 4
+    let furthest = if records.is_empty() { 0x1FFFF } else { max_placement(records) };
+    indices + 2 * u64::from(furthest) + 256 + 4
 }
 
 /// The address a view of a ray-tracing structure names, for a shader that takes it as

@@ -148,38 +148,38 @@ struct InstFpFlags {
     dst_no_zero_sign: bool,
 }
 
-/// Per-instruction `(block, inst)` cleanliness and observability facts.
+/// Per-instruction `(block, inst)` cleanliness and observability facts, stored flat.
 #[derive(Default, Debug, Clone)]
 pub(crate) struct FpClean {
-    by_site: Vec<Vec<InstFpFlags>>,
+    block_offsets: Vec<usize>,
+    flags: Vec<InstFpFlags>,
 }
 
 impl FpClean {
+    #[inline]
+    fn site(&self, b: usize, i: usize) -> Option<&InstFpFlags> {
+        let base = *self.block_offsets.get(b)?;
+        let end = *self.block_offsets.get(b + 1)?;
+        let idx = base + i;
+        (idx < end).then(|| &self.flags[idx])
+    }
+
     #[inline]
     pub(crate) fn src_is_clean(&self, b: usize, i: usize, idx: usize) -> bool {
         if idx >= 4 {
             return false;
         }
-        self.by_site
-            .get(b)
-            .and_then(|blk| blk.get(i))
-            .is_some_and(|f| (f.clean_src >> idx) & 1 != 0)
+        self.site(b, i).is_some_and(|f| (f.clean_src >> idx) & 1 != 0)
     }
 
     #[inline]
     pub(crate) fn dst_no_flt_min(&self, b: usize, i: usize) -> bool {
-        self.by_site
-            .get(b)
-            .and_then(|blk| blk.get(i))
-            .is_some_and(|f| f.dst_no_flt_min)
+        self.site(b, i).is_some_and(|f| f.dst_no_flt_min)
     }
 
     #[inline]
     pub(crate) fn dst_no_zero_sign(&self, b: usize, i: usize) -> bool {
-        self.by_site
-            .get(b)
-            .and_then(|blk| blk.get(i))
-            .is_some_and(|f| f.dst_no_zero_sign)
+        self.site(b, i).is_some_and(|f| f.dst_no_zero_sign)
     }
 }
 
@@ -940,6 +940,10 @@ fn step_bwd(p: &Program, state: &mut BwdState, inst: &Inst, exec_all: bool) -> (
                 }
             }
         }
+        _ if matches!(&inst.fields, Fields::Sop { .. } | Fields::Smem { .. }) => {
+            // Scalar ALU / scalar memory only touch SGPRs/SCC/EXEC/M0; no VGPR
+            // cleanliness or observability state changes.
+        }
         _ => {
             let op_reads = crate::ir::operand_reads(p, inst);
             let preserves_dst = (matches!(&inst.fields, Fields::Ds { .. })
@@ -991,16 +995,19 @@ pub(crate) fn analyze(p: &Program, st: &Structured, whole: Option<&[bool]>) -> F
         .flat_map(|b| &b.insts)
         .any(modifies_f32_denorm_mode);
 
-    let mut succs: Vec<Vec<usize>> = Vec::with_capacity(n);
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
     for b in 0..n {
-        let s: Vec<usize> = p.blocks[b].exit.successors().into_iter().collect();
-        for &t in &s {
+        for t in p.blocks[b].exit.successors() {
             if t < n {
                 preds[t].push(b);
             }
         }
-        succs.push(s);
+    }
+
+    let order = crate::ir::reverse_postorder(&p.blocks);
+    let mut rpo = vec![usize::MAX; n];
+    for (rank, &b) in order.iter().enumerate() {
+        rpo[b] = rank;
     }
 
     let exec_all_at = |b: usize, i: usize| -> bool {
@@ -1015,11 +1022,14 @@ pub(crate) fn analyze(p: &Program, st: &Structured, whole: Option<&[bool]>) -> F
                 .is_none()
     };
 
-    let mut by_site: Vec<Vec<InstFpFlags>> = p
-        .blocks
-        .iter()
-        .map(|blk| vec![InstFpFlags::default(); blk.insts.len()])
-        .collect();
+    let mut block_offsets = Vec::with_capacity(n + 1);
+    let mut total_insts = 0usize;
+    for blk in &p.blocks {
+        block_offsets.push(total_insts);
+        total_insts += blk.insts.len();
+    }
+    block_offsets.push(total_insts);
+    let mut flags = vec![InstFpFlags::default(); total_insts];
 
     // --- Pass 1: Forward non-denormal cleanliness CFG fixed-point ---
     if !denorm_mode_changed {
@@ -1031,16 +1041,16 @@ pub(crate) fn analyze(p: &Program, st: &Structured, whole: Option<&[bool]>) -> F
 
         let mut fwd_in: Vec<Option<FwdState>> = vec![None; n];
         let mut fwd_out: Vec<Option<FwdState>> = vec![None; n];
-        let mut q = BinaryHeap::with_capacity(n);
+        let mut q: BinaryHeap<Reverse<(usize, usize)>> = BinaryHeap::with_capacity(n);
         let mut in_q = vec![false; n];
         for b in 0..n {
             if force_empty_entry[b] || preds[b].is_empty() {
                 fwd_in[b] = Some(FwdState::default());
-                q.push(Reverse(b));
+                q.push(Reverse((rpo[b], b)));
                 in_q[b] = true;
             }
         }
-        while let Some(Reverse(b)) = q.pop() {
+        while let Some(Reverse((_, b))) = q.pop() {
             in_q[b] = false;
             let mut st_cur = fwd_in[b].unwrap_or_default();
             for (i, inst) in p.blocks[b].insts.iter().enumerate() {
@@ -1050,7 +1060,7 @@ pub(crate) fn analyze(p: &Program, st: &Structured, whole: Option<&[bool]>) -> F
                 continue;
             }
             fwd_out[b] = Some(st_cur);
-            for &t in &succs[b] {
+            for t in p.blocks[b].exit.successors() {
                 if t >= n || force_empty_entry[t] {
                     continue;
                 }
@@ -1062,7 +1072,7 @@ pub(crate) fn analyze(p: &Program, st: &Structured, whole: Option<&[bool]>) -> F
                     Some(cur) => cur.intersect_with(st_cur),
                 };
                 if changed && !in_q[t] {
-                    q.push(Reverse(t));
+                    q.push(Reverse((rpo[t], t)));
                     in_q[t] = true;
                 }
             }
@@ -1070,9 +1080,10 @@ pub(crate) fn analyze(p: &Program, st: &Structured, whole: Option<&[bool]>) -> F
 
         for b in 0..n {
             let mut st_cur = fwd_in[b].unwrap_or_default();
+            let base = block_offsets[b];
             for (i, inst) in p.blocks[b].insts.iter().enumerate() {
                 let clean_src = step_fwd(&mut st_cur, inst, exec_all_at(b, i), wave64);
-                by_site[b][i].clean_src = clean_src;
+                flags[base + i].clean_src = clean_src;
             }
         }
     }
@@ -1084,7 +1095,7 @@ pub(crate) fn analyze(p: &Program, st: &Structured, whole: Option<&[bool]>) -> F
         let mut can_reach_end = vec![false; n];
         let mut reach_q: VecDeque<usize> = VecDeque::with_capacity(n);
         for b in 0..n {
-            if succs[b].is_empty() && p.blocks[b].exit == Exit::End {
+            if p.blocks[b].exit == Exit::End {
                 can_reach_end[b] = true;
                 reach_q.push_back(b);
             }
@@ -1097,26 +1108,27 @@ pub(crate) fn analyze(p: &Program, st: &Structured, whole: Option<&[bool]>) -> F
                 }
             }
         }
-        let mut bq = BinaryHeap::with_capacity(n);
+        let post_key = |b: usize| if rpo[b] == usize::MAX { 0 } else { order.len() - rpo[b] };
+        let mut bq: BinaryHeap<Reverse<(usize, usize)>> = BinaryHeap::with_capacity(n);
         let mut in_bq = vec![false; n];
         for b in (0..n).rev() {
-            if succs[b].is_empty() {
+            if p.blocks[b].exit.successors().is_empty() {
                 let init = if p.blocks[b].exit == Exit::End {
                     BwdState::ALL
                 } else {
                     BwdState::NONE
                 };
                 bwd_out[b] = Some(init);
-                bq.push(b);
+                bq.push(Reverse((post_key(b), b)));
                 in_bq[b] = true;
             } else if !can_reach_end[b] {
                 // Exitless loop / closed component: seed conservative NONE.
                 bwd_out[b] = Some(BwdState::NONE);
-                bq.push(b);
+                bq.push(Reverse((post_key(b), b)));
                 in_bq[b] = true;
             }
         }
-        while let Some(b) = bq.pop() {
+        while let Some(Reverse((_, b))) = bq.pop() {
             in_bq[b] = false;
             let mut st_cur = bwd_out[b].unwrap_or(BwdState::NONE);
             for (i, inst) in p.blocks[b].insts.iter().enumerate().rev() {
@@ -1135,14 +1147,15 @@ pub(crate) fn analyze(p: &Program, st: &Structured, whole: Option<&[bool]>) -> F
                     Some(cur) => cur.intersect_with(st_cur),
                 };
                 if changed && !in_bq[pred] {
-                    bq.push(pred);
+                    bq.push(Reverse((post_key(pred), pred)));
                     in_bq[pred] = true;
                 }
             }
         }
 
         for b in 0..n {
-            let mut st_cur = if succs[b].is_empty() {
+            let succs = p.blocks[b].exit.successors();
+            let mut st_cur = if succs.is_empty() {
                 if p.blocks[b].exit == Exit::End {
                     BwdState::ALL
                 } else {
@@ -1150,7 +1163,7 @@ pub(crate) fn analyze(p: &Program, st: &Structured, whole: Option<&[bool]>) -> F
                 }
             } else {
                 let mut acc = BwdState::ALL;
-                for &s in &succs[b] {
+                for s in succs {
                     if let Some(sin) = bwd_in.get(s).and_then(|x| *x) {
                         acc.intersect_with(sin);
                     } else {
@@ -1160,15 +1173,16 @@ pub(crate) fn analyze(p: &Program, st: &Structured, whole: Option<&[bool]>) -> F
                 }
                 acc
             };
+            let base = block_offsets[b];
             for (i, inst) in p.blocks[b].insts.iter().enumerate().rev() {
                 let (nfm, nzs) = step_bwd(p, &mut st_cur, inst, exec_all_at(b, i));
-                by_site[b][i].dst_no_flt_min = nfm;
-                by_site[b][i].dst_no_zero_sign = nzs;
+                flags[base + i].dst_no_flt_min = nfm;
+                flags[base + i].dst_no_zero_sign = nzs;
             }
         }
     }
 
-    FpClean { by_site }
+    FpClean { block_offsets, flags }
 }
 
 #[cfg(test)]

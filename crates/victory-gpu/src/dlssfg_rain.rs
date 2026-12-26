@@ -142,12 +142,7 @@ float4 mul_row_to_prev(float4 v) {
 
 // A raindrop moved on its own (beyond camera reprojection) and downward in the world,
 // meaning it was higher (+world_up) in the previous frame.
-bool falls_val(int2 p, float d, float2 m) {
-    if (!(d > 0.0)) return false;
-    float2 fsize = float2(render_size);
-    float2 to_pixels = fsize * float2(0.5, -0.5);
-    float2 here = (float2(p) + 0.5) * (float2(2.0, -2.0) * rcp(fsize)) + float2(-1.0, 1.0);
-    float4 was = mul_row_to_prev(float4(here, d, 1.0));
+bool falls_from_was(float2 here, float4 was, float2 to_pixels, float2 m) {
     if (!(was.w > 0.0)) return false;
     float2 at = was.xy * rcp(was.w);
     float2 own = m - (at - here) * to_pixels;
@@ -160,35 +155,61 @@ bool falls_val(int2 p, float d, float2 m) {
     return du > 0.0 && (du * du) > (0.49 * moved2 * up2);
 }
 
-bool falls(int2 p) {
-    return falls_val(p, load_depth(p), load_motion(p));
+int match_quad(
+    int2 p, int2 o0, int2 o1, int2 o2, int2 o3,
+    int2 max_coord, float2 m_raw, float2 tol_raw, float d_lo, float d_hi
+) {
+    int2 q0 = clamp(p + o0, int2(0, 0), max_coord);
+    int2 q1 = clamp(p + o1, int2(0, 0), max_coord);
+    int2 q2 = clamp(p + o2, int2(0, 0), max_coord);
+    int2 q3 = clamp(p + o3, int2(0, 0), max_coord);
+    bool b0 = all(abs(motion_in.Load(int3(q0, 0)) - m_raw) < tol_raw);
+    bool b1 = all(abs(motion_in.Load(int3(q1, 0)) - m_raw) < tol_raw);
+    bool b2 = all(abs(motion_in.Load(int3(q2, 0)) - m_raw) < tol_raw);
+    bool b3 = all(abs(motion_in.Load(int3(q3, 0)) - m_raw) < tol_raw);
+    int hit = 0;
+    [branch] if (b0) { float dq = depth_in.Load(int3(q0, 0)); hit += (dq > d_lo && dq < d_hi) ? 1 : 0; }
+    [branch] if (b1) { float dq = depth_in.Load(int3(q1, 0)); hit += (dq > d_lo && dq < d_hi) ? 1 : 0; }
+    [branch] if (b2) { float dq = depth_in.Load(int3(q2, 0)); hit += (dq > d_lo && dq < d_hi) ? 1 : 0; }
+    [branch] if (b3) { float dq = depth_in.Load(int3(q3, 0)); hit += (dq > d_lo && dq < d_hi) ? 1 : 0; }
+    return hit;
 }
 
 // Little around it moves alike at the same depth (unlike a person or vehicle).
-bool thin(int2 p, float d, float2 m) {
-    float near_tol = 0.15 * max(abs(m.x), abs(m.y)) + 0.5;
-    float inv_d = rcp(d);
+// Batches 4 independent MV loads per quad so VRAM/L2 latency overlaps across
+// each concentric ring (radius 2, 4, 6, 8) and checks early-exit once per ring.
+bool thin_raw(int2 p, float d, float2 m_raw, float2 m_scaled, float2 inv_mv_scale) {
+    float near_tol = 0.15 * max(abs(m_scaled.x), abs(m_scaled.y)) + 0.5;
+    float2 tol_raw = near_tol * inv_mv_scale;
+    float d_lo = d * 0.95;
+    float d_hi = d * 1.05;
     int2 max_coord = int2(render_size) - 1;
-    int alike = 0;
-    for (int y = -8; y <= 8; y += 2) {
-        for (int x = -8; x <= 8; x += 2) {
-            int2 q = clamp(p + int2(x, y), int2(0, 0), max_coord);
-            float2 dm = abs(load_motion(q) - m);
-            if (dm.x < near_tol) {
-                if (dm.y < near_tol) {
-                    float rd = abs(load_depth(q) * inv_d - 1.0);
-                    if (rd < 0.05) {
-                        alike += 1;
-                        if (alike > 16) return false;
-                    }
-                }
-            }
+    int alike = 1; // (0, 0) always matches itself when d > 0.
+    int remaining = 80; // 8 + 16 + 24 + 32 unique ring taps.
+    [unroll] for (int ring = 2; ring <= 8; ring += 2) {
+        alike += match_quad(
+            p,
+            int2(-ring, -ring), int2(-ring, ring),
+            int2( ring, -ring), int2( ring, ring),
+            max_coord, m_raw, tol_raw, d_lo, d_hi
+        );
+        remaining -= 4;
+        for (int k = -ring + 2; k <= ring - 2; k += 2) {
+            alike += match_quad(
+                p,
+                int2(k, -ring), int2(k, ring),
+                int2(-ring, k), int2(ring, k),
+                max_coord, m_raw, tol_raw, d_lo, d_hi
+            );
+            remaining -= 4;
         }
+        if (alike > 16) return false;
+        if (alike + remaining <= 16) return true;
     }
     return true;
 }
 
-int2 behind(int2 p, float p_depth) {
+int2 behind(int2 p, float p_depth, float2 here0, float4 base_was, float ndc_step_x, float2 to_pixels) {
     int width = (int)render_size.x;
     for (int away = 1; away <= 6; ++away) {
         int2 found = p;
@@ -198,8 +219,15 @@ int2 behind(int2 p, float p_depth) {
             if (q.x < 0) continue;
             if (q.x >= width) continue;
             float d = load_depth(q);
-            float2 m = load_motion(q);
-            [branch] if (falls_val(q, d, m)) continue;
+            [branch] if (d > 0.0) {
+                float dx_ndc = float(side * away) * ndc_step_x;
+                float4 was_q = base_was + dx_ndc * to_prev_0 + (d - p_depth) * to_prev_2;
+                [branch] if (was_q.w > 0.0) {
+                    float2 here_q = float2(here0.x + dx_ndc, here0.y);
+                    float2 m = load_motion(q);
+                    [branch] if (falls_from_was(here_q, was_q, to_pixels, m)) continue;
+                }
+            }
             // Reverse-Z: smaller depth is farther behind the raindrop.
             if (d <= farthest) {
                 found = q;
@@ -213,21 +241,34 @@ int2 behind(int2 p, float p_depth) {
 
 [numthreads(8, 8, 1)]
 void main(uint3 tid : SV_DispatchThreadID) {
-    uint out_w, out_h;
-    depth_out.GetDimensions(out_w, out_h);
-    if (tid.x >= out_w) return;
-    if (tid.y >= out_h) return;
+    // When render_size is non-zero, host dispatch bounds are clamped to render_size <= out_size,
+    // avoiding a per-pixel GetDimensions (resinfo) descriptor query on every frame.
+    [branch] if (render_size.x != 0u) {
+        if (tid.x >= render_size.x) return;
+        if (tid.y >= render_size.y) return;
+    } else {
+        uint out_w, out_h;
+        depth_out.GetDimensions(out_w, out_h);
+        if (tid.x >= out_w) return;
+        if (tid.y >= out_h) return;
+    }
     int2 p = int2(tid.xy);
     float d0 = depth_in.Load(int3(p, 0));
     float2 m0_raw = motion_in.Load(int3(p, 0));
     // FXC cs_5_1 does not short-circuit && or ?:, so use nested [branch] ifs
-    // to avoid running the 9x9 thin() + behind() searches on non-rain pixels.
-    [branch] if (tid.x < render_size.x) {
-        [branch] if (tid.y < render_size.y) {
+    // to avoid running the 9x9 thin_raw() + behind() searches on non-rain pixels.
+    [branch] if (render_size.x != 0u) {
+        [branch] if (d0 > 0.0) {
+            float2 fsize = float2(render_size);
+            float2 inv_size = rcp(fsize);
+            float2 to_pixels = fsize * float2(0.5, -0.5);
+            float2 here0 = (float2(p) + 0.5) * (float2(2.0, -2.0) * inv_size) + float2(-1.0, 1.0);
+            float4 base_was = mul_row_to_prev(float4(here0, d0, 1.0));
             float2 m0 = m0_raw * mv_scale;
-            [branch] if (falls_val(p, d0, m0)) {
-                [branch] if (thin(p, d0, m0)) {
-                    int2 from = behind(p, d0);
+            [branch] if (falls_from_was(here0, base_was, to_pixels, m0)) {
+                float2 inv_mv_scale = rcp(max(abs(mv_scale), float2(1e-8, 1e-8)));
+                [branch] if (thin_raw(p, d0, m0_raw, m0, inv_mv_scale)) {
+                    int2 from = behind(p, d0, here0, base_was, 2.0 * inv_size.x, to_pixels);
                     if (from.x != p.x) {
                         d0 = depth_in.Load(int3(from, 0));
                         m0_raw = motion_in.Load(int3(from, 0));
@@ -315,7 +356,7 @@ pub(super) struct Pass {
     vectors: ID3D12Resource,
     size: [u32; 2],
     mv_format: DXGI_FORMAT,
-    heap: ID3D12DescriptorHeap,
+    heap_slice: [Option<ID3D12DescriptorHeap>; 1],
     cpu_start: usize,
     gpu_start: u64,
     step: usize,
@@ -397,7 +438,7 @@ impl Pass {
             }
             (step, cpu_start, gpu_start)
         };
-        Ok(Self { depth, vectors, size, mv_format, heap, cpu_start, gpu_start, step, slot: 0 })
+        Ok(Self { depth, vectors, size, mv_format, heap_slice: [Some(heap)], cpu_start, gpu_start, step, slot: 0 })
     }
 
     pub(super) fn ensure<'a>(
@@ -475,7 +516,7 @@ impl Pass {
                 transition(&self.depth, INPUT_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
                 transition(&self.vectors, INPUT_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
             ]);
-            list.SetDescriptorHeaps(&[Some(self.heap.clone())]);
+            list.SetDescriptorHeaps(&self.heap_slice);
             list.SetComputeRootSignature(&pipe.root);
             list.SetPipelineState(&pipe.pso);
             list.SetComputeRoot32BitConstants(0, WORDS, words.as_ptr().cast(), 0);
@@ -490,7 +531,7 @@ impl Pass {
     }
 
     pub(super) fn heap_clone(&self) -> ID3D12DescriptorHeap {
-        self.heap.clone()
+        self.heap_slice[0].clone().expect("rain pass descriptor heap")
     }
 }
 

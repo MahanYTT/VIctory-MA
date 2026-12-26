@@ -114,8 +114,12 @@ impl Live {
 }
 
 const SHARDS: usize = 64;
-const TRACK_CACHE_LEN: usize = 4096;
-const VIEW_CACHE_LEN: usize = 64;
+/// 512 sets × 2-way = 1,024 entries = 16 KiB/thread (fits inside 32–48 KiB L1d
+/// and eliminates alternating-pair conflict misses into `TRACK`).
+const TRACK_CACHE_SETS: usize = 512;
+const TRACK_CACHE_WAYS: usize = 2;
+const VIEW_CACHE_SETS: usize = 256;
+const VIEW_CACHE_WAYS: usize = 2;
 
 #[derive(Default)]
 struct RecordHasher(u64);
@@ -139,13 +143,22 @@ impl Hasher for RecordHasher {
 type RecordMap<K, V> = HashMap<K, V, BuildHasherDefault<RecordHasher>>;
 
 #[repr(align(64))]
-struct Shard<K, V>(RwLock<Option<RecordMap<K, V>>>);
+struct Shard<K, V> {
+    non_empty: std::sync::atomic::AtomicBool,
+    map: RwLock<Option<RecordMap<K, V>>>,
+}
 
 impl<K: Copy + Eq + Hash, V: Copy> Shard<K, V> {
-    const EMPTY: Self = Self(RwLock::new(None));
+    const EMPTY: Self = Self {
+        non_empty: std::sync::atomic::AtomicBool::new(false),
+        map: RwLock::new(None),
+    };
 
     fn get(&self, key: K) -> Option<V> {
-        self.0.read().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&key).copied()
+        if !self.non_empty.load(Ordering::Acquire) {
+            return None;
+        }
+        self.map.read().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&key).copied()
     }
 
     #[cold]
@@ -153,8 +166,10 @@ impl<K: Copy + Eq + Hash, V: Copy> Shard<K, V> {
         if let Some(value) = self.get(key) {
             return value;
         }
-        let mut map = self.0.write().unwrap_or_else(|e| e.into_inner());
-        *map.get_or_insert_with(Default::default).entry(key).or_insert_with(make)
+        let mut map = self.map.write().unwrap_or_else(|e| e.into_inner());
+        let val = *map.get_or_insert_with(Default::default).entry(key).or_insert_with(make);
+        self.non_empty.store(true, Ordering::Release);
+        val
     }
 }
 
@@ -163,14 +178,28 @@ fn cache_slot(hash: u64, len: usize) -> usize {
     (hash.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - len.ilog2())) as usize
 }
 
-type TrackCells = [AtomicU64; 6];
+#[repr(C, align(64))]
+struct TrackSlot([AtomicU64; 2]);
+
+type TrackCells = [TrackSlot; 3];
 type ViewKey = (usize, usize, usize);
 
+#[repr(align(64))]
+struct Aligned<T>(T);
+
+impl<T> std::ops::Deref for Aligned<T> {
+    type Target = T;
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
 thread_local! {
-    static TRACK_CACHE: [Cell<(usize, Option<&'static TrackCells>)>; TRACK_CACHE_LEN] =
-        const { [const { Cell::new((0, None)) }; TRACK_CACHE_LEN] };
-    static VIEW_CACHE: [Cell<(ViewKey, usize)>; VIEW_CACHE_LEN] =
-        const { [const { Cell::new(((0, 0, 0), 0)) }; VIEW_CACHE_LEN] };
+    static TRACK_CACHE: [Cell<[(usize, Option<&'static TrackCells>); TRACK_CACHE_WAYS]>; TRACK_CACHE_SETS] =
+        const { [const { Cell::new([(0, None); TRACK_CACHE_WAYS]) }; TRACK_CACHE_SETS] };
+    static VIEW_CACHE: [Cell<[(ViewKey, usize); VIEW_CACHE_WAYS]>; VIEW_CACHE_SETS] =
+        const { [const { Cell::new([((0, 0, 0), 0); VIEW_CACHE_WAYS]) }; VIEW_CACHE_SETS] };
 }
 
 /// The pointers a texture's state record would hold for the queue slots
@@ -182,33 +211,50 @@ static TRACK: [Shard<usize, &'static TrackCells>; SHARDS] = [const { Shard::EMPT
 /// Where record `entry` keeps pointer `kind` (0, 1) of queue slot `slot`
 /// (5 to 7).
 extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const AtomicU64 {
-    let at = ((slot - BUILT) * 2 + kind).min(5);
+    let slot_idx = slot.saturating_sub(BUILT).min(2);
+    let kind_idx = kind.min(1);
     let cells = TRACK_CACHE.with(|cache| {
-        let cached = &cache[cache_slot((entry >> 4) as u64, TRACK_CACHE_LEN)];
-        let (key, cells) = cached.get();
-        if key == entry && let Some(cells) = cells {
+        let bucket = &cache[cache_slot((entry >> 4) as u64, TRACK_CACHE_SETS)];
+        let mut ways = bucket.get();
+        if ways[0].0 == entry && let Some(cells) = ways[0].1 {
             return cells;
         }
-        let cells = TRACK[(entry >> 6) & (SHARDS - 1)]
-            .get_or_make(entry, || Box::leak(Box::new([const { AtomicU64::new(0) }; 6])));
-        cached.set((entry, Some(cells)));
+        if ways[1].0 == entry && let Some(cells) = ways[1].1 {
+            ways.swap(0, 1);
+            bucket.set(ways);
+            return cells;
+        }
+        let cells = TRACK[cache_slot((entry >> 4) as u64, SHARDS)].get_or_make(entry, || {
+            Box::leak(Box::new([
+                TrackSlot([const { AtomicU64::new(0) }; 2]),
+                TrackSlot([const { AtomicU64::new(0) }; 2]),
+                TrackSlot([const { AtomicU64::new(0) }; 2]),
+            ]))
+        });
+        ways[1] = ways[0];
+        ways[0] = (entry, Some(cells));
+        bucket.set(ways);
         cells
     });
-    &cells[at]
+    &cells[slot_idx].0[kind_idx]
 }
 
 /// After the title cleared a record it just allocated (`entry`).
 fn track_made(entry: usize, _: usize) {
-    if let Some(cells) = TRACK[(entry >> 6) & (SHARDS - 1)].get(entry) {
-        for cell in cells {
-            cell.store(0, Ordering::Relaxed);
+    if let Some(cells) = TRACK[cache_slot((entry >> 4) as u64, SHARDS)].get(entry) {
+        for slot in cells {
+            for cell in &slot.0 {
+                if cell.load(Ordering::Relaxed) != 0 {
+                    cell.store(0, Ordering::Release);
+                }
+            }
         }
     }
 }
 
 /// A view as the title keeps it (`rage_tex_view`): the texture at +8, the
 /// range of its last transition at +0x12, its descriptor at +0x18.
-#[repr(C, align(16))]
+#[repr(C, align(64))]
 struct View([u8; 32]);
 
 /// An added thread's views of the shadow maps' depth targets, by the row,
@@ -228,19 +274,33 @@ extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
         hash.write_usize(row >> 3);
         hash.write_usize(key.1);
         hash.write_usize(index);
-        let cached = &cache[cache_slot(hash.finish(), VIEW_CACHE_LEN)];
-        let (known, view) = cached.get();
-        if known == key && view != 0 {
-            return view;
+        let h = hash.finish();
+        let bucket = &cache[cache_slot(h, VIEW_CACHE_SETS)];
+        let mut ways = bucket.get();
+        if ways[0].0 == key && ways[0].1 != 0 {
+            return ways[0].1;
         }
-        let shard = (hash.finish() >> 48) as usize & (SHARDS - 1);
+        if ways[1].0 == key && ways[1].1 != 0 {
+            ways.swap(0, 1);
+            bucket.set(ways);
+            return ways[0].1;
+        }
+        let shard = (h >> 48) as usize & (SHARDS - 1);
         let view = SHADOW_VIEWS[shard].get_or_make(key, || Box::into_raw(Box::new(View([0; 32]))) as usize);
-        cached.set((key, view));
+        ways[1] = ways[0];
+        ways[0] = (key, view);
+        bucket.set(ways);
         view
     });
+    // SAFETY: `row` points to a readable row pointer table and `view` is a live
+    // 32-byte aligned `View` buffer owned exclusively by this `(row, thread, index)`.
     unsafe {
         let first = *((*(row as *const usize) + index * 8) as *const usize);
-        std::ptr::copy_nonoverlapping(first as *const u8, view as *mut u8, 32);
+        let src = first as *const u64;
+        let dst = view as *mut u64;
+        for i in 0..4 {
+            dst.add(i).write(src.add(i).read_unaligned());
+        }
     }
     view
 }
@@ -307,8 +367,8 @@ mod tests {
     }
 
     #[test]
-    fn track_cell_4096_slot_cache_handles_many_distinct_records() {
-        assert_eq!(TRACK_CACHE_LEN, 4096);
+    fn track_cell_2way_cache_handles_many_distinct_records() {
+        assert_eq!(TRACK_CACHE_SETS * TRACK_CACHE_WAYS, 1024);
         let base_addr = 0x2000_0000usize;
         let ptrs: Vec<*const AtomicU64> = (0..512usize)
             .map(|i| {
@@ -1168,13 +1228,13 @@ unsafe extern "C" {
 // its place: the instruction itself for a slot below five, else the same
 // on the cell `track_cell` gives. `victory_track_cell` takes the record,
 // the slot and the kind on the stack, returns the cell in rax and keeps
-// every other register and the flags; the two that clear keep the flags
-// themselves, the others stand before a `test` or a `cmp`.
+// every other general/XMM register. Callers that must preserve RFLAGS
+// (`victory_shadow_view_r12/r15`, `victory_track_clear_*`) already save/restore
+// RFLAGS themselves, so these helpers skip redundant microcoded pushfq/popfq.
 std::arch::global_asm!(
     "
     .globl victory_track_cell
 victory_track_cell:
-    pushfq
     push rbp
     mov rbp, rsp
     push rcx
@@ -1191,9 +1251,9 @@ victory_track_cell:
     movups [rsp + 0x50], xmm3
     movups [rsp + 0x60], xmm4
     movups [rsp + 0x70], xmm5
-    mov rcx, [rbp + 40]
-    mov rdx, [rbp + 32]
-    mov r8, [rbp + 24]
+    mov rcx, [rbp + 32]
+    mov rdx, [rbp + 24]
+    mov r8, [rbp + 16]
     call {cell}
     movups xmm0, [rsp + 0x20]
     movups xmm1, [rsp + 0x30]
@@ -1209,12 +1269,10 @@ victory_track_cell:
     pop rdx
     pop rcx
     pop rbp
-    popfq
     ret
 
     .globl victory_shadow_view
 victory_shadow_view:
-    pushfq
     push rbp
     mov rbp, rsp
     push rcx
@@ -1231,9 +1289,9 @@ victory_shadow_view:
     movups [rsp + 0x50], xmm3
     movups [rsp + 0x60], xmm4
     movups [rsp + 0x70], xmm5
-    mov rcx, [rbp + 40]
-    mov rdx, [rbp + 32]
-    mov r8, [rbp + 24]
+    mov rcx, [rbp + 32]
+    mov rdx, [rbp + 24]
+    mov r8, [rbp + 16]
     call {view}
     movups xmm0, [rsp + 0x20]
     movups xmm1, [rsp + 0x30]
@@ -1249,7 +1307,6 @@ victory_shadow_view:
     pop rdx
     pop rcx
     pop rbp
-    popfq
     ret
 
     .globl victory_shadow_view_r12
@@ -1495,6 +1552,8 @@ unsafe extern "system" {
     fn GetCurrentThread() -> isize;
     fn GetThreadPriority(thread: isize) -> i32;
     fn SetThreadPriority(thread: isize, priority: i32) -> i32;
+    fn QueryPerformanceCounter(lp_performance_count: *mut i64) -> i32;
+    fn QueryPerformanceFrequency(lp_frequency: *mut i64) -> i32;
     fn VirtualQuery(
         address: *const core::ffi::c_void,
         buffer: *mut MemoryBasicInformation,
@@ -1951,13 +2010,13 @@ fn dep_hoistable(ready: bool, has_dep_sem: bool, allow_dep: bool) -> bool {
     ready && (!has_dep_sem || allow_dep)
 }
 
-static LPT_BASE: AtomicUsize = AtomicUsize::new(0);
-static LPT_PENDING_LEN: AtomicUsize = AtomicUsize::new(0);
+static LPT_BASE: Aligned<AtomicUsize> = Aligned(AtomicUsize::new(0));
+static LPT_PENDING_LEN: Aligned<AtomicUsize> = Aligned(AtomicUsize::new(0));
 static LPT_PENDING_EVENTS: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16];
-static LPT_DEFERRED_LEN: AtomicUsize = AtomicUsize::new(0);
-static DEFER_WAKE_READY: AtomicBool = AtomicBool::new(false);
-static DEFERRED_WAVES: AtomicU64 = AtomicU64::new(0);
-static DEFER_WAKE_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static LPT_DEFERRED_LEN: Aligned<AtomicUsize> = Aligned(AtomicUsize::new(0));
+static DEFER_WAKE_READY: Aligned<AtomicBool> = Aligned(AtomicBool::new(false));
+static DEFERRED_WAVES: Aligned<AtomicU64> = Aligned(AtomicU64::new(0));
+static DEFER_WAKE_FALLBACKS: Aligned<AtomicU64> = Aligned(AtomicU64::new(0));
 
 /// Lock-free EMA duration table (microseconds) for dynamic full-wave LPT.
 /// Slots `0..499` = mixed `(pid, fn_rva)` (or `pid & 0x7F` when `VICTORY_LPT_DYNAMIC_POP=0`);
@@ -1972,28 +2031,40 @@ const LPT_HEAVY_US: u32 = 1_200;
 const LPT_EMA_CLAMP_US: u32 = 50_000;
 static LPT_EMA_US: [AtomicU32; 512] = [const { AtomicU32::new(0) }; 512];
 
-static LPT_WAVE_POPS: AtomicU32 = AtomicU32::new(0);
-static ACTIVE_DYN_HOISTED: AtomicU32 = AtomicU32::new(0);
-static DYN_HOIST_COUNT: AtomicU64 = AtomicU64::new(0);
-static DYN_UNREADY_SKIP: AtomicU64 = AtomicU64::new(0);
+// Cache-line isolate hot LPT scheduler atomics so phase-end `WEIGHT_REVISION`
+// RMWs and worker pops never false-share with read-mostly config flags.
+static LPT_WAVE_POPS: Aligned<AtomicU32> = Aligned(AtomicU32::new(0));
+static ACTIVE_DYN_HOISTED: Aligned<AtomicU32> = Aligned(AtomicU32::new(0));
+static DYN_HOIST_COUNT: Aligned<AtomicU64> = Aligned(AtomicU64::new(0));
+static DYN_UNREADY_SKIP: Aligned<AtomicU64> = Aligned(AtomicU64::new(0));
 
-static INITIAL_HOISTS: AtomicU32 = AtomicU32::new(0);
-static WAVE_WORKERS: AtomicU32 = AtomicU32::new(8);
-static LPT_THREADS: AtomicU32 = AtomicU32::new(BUILT as u32);
-static CREDIT_HOOKS_READY: AtomicBool = AtomicBool::new(false);
-static WEIGHT_REVISION: AtomicU64 = AtomicU64::new(0);
-static SEGMENT_BOUND: AtomicU64 = AtomicU64::new(0);
+static INITIAL_HOISTS: Aligned<AtomicU32> = Aligned(AtomicU32::new(0));
+static WAVE_WORKERS: Aligned<AtomicU32> = Aligned(AtomicU32::new(8));
+static LPT_THREADS: Aligned<AtomicU32> = Aligned(AtomicU32::new(BUILT as u32));
+static CREDIT_HOOKS_READY: Aligned<AtomicBool> = Aligned(AtomicBool::new(false));
+static WEIGHT_REVISION: Aligned<AtomicU64> = Aligned(AtomicU64::new(0));
+static SEGMENT_BOUND: Aligned<AtomicU64> = Aligned(AtomicU64::new(0));
 const EMA_WRITE_DONE: u64 = 1 << 16;
 
 fn fast_pop_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     CREDIT_HOOKS_READY.load(Ordering::Relaxed)
-        && *ENABLED.get_or_init(|| std::env::var("VICTORY_SUBRENDER_FAST_POP").as_deref() == Ok("1"))
+        && *ENABLED.get_or_init(|| {
+            !matches!(
+                std::env::var("VICTORY_SUBRENDER_FAST_POP").ok().as_deref().map(str::trim),
+                Some("0" | "false" | "off" | "no")
+            )
+        })
 }
 
 fn a2_first_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("VICTORY_SUBRENDER_A2_FIRST").as_deref() == Ok("1"))
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("VICTORY_SUBRENDER_A2_FIRST").ok().as_deref().map(str::trim),
+            Some("0" | "false" | "off" | "no")
+        )
+    })
 }
 
 /// The three-way producer is the exact Part A instance, until a worker takes it.
@@ -2308,16 +2379,29 @@ fn ema_blend(old: u32, dt_us: u32) -> u32 {
 }
 
 #[inline]
+fn ema_requires_revision_bump(next: u32) -> bool {
+    const DYN_HEAVY_US: u32 = 3_000;
+    // `SEGMENT_BOUND` caches an upper bound `max(w)` over queued tasks and only
+    // hoists over a ready head when `w >= DYN_HEAVY_US && w > head_w`.
+    // Any store `< DYN_HEAVY_US` can never satisfy the hoist predicate under any
+    // thread interleaving, so light phases skip cross-core `WEIGHT_REVISION` RMWs.
+    next >= DYN_HEAVY_US
+}
+
+#[inline]
 fn lpt_ema_update(slot: usize, dt_us: u32) {
     let cell = &LPT_EMA_US[slot & 0x1FF];
     let old = cell.load(Ordering::Relaxed);
     let next = ema_blend(old, dt_us);
-    let fast = fast_pop_enabled();
-    if fast {
+    if next == old {
+        return;
+    }
+    let bump = fast_pop_enabled() && ema_requires_revision_bump(next);
+    if bump {
         WEIGHT_REVISION.fetch_add(1, Ordering::AcqRel);
     }
     cell.store(next, Ordering::Relaxed);
-    if fast {
+    if bump {
         WEIGHT_REVISION.fetch_add(EMA_WRITE_DONE - 1, Ordering::Release);
     }
 }
@@ -2422,6 +2506,7 @@ fn lpt_resolve_weight(
     }
 }
 
+#[cfg(test)]
 #[inline]
 fn phase_seed_kind(phase: usize) -> PhaseSeedKind {
     if phase == PART_A2_PHASE.addr() {
@@ -2469,6 +2554,9 @@ fn may_defer_wake(pending: usize, workers: usize, count: usize, read_idx: usize,
 }
 
 fn lpt_flush_wakes(len: &AtomicUsize) -> usize {
+    if len.load(Ordering::Relaxed) == 0 {
+        return 0;
+    }
     let base = LPT_BASE.load(Ordering::Acquire);
     take_wakes(len, &LPT_PENDING_EVENTS, |event| {
         if base != 0 {
@@ -2604,10 +2692,23 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                 let read_idx = read_idx + pinned;
                 let count = bounded - pinned;
                 let mut tasks: [(usize, u32, u8); 128] = [(0, 0, 0); 128];
+                let mut phases: [usize; 128] = [0; 128];
                 let use_ema = matches!(mode, LptMode::Dynamic | LptMode::All);
                 let (allow_dep, cap_hoist, dep_mode_name) = hoist_dep_cfg();
                 let limit = initial_hoist_limit(mode, cap_hoist, room);
                 let p11_split = P11_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
+                let snap = EvalSnap {
+                    base,
+                    use_ema,
+                    dyn_pop: lpt_dynamic_pop_enabled(),
+                    weigh_blocked: false,
+                    allow_dep,
+                    split_3way,
+                    split_4way,
+                    p11_split,
+                    light_src: LIGHT_SRC_PHASE.load(Ordering::Acquire),
+                    p11_src: P11_SRC_PHASE.load(Ordering::Acquire),
+                };
                 let mut dep_total = 0u32;
                 let mut dep_ready = 0u32;
                 let mut dep_neg = 0u32;
@@ -2615,8 +2716,10 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                 let mut dep_pos = 0u32;
                 for j in 0..count {
                     let ptr = ring.add((read_idx + 1 + j) % 128).read();
+                    let mut phase_val = 0usize;
                     let weight: u32 = if ptr != 0 {
                         let phase = (ptr as *const usize).read();
+                        phase_val = phase;
                         if phase != 0 {
                             let dep_sem = (phase as *const usize).read();
                             let is_ready = if dep_sem == 0 {
@@ -2637,27 +2740,13 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                                 }
                             };
                             if is_ready {
-                                let fn_ptr = ((phase + 0x08) as *const usize).read();
-                                let pid = ((phase + 0x1C) as *const u32).read();
                                 if phase == P11_B_PHASE.addr() && !P11_READY_FAST.load(Ordering::Acquire) {
                                     0
                                 } else {
-                                    let ema = if use_ema {
-                                        let slot = lpt_ema_slot(phase, base, fn_ptr, pid);
-                                        LPT_EMA_US[slot].load(Ordering::Relaxed)
-                                    } else {
-                                        0
-                                    };
+                                    let fn_ptr = ((phase + 0x08) as *const usize).read();
+                                    let pid = ((phase + 0x1C) as *const u32).read();
                                     let fn_rva = fn_ptr.wrapping_sub(base);
-                                    lpt_resolve_weight(
-                                        ema,
-                                        phase_seed_kind(phase),
-                                        split_3way,
-                                        split_4way,
-                                        p11_split,
-                                        pid,
-                                        fn_rva,
-                                    )
+                                    snap.weight_of(phase, fn_rva, pid)
                                 }
                             } else {
                                 0
@@ -2669,6 +2758,7 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                         0
                     };
                     tasks[j] = (ptr, weight, j as u8);
+                    phases[j] = phase_val;
                 }
                 static DEP_LOG_N: AtomicU64 = AtomicU64::new(0);
                 if dep_total > 0 {
@@ -2685,16 +2775,20 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                 let mut out: [usize; 128] = [0; 128];
                 let initial = lpt_schedule_wave(&tasks[..count], mode, limit, &mut out[..count]);
 
-                if let Some(order) = order {
-                    let ready = tasks[..count].iter().filter(|t| t.1 != 0).map(|&(task, _, _)| {
-                        (task, (task as *const usize).read())
-                    });
+                if let Some(ref order) = order {
+                    let ready = tasks[..count]
+                        .iter()
+                        .zip(&phases[..count])
+                        .filter(|(t, _)| t.1 != 0)
+                        .map(|(&(task, _, _), &phase)| (task, phase));
                     order.order_wave(&mut out[..count], ready);
                 }
                 grant_initial_credits(&ACTIVE_DYN_HOISTED, &INITIAL_HOISTS, initial as u32, credit_tracking);
 
-                for j in 0..count {
-                    ring.add((read_idx + 1 + j) % 128).write(out[j]);
+                if initial > 0 || order.is_some() {
+                    for j in 0..count {
+                        ring.add((read_idx + 1 + j) % 128).write(out[j]);
+                    }
                 }
             }
         }
@@ -2704,48 +2798,119 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
     res
 }
 
+/// Snapshot of frame-constant split & scheduler flags captured once per
+/// `queue_mutex` acquisition so inner ring scans avoid hundreds of redundant
+/// atomic `Acquire` loads and `OnceLock` checks.
+#[derive(Clone, Copy)]
+struct EvalSnap {
+    base: usize,
+    use_ema: bool,
+    dyn_pop: bool,
+    weigh_blocked: bool,
+    allow_dep: bool,
+    split_3way: bool,
+    split_4way: bool,
+    p11_split: bool,
+    light_src: usize,
+    p11_src: usize,
+}
+
+impl EvalSnap {
+    #[inline]
+    fn capture(base: usize, use_ema: bool, weigh_blocked: bool, allow_dep: bool) -> Self {
+        Self {
+            base,
+            use_ema,
+            dyn_pop: lpt_dynamic_pop_enabled(),
+            weigh_blocked,
+            allow_dep,
+            split_3way: SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
+            split_4way: SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
+            p11_split: P11_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
+            light_src: LIGHT_SRC_PHASE.load(Ordering::Acquire),
+            p11_src: P11_SRC_PHASE.load(Ordering::Acquire),
+        }
+    }
+
+    #[inline]
+    fn seed_kind_and_slot(self, phase: usize, fn_rva: usize, pid: u32) -> (PhaseSeedKind, usize) {
+        if phase == PART_A2_PHASE.addr() {
+            (PhaseSeedKind::LightA2, EMA_LIGHT_A2)
+        } else if phase == PART_B_PHASE.addr() {
+            (PhaseSeedKind::LightB, EMA_LIGHT_B)
+        } else if phase == PART_C_PHASE.addr() {
+            (PhaseSeedKind::LightC, EMA_LIGHT_C)
+        } else if phase == P11_B_PHASE.addr() {
+            (PhaseSeedKind::P11B, EMA_P11_B)
+        } else if phase != 0 && phase == self.light_src {
+            (PhaseSeedKind::LightA, EMA_LIGHT_A)
+        } else if phase != 0 && phase == self.p11_src {
+            (PhaseSeedKind::P11A, EMA_P11_A)
+        } else {
+            let slot = if self.dyn_pop {
+                (((pid as usize).wrapping_mul(0x9E37_79B9) ^ (fn_rva >> 4).wrapping_mul(0x85EB_CA6B)) >> 4) % 499
+            } else {
+                (pid as usize) & 0x7F
+            };
+            (PhaseSeedKind::Normal, slot)
+        }
+    }
+
+    #[inline]
+    fn weight_of(self, phase: usize, fn_rva: usize, pid: u32) -> u32 {
+        let (kind, slot) = self.seed_kind_and_slot(phase, fn_rva, pid);
+        let ema = if self.use_ema {
+            LPT_EMA_US[slot].load(Ordering::Relaxed)
+        } else {
+            0
+        };
+        if ema > 0 {
+            ema
+        } else {
+            lpt_resolve_weight(0, kind, self.split_3way, self.split_4way, self.p11_split, pid, fn_rva)
+        }
+    }
+}
+
+/// Computes the ready status, hoistability, and EMA/seed weight for a queued
+/// phase object using a pre-captured [`EvalSnap`].
+///
+/// # Safety
+/// `phase` is 0 or a live `RagePhase` whose `dep_sem` is 0 or a live semaphore.
+#[inline]
+unsafe fn lpt_eval_phase_snap(phase: usize, snap: EvalSnap) -> (bool, bool, u32) {
+    // SAFETY: caller guarantees `phase` is 0 or a live `RagePhase` with live `dep_sem`.
+    unsafe {
+        if phase == 0 {
+            return (true, true, 0);
+        }
+        let dep_sem = (phase as *const usize).read();
+        let ready = (dep_sem == 0
+            || (*(dep_sem as *const AtomicI32)).load(Ordering::Acquire) < 0)
+            && (phase != P11_B_PHASE.addr() || P11_READY_FAST.load(Ordering::Acquire));
+        let hoistable = dep_hoistable(ready, dep_sem != 0, snap.allow_dep);
+        if !ready && !snap.weigh_blocked {
+            return (false, false, 0);
+        }
+        let fn_ptr = ((phase + 0x08) as *const usize).read();
+        let pid = ((phase + 0x1C) as *const u32).read();
+        let fn_rva = fn_ptr.wrapping_sub(snap.base);
+        let w = snap.weight_of(phase, fn_rva, pid);
+        (ready, hoistable, w)
+    }
+}
+
 /// Computes the ready status, whether it may be hoisted (`VICTORY_LPT_HOIST_DEP`
 /// honored: with `off` a phase with a dependency semaphore is never hoisted),
 /// and the EMA/seed weight (microseconds) for a queued phase object.
 ///
 /// # Safety
 /// `phase` is 0 or a live `RagePhase` whose `dep_sem` is 0 or a live semaphore.
+#[cfg_attr(not(test), allow(dead_code))]
 #[inline]
 unsafe fn lpt_eval_phase(phase: usize, base: usize, use_ema: bool, weigh_blocked: bool, allow_dep: bool) -> (bool, bool, u32) {
-    unsafe {
-        if phase == 0 {
-            return (true, true, 0);
-        }
-        let dep_sem = (phase as *const usize).read();
-        let ready = (if dep_sem == 0 {
-            true
-        } else {
-            (*(dep_sem as *const AtomicI32)).load(Ordering::Acquire) < 0
-        }) && (phase != P11_B_PHASE.addr() || P11_READY_FAST.load(Ordering::Acquire));
-        let hoistable = dep_hoistable(ready, dep_sem != 0, allow_dep);
-        if !ready && !weigh_blocked {
-            return (false, false, 0);
-        }
-        let fn_ptr = ((phase + 0x08) as *const usize).read();
-        let pid = ((phase + 0x1C) as *const u32).read();
-        let ema = if use_ema {
-            let slot = lpt_ema_slot(phase, base, fn_ptr, pid);
-            LPT_EMA_US[slot].load(Ordering::Relaxed)
-        } else {
-            0
-        };
-        let fn_rva = fn_ptr.wrapping_sub(base);
-        let w = lpt_resolve_weight(
-            ema,
-            phase_seed_kind(phase),
-            SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
-            SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
-            P11_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
-            pid,
-            fn_rva,
-        );
-        (ready, hoistable, w)
-    }
+    // SAFETY: forwarded from caller.
+    unsafe { lpt_eval_phase_snap(phase, EvalSnap::capture(base, use_ema, weigh_blocked, allow_dep)) }
 }
 
 /// Replaces `0x43c42ac: call 0x4e9b640` (`lock(queue_mutex)` in the subrender worker pop loop).
@@ -2799,15 +2964,13 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
         const DYN_HEAVY_US: u32 = 3_000;
         let use_ema = matches!(lpt_mode(), LptMode::Dynamic | LptMode::All);
         let (allow_dep, _, _) = hoist_dep_cfg();
+        let snap = EvalSnap::capture(base, use_ema, fast, allow_dep);
         let head_phase = (head_ptr as *const usize).read();
         let revision = WEIGHT_REVISION.load(Ordering::Acquire);
         // The head runs next either way: its real readiness decides whether
         // it is skipped, not whether it could itself have been hoisted.
-        let (head_ready, _, head_w) = lpt_eval_phase(head_phase, base, use_ema, fast, allow_dep);
-        let order = LightingOrder::current(
-            SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
-            SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
-        );
+        let (head_ready, _, head_w) = lpt_eval_phase_snap(head_phase, snap);
+        let order = LightingOrder::current(snap.split_3way, snap.split_4way);
         let write_idx = ((base + 0x9C3_BE48) as *const u32).read_volatile() as u64 & 127;
         let stamp = (revision / EMA_WRITE_DONE) << 7 | write_idx;
         let stable_bound = fast && revision.is_multiple_of(EMA_WRITE_DONE) && stamp < (1 << 34);
@@ -2835,7 +2998,7 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
                 break;
             }
             let phase = (ptr as *const usize).read();
-            let (_, hoistable, w) = lpt_eval_phase(phase, base, use_ema, fast, allow_dep);
+            let (_, hoistable, w) = lpt_eval_phase_snap(phase, snap);
             bound = bound.max(w);
             if hoistable {
                 if order.as_ref().is_some_and(|order| phase == order.producer) {
@@ -2941,14 +3104,14 @@ fn lighting_a1_sync_enabled() -> bool {
     })
 }
 
-/// `VICTORY_SUBRENDER_DEFER_WAKE` (off unless `1`): hold wave worker wakes
-/// until the sentinel loop finishes queuing all NULL sentinels.
+/// `VICTORY_SUBRENDER_DEFER_WAKE` (on unless `0`, fail-closed by `DEFER_WAKE_CHECKS`):
+/// hold wave worker wakes until the sentinel loop finishes queuing all NULL sentinels.
 fn subrender_defer_wake_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        matches!(
+        !matches!(
             std::env::var("VICTORY_SUBRENDER_DEFER_WAKE").ok().as_deref().map(str::trim),
-            Some("1" | "true" | "on" | "yes")
+            Some("0" | "false" | "off" | "no")
         )
     })
 }
@@ -3090,8 +3253,8 @@ static P11_B_PHASE: StaticPhase = StaticPhase::new(0x0B);
 /// A of `phase=11`); 0 when none is pending. Set at injection, taken by the
 /// worker that starts it (`take_split_source`), so a second instance of the
 /// same phase function runs unsplit.
-static LIGHT_SRC_PHASE: AtomicUsize = AtomicUsize::new(0);
-static P11_SRC_PHASE: AtomicUsize = AtomicUsize::new(0);
+static LIGHT_SRC_PHASE: Aligned<AtomicUsize> = Aligned(AtomicUsize::new(0));
+static P11_SRC_PHASE: Aligned<AtomicUsize> = Aligned(AtomicUsize::new(0));
 /// Tier of the lighting split set now in flight (2, 3 or 4 ways), set with it.
 static LIGHT_TIER: AtomicU8 = AtomicU8::new(0);
 
@@ -3099,8 +3262,8 @@ static LIGHT_TIER: AtomicU8 = AtomicU8::new(0);
 /// each part's bit after its last signal). A new frame splits only once the
 /// previous set has fully drained, so the static phases and the sync state
 /// are never reused under a running part.
-static LIGHT_IN_FLIGHT: AtomicU32 = AtomicU32::new(0);
-static P11_IN_FLIGHT: AtomicU32 = AtomicU32::new(0);
+static LIGHT_IN_FLIGHT: Aligned<AtomicU32> = Aligned(AtomicU32::new(0));
+static P11_IN_FLIGHT: Aligned<AtomicU32> = Aligned(AtomicU32::new(0));
 const LIGHT_PART_A: u32 = 1 << 0;
 const LIGHT_PART_A2: u32 = 1 << 1;
 const LIGHT_PART_B: u32 = 1 << 2;
@@ -3150,23 +3313,23 @@ fn note_undrained(group: &str, skips: &AtomicU64, in_flight: &AtomicU32) {
 static SPLIT_INSTALLED: AtomicBool = AtomicBool::new(false);
 static SPLIT_3WAY_INSTALLED: AtomicBool = AtomicBool::new(false);
 static SPLIT_4WAY_INSTALLED: AtomicBool = AtomicBool::new(false);
-static SPLIT_ACTIVE_THIS_FRAME: AtomicBool = AtomicBool::new(false);
-static SPLIT_3WAY_ACTIVE_THIS_FRAME: AtomicBool = AtomicBool::new(false);
-static SPLIT_4WAY_ACTIVE_THIS_FRAME: AtomicBool = AtomicBool::new(false);
+static SPLIT_ACTIVE_THIS_FRAME: Aligned<AtomicBool> = Aligned(AtomicBool::new(false));
+static SPLIT_3WAY_ACTIVE_THIS_FRAME: Aligned<AtomicBool> = Aligned(AtomicBool::new(false));
+static SPLIT_4WAY_ACTIVE_THIS_FRAME: Aligned<AtomicBool> = Aligned(AtomicBool::new(false));
 static P11_SPLIT_INSTALLED: AtomicBool = AtomicBool::new(false);
-static P11_SPLIT_ACTIVE_THIS_FRAME: AtomicBool = AtomicBool::new(false);
+static P11_SPLIT_ACTIVE_THIS_FRAME: Aligned<AtomicBool> = Aligned(AtomicBool::new(false));
 static P11_EPOCH: AtomicU64 = AtomicU64::new(0);
-static P11_READY_FAST: AtomicBool = AtomicBool::new(true);
+static P11_READY_FAST: Aligned<AtomicBool> = Aligned(AtomicBool::new(true));
 static P11_SYNC: (Mutex<(u64, bool)>, Condvar) = (Mutex::new((0, true)), Condvar::new());
 static P11_PROF_FRAMES: AtomicU64 = AtomicU64::new(0);
 static P11_PROF_A_US: AtomicU64 = AtomicU64::new(0);
 static P11_PROF_B_US: AtomicU64 = AtomicU64::new(0);
 static SPLIT_EPOCH: AtomicU64 = AtomicU64::new(0);
-static PAST_46_FAST: AtomicBool = AtomicBool::new(true);
-static PAST_47_FAST: AtomicBool = AtomicBool::new(true);
-static PART_A_DONE_FAST: AtomicBool = AtomicBool::new(true);
-static PART_B_DONE_FAST: AtomicBool = AtomicBool::new(true);
-static PART_A1_DONE_FAST: AtomicBool = AtomicBool::new(true);
+static PAST_46_FAST: Aligned<AtomicBool> = Aligned(AtomicBool::new(true));
+static PAST_47_FAST: Aligned<AtomicBool> = Aligned(AtomicBool::new(true));
+static PART_A_DONE_FAST: Aligned<AtomicBool> = Aligned(AtomicBool::new(true));
+static PART_B_DONE_FAST: Aligned<AtomicBool> = Aligned(AtomicBool::new(true));
+static PART_A1_DONE_FAST: Aligned<AtomicBool> = Aligned(AtomicBool::new(true));
 // (epoch, past_46, past_47, part_a_done, part_b_done, part_a1_done)
 static LIGHT_SYNC: (Mutex<(u64, bool, bool, bool, bool, bool)>, Condvar) =
     (Mutex::new((0, true, true, true, true, true)), Condvar::new());
@@ -3230,10 +3393,44 @@ fn p11_split_installed() -> bool {
     P11_SPLIT_INSTALLED.load(Ordering::Acquire)
 }
 
+#[cfg(windows)]
+#[inline]
+fn light_prof_now_us() -> u64 {
+    static QPC_SCALE: OnceLock<u128> = OnceLock::new();
+    let scale = *QPC_SCALE.get_or_init(|| {
+        let mut freq = 0i64;
+        // SAFETY: `freq` is a valid aligned `i64` out-pointer.
+        if unsafe { QueryPerformanceFrequency(&mut freq) } != 0 && freq > 0 {
+            ((1_000_000u128) << 32) / (freq as u128)
+        } else {
+            0
+        }
+    });
+    if scale == 0 {
+        return 0;
+    }
+    let mut now = 0i64;
+    // SAFETY: `now` is a valid aligned `i64` out-pointer.
+    unsafe { QueryPerformanceCounter(&mut now) };
+    (((now.max(0) as u128) * scale) >> 32) as u64
+}
+
+#[cfg(not(windows))]
 #[inline]
 fn light_prof_now_us() -> u64 {
     static T0: OnceLock<std::time::Instant> = OnceLock::new();
     T0.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
+}
+
+#[inline]
+fn spin_until(mut ready: impl FnMut() -> bool) -> bool {
+    for _ in 0..64 {
+        if ready() {
+            return true;
+        }
+        std::hint::spin_loop();
+    }
+    false
 }
 
 #[inline]
@@ -3271,8 +3468,10 @@ fn light_signal_past_46() {
     if PAST_46_FAST.swap(true, Ordering::AcqRel) {
         return;
     }
-    let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
-    g.1 = true;
+    {
+        let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.1 = true;
+    }
     LIGHT_SYNC.1.notify_all();
 }
 
@@ -3281,9 +3480,11 @@ fn light_signal_past_47() {
     if PAST_47_FAST.swap(true, Ordering::AcqRel) {
         return;
     }
-    let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
-    g.1 = true;
-    g.2 = true;
+    {
+        let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.1 = true;
+        g.2 = true;
+    }
     LIGHT_SYNC.1.notify_all();
 }
 
@@ -3293,10 +3494,12 @@ fn light_signal_part_a_done() {
     if PART_A_DONE_FAST.swap(true, Ordering::AcqRel) {
         return;
     }
-    let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
-    g.1 = true;
-    g.2 = true;
-    g.3 = true;
+    {
+        let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.1 = true;
+        g.2 = true;
+        g.3 = true;
+    }
     LIGHT_SYNC.1.notify_all();
 }
 
@@ -3304,13 +3507,15 @@ fn light_signal_part_b_done() {
     if PART_B_DONE_FAST.swap(true, Ordering::AcqRel) {
         return;
     }
-    let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
-    g.4 = true;
+    {
+        let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.4 = true;
+    }
     LIGHT_SYNC.1.notify_all();
 }
 
 fn light_wait_past_46() {
-    if PAST_46_FAST.load(Ordering::Acquire) {
+    if spin_until(|| PAST_46_FAST.load(Ordering::Acquire)) {
         return;
     }
     let my_epoch = TLS_LIGHT_EPOCH.with(Cell::get);
@@ -3334,9 +3539,10 @@ fn light_signal_part_a1_done() {
     if PART_A1_DONE_FAST.swap(true, Ordering::AcqRel) {
         return;
     }
-    let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
-    g.5 = true;
-    drop(g);
+    {
+        let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.5 = true;
+    }
     LIGHT_SYNC.1.notify_all();
 }
 
@@ -3354,7 +3560,7 @@ fn light_wait_part_c_for(mode: ThreeWaySync, a1_cap: std::time::Duration) -> boo
                 ThreeWaySync::Full => PART_A_DONE_FAST.load(Ordering::Acquire) && PART_B_DONE_FAST.load(Ordering::Acquire),
             }
     };
-    if ready_fast() {
+    if spin_until(ready_fast) {
         return true;
     }
     let start = light_prof_now_us();
@@ -3405,7 +3611,7 @@ fn light_wait_at_4e(role: u8) {
     if role != 2 {
         return;
     }
-    if !PART_A_DONE_FAST.load(Ordering::Acquire) {
+    if !spin_until(|| PART_A_DONE_FAST.load(Ordering::Acquire)) {
         let start = light_prof_now_us();
         let my_epoch = TLS_LIGHT_EPOCH.with(Cell::get);
         let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -3599,11 +3805,13 @@ fn inject_lighting_split(list: usize, base: usize) -> (bool, bool, bool) {
 }
 
 fn p11_sync_reset(already_ready: bool) {
-    let mut g = P11_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
-    g.0 = g.0.wrapping_add(1);
-    g.1 = already_ready;
-    P11_EPOCH.store(g.0, Ordering::Release);
-    P11_READY_FAST.store(already_ready, Ordering::Release);
+    {
+        let mut g = P11_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.0 = g.0.wrapping_add(1);
+        g.1 = already_ready;
+        P11_EPOCH.store(g.0, Ordering::Release);
+        P11_READY_FAST.store(already_ready, Ordering::Release);
+    }
     // A waiter of an older epoch (none once the set has drained) must see it.
     P11_SYNC.1.notify_all();
 }
@@ -3612,13 +3820,15 @@ fn p11_signal_ready() {
     if P11_READY_FAST.swap(true, Ordering::AcqRel) {
         return;
     }
-    let mut g = P11_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
-    g.1 = true;
+    {
+        let mut g = P11_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.1 = true;
+    }
     P11_SYNC.1.notify_all();
 }
 
 fn p11_wait_ready() {
-    if P11_READY_FAST.load(Ordering::Acquire) {
+    if spin_until(|| P11_READY_FAST.load(Ordering::Acquire)) {
         return;
     }
     let my_epoch = P11_EPOCH.load(Ordering::Acquire);

@@ -21,7 +21,6 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
-use std::hash::{Hash, Hasher};
 use std::sync::Mutex;
 
 use crate::native::HwStage;
@@ -165,10 +164,25 @@ thread_local! {
     static ATTEMPTS: RefCell<Vec<(u64, Sites)>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Fast word-at-a-time 64-bit hash for matching DXIL retry buffers.
 fn dxil_key(dxil: &[u8]) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    dxil.hash(&mut h);
-    h.finish()
+    let mut h = (dxil.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let chunks = dxil.chunks_exact(8);
+    let rem = chunks.remainder();
+    for c in chunks {
+        let w = u64::from_le_bytes(c.try_into().unwrap());
+        h ^= w.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h = h.rotate_left(27).wrapping_mul(0x94d0_49bb_1331_11eb);
+    }
+    if !rem.is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..rem.len()].copy_from_slice(rem);
+        h ^= u64::from_le_bytes(tail).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h = h.rotate_left(27).wrapping_mul(0x94d0_49bb_1331_11eb);
+    }
+    h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
 }
 
 /// Before a program's forms are tried.
@@ -210,8 +224,11 @@ pub(super) fn settle(hash: u64, stage: HwStage, dxil: &[u8]) {
     if f16_native() == F16Native::Off {
         return;
     }
-    let key = dxil_key(dxil);
     let (sites, matched) = ATTEMPTS.with_borrow_mut(|a| {
+        if a.is_empty() {
+            return (Sites::default(), false);
+        }
+        let key = dxil_key(dxil);
         let found = a.iter().rposition(|(k, _)| *k == key);
         let r = match found {
             Some(i) => (a.swap_remove(i).1, true),
@@ -228,7 +245,11 @@ pub(super) fn settle(hash: u64, stage: HwStage, dxil: &[u8]) {
     t.programs += 1;
     t.unmatched += u64::from(!matched);
     for (name, k) in &sites.by_kind {
-        t.total.by_kind.entry(name.clone()).or_default().merge(k);
+        if let Some(existing) = t.total.by_kind.get_mut(name.as_str()) {
+            existing.merge(k);
+        } else {
+            t.total.by_kind.insert(name.clone(), *k);
+        }
     }
     if !sites.by_kind.is_empty() {
         t.with_sites.push(Program { hash, stage, sites });

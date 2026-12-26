@@ -441,7 +441,7 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
     let mut retired = Vec::new();
     let mut g = state();
     let object = g.as_ref()?.members.get(&address)?.object;
-    let s = loop {
+    let (s, layout_idx) = loop {
         let s = g.as_mut()?;
         let member = s.members.get(&address)?;
         if member.object != object || !member.fits(placement, range.1)
@@ -453,8 +453,8 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
             COUNT[UNLIKE].fetch_add(1, Relaxed);
             return None;
         }
-        if s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
-            break s;
+        if let Some(pos) = s.layouts.iter().position(|l| l.range == range && l.placement == placement) {
+            break (s, pos);
         }
         let (now, live) = crate::regions::pool_snapshot();
         if now != placement || !live.contains(&range) {
@@ -486,7 +486,14 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
             return None;
         }
         match result {
-            Ok(layout) => s.publish(layout),
+            Ok(layout) => {
+                s.publish(layout);
+                let pos = s
+                    .layouts
+                    .iter()
+                    .rposition(|l| l.range == range && l.placement == placement)?;
+                break (s, pos);
+            }
             Err(Why::Busy) => {
                 COUNT[BUSY].fetch_add(1, Relaxed);
                 return None;
@@ -497,9 +504,8 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
                 return None;
             }
         }
-        break s;
     };
-    let layout = s.layouts.iter().find(|l| l.range == range && l.placement == placement)?;
+    let layout = &s.layouts[layout_idx];
     let Some(place) = layout.places.get(&address) else {
         COUNT[LATE].fetch_add(1, Relaxed);
         return None;
@@ -540,12 +546,14 @@ pub(crate) fn reserved_desc(desc: &D3D12_RESOURCE_DESC) -> D3D12_RESOURCE_DESC {
 }
 
 /// Mappings to send ahead of the next submission's lists ([`send`]): each
-/// resource, its heap, the heap's tile ranges (first, count) its tiles go
-/// to in order, and its tiles.
+/// resource, its heap, the heap's SoA tile ranges (`starts`, `counts`) its
+/// tiles go to in order (passed directly to `UpdateTileMappings` with zero
+/// submit-thread allocations), and its tile count.
 struct Mapping {
     resource: ID3D12Resource,
     heap: ID3D12Heap,
-    ranges: Vec<(u32, u32)>,
+    starts: Vec<u32>,
+    counts: Vec<u32>,
     tiles: u32,
 }
 // SAFETY: D3D12 objects are free-threaded.
@@ -554,16 +562,20 @@ unsafe impl Send for Mapping {}
 static MAPPINGS: Mutex<Vec<Mapping>> = Mutex::new(Vec::new());
 static MAPPINGS_DUE: AtomicBool = AtomicBool::new(false);
 
-/// The heap tiles `tiles` names, as ranges of tiles next to each other.
-fn ranges(tiles: &[u32]) -> Vec<(u32, u32)> {
-    let mut out: Vec<(u32, u32)> = Vec::new();
+/// The heap tiles `tiles` names, as SoA `(starts, counts)` runs of contiguous tiles.
+fn ranges_soa(tiles: &[u32]) -> (Vec<u32>, Vec<u32>) {
+    let mut starts = Vec::new();
+    let mut counts = Vec::new();
     for &t in tiles {
-        match out.last_mut() {
-            Some((first, count)) if *first + *count == t => *count += 1,
-            _ => out.push((t, 1)),
+        match (starts.last().copied(), counts.last_mut()) {
+            (Some(first), Some(count)) if first + *count == t => *count += 1,
+            _ => {
+                starts.push(t);
+                counts.push(1);
+            }
         }
     }
-    out
+    (starts, counts)
 }
 
 /// Reserved `resource` ([`Where::Tiled`]) gets its tiles mapped to `heap`'s
@@ -581,7 +593,8 @@ pub(crate) fn map(resource: &ID3D12Resource, heap: &ID3D12Heap, tiles: &[u32]) -
         COUNT[MORE_TILES].fetch_add(1, Relaxed);
         return false;
     }
-    let mapping = Mapping { resource: resource.clone(), heap: heap.clone(), ranges: ranges(&tiles[..count as usize]), tiles: count };
+    let (starts, counts) = ranges_soa(&tiles[..count as usize]);
+    let mapping = Mapping { resource: resource.clone(), heap: heap.clone(), starts, counts, tiles: count };
     MAPPINGS.lock().unwrap_or_else(|e| e.into_inner()).push(mapping);
     MAPPINGS_DUE.store(true, Release);
     true
@@ -602,8 +615,6 @@ pub(crate) fn send(host: &crate::host::Host) {
         for m in &mappings {
             let first = [D3D12_TILED_RESOURCE_COORDINATE::default()];
             let size = [D3D12_TILE_REGION_SIZE { NumTiles: m.tiles, UseBox: false.into(), ..Default::default() }];
-            let starts: Vec<u32> = m.ranges.iter().map(|r| r.0).collect();
-            let counts: Vec<u32> = m.ranges.iter().map(|r| r.1).collect();
             // SAFETY: our queue, a live reserved resource and heap; one
             // region of every tile of the resource, from its first, in the
             // resource's tile order; ranges as many as their arrays, inside
@@ -615,10 +626,10 @@ pub(crate) fn send(host: &crate::host::Host) {
                     Some(first.as_ptr()),
                     Some(size.as_ptr()),
                     &m.heap,
-                    starts.len() as u32,
+                    m.starts.len() as u32,
                     None,
-                    Some(starts.as_ptr()),
-                    Some(counts.as_ptr()),
+                    Some(m.starts.as_ptr()),
+                    Some(m.counts.as_ptr()),
                     D3D12_TILE_MAPPING_FLAG_NONE,
                 );
             }
@@ -690,29 +701,42 @@ impl AliasPolicy {
     /// Count distinct shared guest pages against the smaller member's
     /// original page count. The tile packer also indexes pages directly,
     /// so denying a pair in the matrix alone would not keep it apart.
-    fn sharing(
+    fn sharing<S: std::hash::BuildHasher>(
         &self,
         formats: &[i32],
         pages: &mut [Vec<[usize; 2]>],
-        by_page: &HashMap<[usize; 2], Vec<usize>>,
+        by_page: &HashMap<[usize; 2], Vec<usize>, S>,
         tiled: bool,
     ) -> Vec<Vec<bool>> {
         let n = pages.len();
         let mut shares = vec![vec![false; n]; n];
         let own: Vec<_> = formats.iter().map(|f| self.own.contains(f)).collect();
         if self.min == 0.0 && self.whole.is_empty() {
-            // Usual path. Preserve the original page walk without
-            // calculating fractions or looking up each member's pages.
+            if tiled {
+                for (i, &is_own) in own.iter().enumerate() {
+                    if is_own {
+                        pages[i].clear();
+                    }
+                }
+            }
+            // Deduplicate identical page member-sets so contiguous multi-MiB ranges
+            // sharing the exact same member list execute the O(K^2) mark loop once
+            // instead of thousands of times under `STATE`.
+            let mut unique_sets: crate::host::FastSet<&[usize]> = crate::host::FastSet::default();
+            let mut active: Vec<usize> = Vec::new();
             for there in by_page.values() {
-                for &i in there {
-                    if own[i] {
-                        if tiled {
-                            pages[i].clear();
-                        }
-                    } else {
-                        for &j in there {
-                            shares[i][j] = i != j && !own[j];
-                        }
+                if there.len() < 2 || !unique_sets.insert(there.as_slice()) {
+                    continue;
+                }
+                active.clear();
+                active.extend(there.iter().copied().filter(|&i| !own[i]));
+                if active.len() < 2 {
+                    continue;
+                }
+                for &i in &active {
+                    let row = &mut shares[i];
+                    for &j in &active {
+                        row[j] = i != j;
                     }
                 }
             }
@@ -851,33 +875,37 @@ fn try_layout(
         bytes: u64,
         spans: Vec<([usize; 2], usize, usize)>,
     }
-    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
-    // SAFETY: a plain query into a structure of the size given.
-    let one_heap = unsafe {
-        host.device.CheckFeatureSupport(
-            D3D12_FEATURE_D3D12_OPTIONS,
-            (&raw mut options).cast(),
-            size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS>() as u32,
-        )
-    }
-    .is_ok()
-        && options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0;
+    static CAPS: std::sync::OnceLock<(bool, i32)> = std::sync::OnceLock::new();
+    let (one_heap, tier) = *CAPS.get_or_init(|| {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+        // SAFETY: a plain query into a structure of the size given.
+        let ok = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS,
+                (&raw mut options).cast(),
+                size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS>() as u32,
+            )
+        }
+        .is_ok();
+        (ok && options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0, options.TiledResourcesTier.0)
+    });
     // Tiles (module comment, "Tiled"): one heap of any resource, every tile
     // of a reserved texture mapped (3D textures need the third tier).
-    let tier = options.TiledResourcesTier.0;
     let tiled = alias_tiled(crate::vendor::policy().tiled_alias_allowed, one_heap, tier);
     let mut ones: Vec<One> = Vec::new();
-    let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
+    let mut by_page: crate::host::FastMap<[usize; 2], Vec<usize>> = Default::default();
     // Each member's pages, in address order, each once.
     let mut pages_of: Vec<Vec<[usize; 2]>> = Vec::new();
+    let mut seen_pages: crate::host::FastSet<[usize; 2]> = Default::default();
     for (&address, m) in members.range(range.0..range.1) {
         if !m.fits(placement, range.1) {
             continue;
         }
         // One the title gave no pages has no memory of the pool's.
         let mut its: Vec<[usize; 2]> = Vec::new();
+        seen_pages.clear();
         for page in under(address, m.end) {
-            if !its.contains(&page) {
+            if seen_pages.insert(page) {
                 its.push(page);
             }
         }
@@ -935,16 +963,84 @@ fn try_layout(
     // native layouts when only partially overlapping — keep them disjoint on both
     // the tiled (#5693) and placed packers.
     let limit_overlap = !tiled && alias_overlap_limit();
-    let common_bytes = |a: &One, b: &One| -> u64 {
-        let mut total = 0u64;
-        for &(pa, a0, a1) in &a.spans {
-            for &(pb, b0, b1) in &b.spans {
-                if pa == pb && a1.min(b1) > a0.max(b0) {
-                    total += (a1.min(b1) - a0.max(b0)) as u64;
+    // On the placed path (`!tiled`), build the inverted page -> member spans map
+    // once; on the tiled path (`tiled == true`), `common_bytes` is only queried
+    // lazily on rare HDR pairs inside `incompatible_tiled_2d_pair`, so avoid
+    // eagerly populating `on_page` and `common_map` for all ~644 members.
+    let mut common_map: crate::host::FastMap<(usize, usize), u64> = Default::default();
+    let mut common: Vec<Vec<u64>> = if limit_overlap {
+        vec![vec![0u64; ones.len()]; ones.len()]
+    } else {
+        Vec::new()
+    };
+    if !tiled {
+        let mut on_page: crate::host::FastMap<[usize; 2], Vec<(usize, usize, usize)>> = Default::default();
+        for (i, one) in ones.iter().enumerate() {
+            for &(page, lo, hi) in &one.spans {
+                on_page.entry(page).or_default().push((i, lo, hi));
+            }
+        }
+        for there in on_page.values() {
+            for a_idx in 0..there.len() {
+                let (i, a0, a1) = there[a_idx];
+                for &(j, b0, b1) in &there[a_idx + 1..] {
+                    if i == j {
+                        continue;
+                    }
+                    let lo = a0.max(b0);
+                    let hi = a1.min(b1);
+                    if hi > lo {
+                        let overlap = (hi - lo) as u64;
+                        if limit_overlap {
+                            common[i][j] += overlap;
+                            common[j][i] += overlap;
+                        } else if shares[i][j] {
+                            let key = if i < j { (i, j) } else { (j, i) };
+                            *common_map.entry(key).or_default() += overlap;
+                        }
+                    }
                 }
             }
         }
-        total
+    }
+    let common_bytes = |i: usize, j: usize| -> u64 {
+        if limit_overlap {
+            common[i][j]
+        } else if tiled {
+            let mut a = ones[i].spans.clone();
+            let mut b = ones[j].spans.clone();
+            a.sort_unstable_by_key(|&(page, lo, _)| (page, lo));
+            b.sort_unstable_by_key(|&(page, lo, _)| (page, lo));
+            let (mut ia, mut ib, mut total) = (0usize, 0usize, 0u64);
+            while ia < a.len() && ib < b.len() {
+                match a[ia].0.cmp(&b[ib].0) {
+                    std::cmp::Ordering::Less => ia += 1,
+                    std::cmp::Ordering::Greater => ib += 1,
+                    std::cmp::Ordering::Equal => {
+                        let page = a[ia].0;
+                        let a_end = a[ia..].partition_point(|x| x.0 == page) + ia;
+                        let b_end = b[ib..].partition_point(|x| x.0 == page) + ib;
+                        for &(_, a0, a1) in &a[ia..a_end] {
+                            for &(_, b0, b1) in &b[ib..b_end] {
+                                let lo = a0.max(b0);
+                                let hi = a1.min(b1);
+                                if hi > lo {
+                                    total += (hi - lo) as u64;
+                                }
+                            }
+                        }
+                        ia = a_end;
+                        ib = b_end;
+                    }
+                }
+            }
+            total
+        } else {
+            common_map
+                .get(&(i.min(j), i.max(j)))
+                .copied()
+                .unwrap_or(0)
+        }
     };
     let mut tiled_conflicts = Vec::new();
     for i in 0..ones.len() {
@@ -954,10 +1050,10 @@ fn try_layout(
             }
             let (a, b) = (&ones[i], &ones[j]);
             let conflict = if tiled {
-                incompatible_tiled_2d_pair((&a.desc, a.bytes), (&b.desc, b.bytes), || common_bytes(a, b))
+                incompatible_tiled_2d_pair((&a.desc, a.bytes), (&b.desc, b.bytes), || common_bytes(i, j))
             } else {
                 is_shoreline_float_pair(&a.desc, &b.desc)
-                    && incompatible_float_alias((&a.desc, a.bytes), (&b.desc, b.bytes), common_bytes(a, b))
+                    && incompatible_float_alias((&a.desc, a.bytes), (&b.desc, b.bytes), common_bytes(i, j))
             };
             if !conflict {
                 continue;
@@ -979,27 +1075,6 @@ fn try_layout(
     if isolated != 0 {
         tracing::info!(isolated, "alias pool: separated partially overlapping HDR textures in the tiled heap");
     }
-    let common: Vec<Vec<u64>> = if limit_overlap {
-        let mut on_page: HashMap<[usize; 2], Vec<(usize, usize, usize)>> = HashMap::new();
-        for (i, one) in ones.iter().enumerate() {
-            for &(page, lo, hi) in &one.spans {
-                on_page.entry(page).or_default().push((i, lo, hi));
-            }
-        }
-        let mut c = vec![vec![0u64; ones.len()]; ones.len()];
-        for there in on_page.values() {
-            for &(i, a0, a1) in there {
-                for &(j, b0, b1) in there {
-                    if i != j && a1.min(b1) > a0.max(b0) {
-                        c[i][j] += (a1.min(b1) - a0.max(b0)) as u64;
-                    }
-                }
-            }
-        }
-        c
-    } else {
-        Vec::new()
-    };
     let class_count = if one_heap { 1 } else { 3 };
     let class_flags: [D3D12_HEAP_FLAGS; 3] = if one_heap {
         [D3D12_HEAP_FLAG_NONE; 3]
@@ -1241,15 +1316,61 @@ fn tile_layout(
     let tiles_of = |i: usize| sizes[i].0.div_ceil(tile) as usize;
     // The members in tiles over each page (a member's pages past its tiles
     // are not its).
-    let mut over: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
+    let mut over: crate::host::FastMap<[usize; 2], Vec<usize>> = Default::default();
     for i in (0..n).filter(|&i| !whole[i]) {
         for &page in pages_of[i].iter().take(tiles_of(i)) {
             over.entry(page).or_default().push(i);
         }
     }
-    let mut index: HashMap<[usize; 2], u32> = HashMap::new();
-    let mut on: Vec<Vec<usize>> = Vec::new();
-    let fits = |there: &[usize], i: usize| there.iter().all(|&j| j == i || shares[i][j]);
+    let words = n.div_ceil(64).max(1);
+    // Flat compatibility bitsets:
+    // - `share_self_ok[i]` has bit `j` set iff `j == i || shares[i][j]` (for `fits(there, i)` on wholes).
+    // - `share_strict[i]` has bit `j` set iff `j != i && shares[i][j]` (for `!there.contains(&m) && fits(there, m)`).
+    let mut share_self_ok = vec![0u64; n * words];
+    let mut share_strict = vec![0u64; n * words];
+    for i in 0..n {
+        let base = i * words;
+        for (j, &ok) in shares[i].iter().enumerate() {
+            if ok || i == j {
+                share_self_ok[base + (j >> 6)] |= 1u64 << (j & 63);
+            }
+            if ok && i != j {
+                share_strict[base + (j >> 6)] |= 1u64 << (j & 63);
+            }
+        }
+    }
+    let mut tile_allow_self: Vec<u64> = Vec::new();
+    let mut tile_allow_strict: Vec<u64> = Vec::new();
+    let mut num_tiles = 0usize;
+    let ensure_tiles = |count: usize,
+                        num_tiles: &mut usize,
+                        allow_self: &mut Vec<u64>,
+                        allow_strict: &mut Vec<u64>| {
+        if *num_tiles < count {
+            allow_self.resize(count * words, u64::MAX);
+            allow_strict.resize(count * words, u64::MAX);
+            *num_tiles = count;
+        }
+    };
+    let bit_ok = |table: &[u64], t: usize, num_tiles: usize, m: usize| -> bool {
+        if t >= num_tiles {
+            return true;
+        }
+        (table[t * words + (m >> 6)] >> (m & 63)) & 1 != 0
+    };
+    let add_member = |t: usize,
+                      m: usize,
+                      allow_self: &mut [u64],
+                      allow_strict: &mut [u64]| {
+        let tb = t * words;
+        let mb = m * words;
+        for w in 0..words {
+            allow_self[tb + w] &= share_self_ok[mb + w];
+            allow_strict[tb + w] &= share_strict[mb + w];
+        }
+    };
+
+    let mut index: crate::host::FastMap<[usize; 2], u32> = Default::default();
     // The whole members first, largest first, each at the lowest offset on
     // its alignment where every tile takes it; a page of its not given a
     // tile yet goes on the tile it lies on there (with the members over
@@ -1261,30 +1382,37 @@ fn tile_layout(
     for i in wholes {
         let (count, step) = (tiles_of(i), (sizes[i].1 / tile).max(1) as usize);
         let pages = &pages_of[i];
-        let takes = |at: usize| {
-            (0..count).all(|k| {
-                let there = on.get(at + k).unwrap_or(&empty);
-                let fresh = pages.get(k).filter(|p| !index.contains_key(*p));
-                fits(there, i)
-                    && fresh.is_none_or(|p| {
-                        over.get(p).unwrap_or(&empty).iter().all(|&m| !there.contains(&m) && fits(there, m))
-                    })
-            })
-        };
         let mut at = 0;
-        while !takes(at) {
+        loop {
+            let ok = (0..count).all(|k| {
+                let t = at + k;
+                if !bit_ok(&tile_allow_self, t, num_tiles, i) {
+                    return false;
+                }
+                let fresh = pages.get(k).filter(|p| !index.contains_key(*p));
+                fresh.is_none_or(|p| {
+                    over.get(p)
+                        .unwrap_or(&empty)
+                        .iter()
+                        .all(|&m| bit_ok(&tile_allow_strict, t, num_tiles, m))
+                })
+            });
+            if ok {
+                break;
+            }
             at += step;
         }
-        if on.len() < at + count {
-            on.resize(at + count, Vec::new());
-        }
+        ensure_tiles(at + count, &mut num_tiles, &mut tile_allow_self, &mut tile_allow_strict);
         for k in 0..count {
-            on[at + k].push(i);
+            let t = at + k;
+            add_member(t, i, &mut tile_allow_self, &mut tile_allow_strict);
             if let Some(&page) = pages.get(k)
                 && !index.contains_key(&page)
             {
-                index.insert(page, (at + k) as u32);
-                on[at + k].extend(over.get(&page).unwrap_or(&empty));
+                index.insert(page, t as u32);
+                for &m in over.get(&page).unwrap_or(&empty) {
+                    add_member(t, m, &mut tile_allow_self, &mut tile_allow_strict);
+                }
             }
         }
         offsets[i] = at as u64 * tile;
@@ -1294,40 +1422,53 @@ fn tile_layout(
     // one's past its own pages, mostly), else on a new tile.
     let mut rest: Vec<[usize; 2]> = over.keys().filter(|p| !index.contains_key(*p)).copied().collect();
     rest.sort_unstable();
-    let whole_tiles = on.len();
+    let whole_tiles = num_tiles;
+    let mut last_for_set: crate::host::FastMap<&[usize], usize> = Default::default();
     for page in rest {
         let members = &over[&page];
         // (Never a tile a member over it is on already: two of its own
-        // tiles would be one.)
-        let at = (0..whole_tiles).find(|&t| members.iter().all(|&m| !on[t].contains(&m) && fits(&on[t], m)));
-        let at = at.unwrap_or_else(|| {
-            on.push(Vec::new());
-            on.len() - 1
-        });
+        // tiles would be one. Tiles only gain members, so no tile <= last
+        // can accept the same member slice again.)
+        let start = last_for_set.get(members.as_slice()).map_or(0, |&t| t + 1);
+        let at = (start..whole_tiles)
+            .find(|&t| members.iter().all(|&m| bit_ok(&tile_allow_strict, t, num_tiles, m)));
+        let at = match at {
+            Some(t) => {
+                last_for_set.insert(members.as_slice(), t);
+                t
+            }
+            None => {
+                last_for_set.insert(members.as_slice(), whole_tiles);
+                let t = num_tiles;
+                ensure_tiles(t + 1, &mut num_tiles, &mut tile_allow_self, &mut tile_allow_strict);
+                t
+            }
+        };
         index.insert(page, at as u32);
-        on[at].extend(members);
+        for &m in members {
+            add_member(at, m, &mut tile_allow_self, &mut tile_allow_strict);
+        }
     }
     // The tiles of members in tiles over their pages.
     let mut maps: Vec<Option<Vec<u32>>> = vec![None; n];
     for i in (0..n).filter(|&i| !whole[i]) {
         maps[i] = Some(pages_of[i].iter().take(tiles_of(i)).map(|p| index[p]).collect());
     }
-    let takes = |on: &[Vec<usize>], t: usize, i: usize| on.get(t).is_none_or(|there| fits(there, i));
     for i in 0..n {
         let Some(map) = maps[i].as_mut() else { continue };
         let mut t = 0;
         while map.len() < tiles_of(i) {
-            if t == on.len() {
-                on.push(Vec::new());
+            if t == num_tiles {
+                ensure_tiles(t + 1, &mut num_tiles, &mut tile_allow_self, &mut tile_allow_strict);
             }
-            if !on[t].contains(&i) && takes(&on, t, i) {
-                on[t].push(i);
+            if bit_ok(&tile_allow_strict, t, num_tiles, i) {
+                add_member(t, i, &mut tile_allow_self, &mut tile_allow_strict);
                 map.push(t as u32);
             }
             t += 1;
         }
     }
-    (offsets, maps, on.len() as u64)
+    (offsets, maps, num_tiles as u64)
 }
 
 /// Maximum bytes per alias-pool `ID3D12Heap` (`VICTORY_ALIAS_HEAP_MAX_MB`,
@@ -1454,13 +1595,37 @@ fn pack(ones: &[Packed], shares: &[Vec<bool>], heaps_n: usize) -> (Vec<u64>, Vec
     for &i in &order {
         let one = &ones[i];
         let there = &mut placed[one.heap];
-        let at = ends[one.heap]
-            .iter()
-            .map(|&end| end.next_multiple_of(one.alignment))
-            .find(|&at| there.iter().all(|&(from, to, j)| to <= at || from >= at + one.size || shares[i][j]))
-            .unwrap_or(0);
+        let cand = &ends[one.heap];
+        let mut idx = 0usize;
+        let at = loop {
+            let at = cand[idx].next_multiple_of(one.alignment);
+            let end_i = at + one.size;
+            let mut jump_to = None;
+            for &(from, to, j) in there.iter() {
+                if to <= at {
+                    continue;
+                }
+                if from >= end_i {
+                    break;
+                }
+                if !shares[i][j] {
+                    jump_to = Some(jump_to.map_or(to, |cur: u64| cur.max(to)));
+                }
+            }
+            match jump_to {
+                None => break at,
+                Some(to) => {
+                    let min_next = to.next_multiple_of(one.alignment);
+                    idx = idx + 1 + cand[idx + 1..].partition_point(|&e| e.next_multiple_of(one.alignment) < min_next);
+                    if idx >= cand.len() {
+                        break min_next;
+                    }
+                }
+            }
+        };
         offsets[i] = at;
-        there.push((at, at + one.size, i));
+        let pos = there.partition_point(|&(from, _, _)| from < at);
+        there.insert(pos, (at, at + one.size, i));
         let end = at + one.size;
         let ends = &mut ends[one.heap];
         if let Err(spot) = ends.binary_search(&end) {
@@ -2050,9 +2215,9 @@ mod tiled_layout_tests {
 
     #[test]
     fn a_resources_tiles_go_to_the_heap_in_runs() {
-        assert_eq!(ranges(&[4, 5, 6, 0, 1, 9]), vec![(4, 3), (0, 2), (9, 1)]);
-        assert_eq!(ranges(&[]), vec![]);
-        assert_eq!(ranges(&[7, 7]), vec![(7, 1), (7, 1)]);
+        assert_eq!(ranges_soa(&[4, 5, 6, 0, 1, 9]), (vec![4, 0, 9], vec![3, 2, 1]));
+        assert_eq!(ranges_soa(&[]), (vec![], vec![]));
+        assert_eq!(ranges_soa(&[7, 7]), (vec![7, 7], vec![1, 1]));
     }
 
     #[test]

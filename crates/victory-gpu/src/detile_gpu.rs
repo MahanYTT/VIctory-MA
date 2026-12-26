@@ -267,10 +267,10 @@ uint fold_axis_full(uint c, uint f01, uint f23, uint f45, uint f67, uint f89) {
     return acc;
 }
 
-void detile_strip(
+void detile_strip_bpe4(
     uint x, uint y, uint width, uint row_pitch_b,
     uint src_base, uint dst_base,
-    uint bpe, uint bw_log2, uint bh_log2, uint block_log2,
+    uint bw_log2, uint bh_log2, uint block_log2,
     uint blocks_per_row, uint xor_base, uint tail_x, uint tail_y
 ) {
     uint tx = x + tail_x;
@@ -279,12 +279,22 @@ void detile_strip(
     uint row_blocks = (ty >> bh_log2) * blocks_per_row;
     uint x0 = xf01 & 0xFFFFu;
     uint x1 = xf01 >> 16;
+    uint dst = dst_base + y * row_pitch_b + x * 4u;
 
     uint s0, s1, s2, s3;
     [branch] if ((tail_x & 3u) == 0u && bw_log2 >= 2u) {
         uint block_base = src_base + ((row_blocks + (tx >> bw_log2)) << block_log2);
         uint off0 = y_xor ^ fold_axis_hi(tx, xf23, xf45, xf67, xf89);
         s0 = block_base + off0;
+        [branch] if (x + 3u < width && (off0 & (x0 | x1)) == 0u) {
+            [branch] if (x0 == 4u && x1 == 8u) {
+                out_bytes.Store4(dst, tiled.Load4(s0));
+                return;
+            } else [branch] if (x0 == 4u && x1 == 16u) {
+                out_bytes.Store4(dst, uint4(tiled.Load2(s0), tiled.Load2(s0 + 16u)));
+                return;
+            }
+        }
         s1 = block_base + (off0 ^ x0);
         s2 = block_base + (off0 ^ x1);
         s3 = block_base + (off0 ^ x0 ^ x1);
@@ -302,60 +312,20 @@ void detile_strip(
            + (y_xor ^ fold_axis_full(tx3, xf01, xf23, xf45, xf67, xf89));
     }
 
-    uint dst = dst_base + y * row_pitch_b + x * bpe;
-
     [branch] if (x + 3u < width) {
-        [branch] if (bpe == 16u) {
-            uint4 q0 = tiled.Load4(s0);
-            uint4 q1 = tiled.Load4(s1);
-            uint4 q2 = tiled.Load4(s2);
-            uint4 q3 = tiled.Load4(s3);
-            out_bytes.Store4(dst,       q0);
-            out_bytes.Store4(dst + 16u, q1);
-            out_bytes.Store4(dst + 32u, q2);
-            out_bytes.Store4(dst + 48u, q3);
+        uint4 v;
+        [branch] if (s1 == s0 + 4u && s2 == s0 + 8u && s3 == s0 + 12u) {
+            v = tiled.Load4(s0);
+        } else [branch] if (s1 == s0 + 4u && s3 == s2 + 4u) {
+            v = uint4(tiled.Load2(s0), tiled.Load2(s2));
         } else {
-            [branch] if (bpe == 8u) {
-                uint4 q0;
-                uint4 q1;
-                [branch] if (s1 == s0 + 8u) {
-                    q0 = tiled.Load4(s0);
-                } else {
-                    q0 = uint4(tiled.Load2(s0), tiled.Load2(s1));
-                }
-                [branch] if (s3 == s2 + 8u) {
-                    q1 = tiled.Load4(s2);
-                } else {
-                    q1 = uint4(tiled.Load2(s2), tiled.Load2(s3));
-                }
-                out_bytes.Store4(dst,       q0);
-                out_bytes.Store4(dst + 16u, q1);
-            } else {
-                uint4 v;
-                [branch] if (s1 == s0 + 4u && s2 == s0 + 8u && s3 == s0 + 12u) {
-                    v = tiled.Load4(s0);
-                } else {
-                    v = uint4(tiled.Load(s0), tiled.Load(s1), tiled.Load(s2), tiled.Load(s3));
-                }
-                out_bytes.Store4(dst, v);
-            }
+            v = uint4(tiled.Load(s0), tiled.Load(s1), tiled.Load(s2), tiled.Load(s3));
         }
+        out_bytes.Store4(dst, v);
     } else {
-        [branch] if (bpe == 16u) {
-            out_bytes.Store4(dst, tiled.Load4(s0));
-            [branch] if (x + 1u < width) { out_bytes.Store4(dst + 16u, tiled.Load4(s1)); }
-            [branch] if (x + 2u < width) { out_bytes.Store4(dst + 32u, tiled.Load4(s2)); }
-        } else {
-            [branch] if (bpe == 8u) {
-                out_bytes.Store2(dst, tiled.Load2(s0));
-                [branch] if (x + 1u < width) { out_bytes.Store2(dst + 8u,  tiled.Load2(s1)); }
-                [branch] if (x + 2u < width) { out_bytes.Store2(dst + 16u, tiled.Load2(s2)); }
-            } else {
-                out_bytes.Store(dst, tiled.Load(s0));
-                [branch] if (x + 1u < width) { out_bytes.Store(dst + 4u, tiled.Load(s1)); }
-                [branch] if (x + 2u < width) { out_bytes.Store(dst + 8u, tiled.Load(s2)); }
-            }
-        }
+        out_bytes.Store(dst, tiled.Load(s0));
+        [branch] if (x + 1u < width) { out_bytes.Store(dst + 4u, tiled.Load(s1)); }
+        [branch] if (x + 2u < width) { out_bytes.Store(dst + 8u, tiled.Load(s2)); }
     }
 }
 
@@ -368,7 +338,6 @@ void main(uint3 id : SV_DispatchThreadID) {
     [branch] if (x >= width || y >= height) {
         return;
     }
-    uint bpe = packed_meta & 0xFFu;
     uint bw_log2 = (packed_meta >> 8) & 0xFFu;
     uint bh_log2 = (packed_meta >> 16) & 0xFFu;
     uint block_log2 = packed_meta >> 24;
@@ -376,12 +345,184 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint xor_base = blocks_xor >> 16;
     uint tail_x = tail_xy & 0xFFFFu;
     uint tail_y = tail_xy >> 16;
-    detile_strip(
+    detile_strip_bpe4(
         x, y, width, row_pitch,
         0u, 0u,
-        bpe, bw_log2, bh_log2, block_log2,
+        bw_log2, bh_log2, block_log2,
         blocks_per_row, xor_base, tail_x, tail_y
     );
+}
+groupshared uint4 g_tile8[8][17];
+
+[numthreads(16, 8, 1)]
+void main_bpe8(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 id : SV_DispatchThreadID) {
+    uint width = width_height & 0xFFFFu;
+    uint height = width_height >> 16;
+    uint bw_log2 = (packed_meta >> 8) & 0xFFu;
+    uint bh_log2 = (packed_meta >> 16) & 0xFFu;
+    uint block_log2 = packed_meta >> 24;
+    uint blocks_per_row = blocks_xor & 0xFFFFu;
+    uint xor_base = blocks_xor >> 16;
+    uint tail_x = tail_xy & 0xFFFFu;
+    uint tail_y = tail_xy >> 16;
+
+    uint x0 = xf01 & 0xFFFFu;
+    uint x1 = xf01 >> 16;
+    uint x2 = xf23 & 0xFFFFu;
+    uint y0 = yf01 & 0xFFFFu;
+    uint y1 = yf01 >> 16;
+    bool is_s = (x0 == 8u && x1 == 64u && x2 == 128u && y0 == 16u && y1 == 32u);
+    bool is_d = (x0 == 8u && x1 == 32u && x2 == 64u  && y0 == 16u && y1 == 128u);
+    bool is_z = (x0 == 8u && x1 == 32u && x2 == 128u && y0 == 16u && y1 == 64u);
+
+    // Uniform fast path: 128 threads read 8 contiguous 256 B (8x4) micro-tiles
+    // from PCIe/sysmem upload memory into LDS, then write coalesced linear rows.
+    [branch] if ((tail_x & 7u) == 0u && (tail_y & 3u) == 0u
+                 && bw_log2 >= 3u && bh_log2 >= 2u && (is_s || is_d || is_z)) {
+        uint tid = gtid.y * 16u + gtid.x;
+        uint tile = tid >> 4;
+        uint lane = tid & 15u;
+        uint tx_tile = tile & 3u;
+        uint ty_tile = tile >> 2;
+        uint ly = is_s ? (lane & 3u)
+                : is_d ? ((lane & 1u) | ((lane >> 2) & 2u))
+                       : ((lane & 1u) | ((lane >> 1) & 2u));
+        uint lx_pair = is_s ? (lane >> 2)
+                     : is_d ? ((lane >> 1) & 3u)
+                            : (((lane >> 1) & 1u) | ((lane >> 2) & 2u));
+        uint rx = gid.x * 32u + tx_tile * 8u + lx_pair * 2u;
+        uint ry = gid.y * 8u  + ty_tile * 4u + ly;
+
+        uint bx_t = gid.x * 32u + tx_tile * 8u + tail_x;
+        uint by_t = gid.y * 8u  + ty_tile * 4u + tail_y;
+        uint tile_base = (((by_t >> bh_log2) * blocks_per_row + (bx_t >> bw_log2)) << block_log2)
+                       + (xor_base ^ fold_axis_hi(by_t, yf23, yf45, yf67, yf89)
+                                   ^ fold_axis_hi(bx_t, xf23, xf45, xf67, xf89));
+        uint4 v = uint4(0u, 0u, 0u, 0u);
+        if (rx < width && ry < height) {
+            uint src = tile_base + lane * 16u;
+            v = (rx + 1u < width) ? tiled.Load4(src) : uint4(tiled.Load2(src), 0u, 0u);
+        }
+        g_tile8[ty_tile * 4u + ly][tx_tile * 4u + lx_pair] = v;
+        GroupMemoryBarrierWithGroupSync();
+
+        uint wx = id.x * 2u;
+        uint wy = id.y;
+        if (wx < width && wy < height) {
+            uint dst = wy * row_pitch + wx * 8u;
+            uint4 q = g_tile8[gtid.y][gtid.x];
+            if (wx + 1u < width) {
+                out_bytes.Store4(dst, q);
+            } else {
+                out_bytes.Store2(dst, q.xy);
+            }
+        }
+        return;
+    }
+
+    uint x = id.x * 2u;
+    uint y = id.y;
+    [branch] if (x >= width || y >= height) {
+        return;
+    }
+
+    uint tx = x + tail_x;
+    uint ty = y + tail_y;
+    uint y_xor = xor_base ^ fold_axis_full(ty, yf01, yf23, yf45, yf67, yf89);
+    uint row_blocks = (ty >> bh_log2) * blocks_per_row;
+    uint dst = y * row_pitch + x * 8u;
+
+    // For bpe == 8, MICRO_S/D/Z all place bx(0) at address bit 3 (+8 B), so any
+    // even aligned pair inside a block is a single contiguous 16 B Load4.
+    [branch] if ((tail_x & 1u) == 0u && bw_log2 >= 1u && x + 1u < width) {
+        uint block_base = (row_blocks + (tx >> bw_log2)) << block_log2;
+        uint off0 = y_xor ^ fold_axis_hi(tx, xf23, xf45, xf67, xf89)
+                          ^ (((tx & 2u) != 0u) ? (xf01 >> 16) : 0u);
+        out_bytes.Store4(dst, tiled.Load4(block_base + off0));
+        return;
+    }
+
+    uint s0 = ((row_blocks + (tx >> bw_log2)) << block_log2)
+            + (y_xor ^ fold_axis_full(tx, xf01, xf23, xf45, xf67, xf89));
+    [branch] if (x + 1u < width) {
+        uint tx1 = tx + 1u;
+        uint s1 = ((row_blocks + (tx1 >> bw_log2)) << block_log2)
+                + (y_xor ^ fold_axis_full(tx1, xf01, xf23, xf45, xf67, xf89));
+        uint4 q;
+        [branch] if (s1 == s0 + 8u) {
+            q = tiled.Load4(s0);
+        } else {
+            q = uint4(tiled.Load2(s0), tiled.Load2(s1));
+        }
+        out_bytes.Store4(dst, q);
+    } else {
+        out_bytes.Store2(dst, tiled.Load2(s0));
+    }
+}
+
+groupshared uint4 g_tile16[8][33];
+
+[numthreads(32, 8, 1)]
+void main_bpe16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 id : SV_DispatchThreadID) {
+    uint width = width_height & 0xFFFFu;
+    uint height = width_height >> 16;
+    uint bw_log2 = (packed_meta >> 8) & 0xFFu;
+    uint bh_log2 = (packed_meta >> 16) & 0xFFu;
+    uint block_log2 = packed_meta >> 24;
+    uint blocks_per_row = blocks_xor & 0xFFFFu;
+    uint xor_base = blocks_xor >> 16;
+    uint tail_x = tail_xy & 0xFFFFu;
+    uint tail_y = tail_xy >> 16;
+
+    uint x0 = xf01 & 0xFFFFu;
+    uint x1 = xf01 >> 16;
+    uint y0 = yf01 & 0xFFFFu;
+    uint y1 = yf01 >> 16;
+    bool is_s = (x0 == 64u && x1 == 128u && y0 == 16u && y1 == 32u);
+    bool is_dz = (x0 == 16u && x1 == 64u && y0 == 32u && y1 == 128u);
+
+    // Uniform fast path: 16 threads read one contiguous 256 B 4x4 micro-tile
+    // from PCIe/sysmem upload memory into LDS, then write coalesced linear rows.
+    [branch] if ((tail_x & 3u) == 0u && (tail_y & 3u) == 0u
+                 && bw_log2 >= 2u && bh_log2 >= 2u && (is_s || is_dz)) {
+        uint tid = gtid.y * 32u + gtid.x;
+        uint tile = tid >> 4;
+        uint lane = tid & 15u;
+        uint tx_tile = tile & 7u;
+        uint ty_tile = tile >> 3;
+        uint lx = is_s ? (lane >> 2) : ((lane & 1u) | ((lane >> 1) & 2u));
+        uint ly = is_s ? (lane & 3u) : (((lane >> 1) & 1u) | ((lane >> 2) & 2u));
+        uint rx = gid.x * 32u + tx_tile * 4u + lx;
+        uint ry = gid.y * 8u  + ty_tile * 4u + ly;
+
+        uint bx_t = gid.x * 32u + tx_tile * 4u + tail_x;
+        uint by_t = gid.y * 8u  + ty_tile * 4u + tail_y;
+        uint tile_base = (((by_t >> bh_log2) * blocks_per_row + (bx_t >> bw_log2)) << block_log2)
+                       + (xor_base ^ fold_axis_hi(by_t, yf23, yf45, yf67, yf89)
+                                   ^ fold_axis_hi(bx_t, xf23, xf45, xf67, xf89));
+        uint4 v = uint4(0u, 0u, 0u, 0u);
+        if (rx < width && ry < height) {
+            v = tiled.Load4(tile_base + lane * 16u);
+        }
+        g_tile16[ty_tile * 4u + ly][tx_tile * 4u + lx] = v;
+        GroupMemoryBarrierWithGroupSync();
+
+        if (id.x < width && id.y < height) {
+            out_bytes.Store4(id.y * row_pitch + id.x * 16u, g_tile16[gtid.y][gtid.x]);
+        }
+        return;
+    }
+
+    if (id.x >= width || id.y >= height) {
+        return;
+    }
+    uint tx = id.x + tail_x;
+    uint ty = id.y + tail_y;
+    uint src = (((ty >> bh_log2) * blocks_per_row + (tx >> bw_log2)) << block_log2)
+             + (xor_base ^ fold_axis_full(ty, yf01, yf23, yf45, yf67, yf89)
+                         ^ fold_axis_full(tx, xf01, xf23, xf45, xf67, xf89));
+    uint dst = id.y * row_pitch + id.x * 16u;
+    out_bytes.Store4(dst, tiled.Load4(src));
 }
 "#;
 
@@ -425,10 +566,10 @@ uint fold_axis_full(uint c, uint f01, uint f23, uint f45, uint f67, uint f89) {
     return acc;
 }
 
-void detile_strip(
+void detile_strip_bpe4(
     uint x, uint y, uint width, uint row_pitch_b,
     uint src_base, uint dst_base,
-    uint bpe, uint bw_log2, uint bh_log2, uint block_log2,
+    uint bw_log2, uint bh_log2, uint block_log2,
     uint blocks_per_row, uint xor_base, uint tail_x, uint tail_y
 ) {
     uint tx = x + tail_x;
@@ -437,12 +578,22 @@ void detile_strip(
     uint row_blocks = (ty >> bh_log2) * blocks_per_row;
     uint x0 = xf01 & 0xFFFFu;
     uint x1 = xf01 >> 16;
+    uint dst = dst_base + y * row_pitch_b + x * 4u;
 
     uint s0, s1, s2, s3;
     [branch] if ((tail_x & 3u) == 0u && bw_log2 >= 2u) {
         uint block_base = src_base + ((row_blocks + (tx >> bw_log2)) << block_log2);
         uint off0 = y_xor ^ fold_axis_hi(tx, xf23, xf45, xf67, xf89);
         s0 = block_base + off0;
+        [branch] if (x + 3u < width && (off0 & (x0 | x1)) == 0u) {
+            [branch] if (x0 == 4u && x1 == 8u) {
+                out_bytes.Store4(dst, tiled.Load4(s0));
+                return;
+            } else [branch] if (x0 == 4u && x1 == 16u) {
+                out_bytes.Store4(dst, uint4(tiled.Load2(s0), tiled.Load2(s0 + 16u)));
+                return;
+            }
+        }
         s1 = block_base + (off0 ^ x0);
         s2 = block_base + (off0 ^ x1);
         s3 = block_base + (off0 ^ x0 ^ x1);
@@ -460,60 +611,20 @@ void detile_strip(
            + (y_xor ^ fold_axis_full(tx3, xf01, xf23, xf45, xf67, xf89));
     }
 
-    uint dst = dst_base + y * row_pitch_b + x * bpe;
-
     [branch] if (x + 3u < width) {
-        [branch] if (bpe == 16u) {
-            uint4 q0 = tiled.Load4(s0);
-            uint4 q1 = tiled.Load4(s1);
-            uint4 q2 = tiled.Load4(s2);
-            uint4 q3 = tiled.Load4(s3);
-            out_bytes.Store4(dst,       q0);
-            out_bytes.Store4(dst + 16u, q1);
-            out_bytes.Store4(dst + 32u, q2);
-            out_bytes.Store4(dst + 48u, q3);
+        uint4 v;
+        [branch] if (s1 == s0 + 4u && s2 == s0 + 8u && s3 == s0 + 12u) {
+            v = tiled.Load4(s0);
+        } else [branch] if (s1 == s0 + 4u && s3 == s2 + 4u) {
+            v = uint4(tiled.Load2(s0), tiled.Load2(s2));
         } else {
-            [branch] if (bpe == 8u) {
-                uint4 q0;
-                uint4 q1;
-                [branch] if (s1 == s0 + 8u) {
-                    q0 = tiled.Load4(s0);
-                } else {
-                    q0 = uint4(tiled.Load2(s0), tiled.Load2(s1));
-                }
-                [branch] if (s3 == s2 + 8u) {
-                    q1 = tiled.Load4(s2);
-                } else {
-                    q1 = uint4(tiled.Load2(s2), tiled.Load2(s3));
-                }
-                out_bytes.Store4(dst,       q0);
-                out_bytes.Store4(dst + 16u, q1);
-            } else {
-                uint4 v;
-                [branch] if (s1 == s0 + 4u && s2 == s0 + 8u && s3 == s0 + 12u) {
-                    v = tiled.Load4(s0);
-                } else {
-                    v = uint4(tiled.Load(s0), tiled.Load(s1), tiled.Load(s2), tiled.Load(s3));
-                }
-                out_bytes.Store4(dst, v);
-            }
+            v = uint4(tiled.Load(s0), tiled.Load(s1), tiled.Load(s2), tiled.Load(s3));
         }
+        out_bytes.Store4(dst, v);
     } else {
-        [branch] if (bpe == 16u) {
-            out_bytes.Store4(dst, tiled.Load4(s0));
-            [branch] if (x + 1u < width) { out_bytes.Store4(dst + 16u, tiled.Load4(s1)); }
-            [branch] if (x + 2u < width) { out_bytes.Store4(dst + 32u, tiled.Load4(s2)); }
-        } else {
-            [branch] if (bpe == 8u) {
-                out_bytes.Store2(dst, tiled.Load2(s0));
-                [branch] if (x + 1u < width) { out_bytes.Store2(dst + 8u,  tiled.Load2(s1)); }
-                [branch] if (x + 2u < width) { out_bytes.Store2(dst + 16u, tiled.Load2(s2)); }
-            } else {
-                out_bytes.Store(dst, tiled.Load(s0));
-                [branch] if (x + 1u < width) { out_bytes.Store(dst + 4u, tiled.Load(s1)); }
-                [branch] if (x + 2u < width) { out_bytes.Store(dst + 8u, tiled.Load(s2)); }
-            }
-        }
+        out_bytes.Store(dst, tiled.Load(s0));
+        [branch] if (x + 1u < width) { out_bytes.Store(dst + 4u, tiled.Load(s1)); }
+        [branch] if (x + 2u < width) { out_bytes.Store(dst + 8u, tiled.Load(s2)); }
     }
 }
 
@@ -541,15 +652,20 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint height = ma.z >> 16;
     uint cols = (width + 31u) >> 5;
     uint local_wg = wg - first;
-    uint gy = local_wg / cols;
-    uint gx = local_wg - gy * cols;
+    uint gy, gx;
+    [branch] if ((cols & (cols - 1u)) == 0u) {
+        gy = local_wg >> firstbithigh(cols);
+        gx = local_wg & (cols - 1u);
+    } else {
+        gy = local_wg / cols;
+        gx = local_wg - gy * cols;
+    }
     uint x = (gx * 8u + gtid.x) * 4u;
     uint y = gy * 8u + gtid.y;
     [branch] if (x >= width || y >= height) {
         return;
     }
 
-    uint bpe = packed_meta & 0xFFu;
     uint bw_log2 = (packed_meta >> 8) & 0xFFu;
     uint bh_log2 = (packed_meta >> 16) & 0xFFu;
     uint block_log2 = packed_meta >> 24;
@@ -558,12 +674,245 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint tail_y = (tb >> 8) & 0xFFu;
     uint blocks_per_row = tb >> 16;
 
-    detile_strip(
+    detile_strip_bpe4(
         x, y, width, ma.w,
         ma.x, ma.y,
-        bpe, bw_log2, bh_log2, block_log2,
+        bw_log2, bh_log2, block_log2,
         blocks_per_row, xor_base, tail_x, tail_y
     );
+}
+
+bool multi_wg_header(uint wg, out uint first, out uint4 ma, out uint tb) {
+    [branch] if (wg >= mip_b[2].w) {
+        first = 0u;
+        ma = uint4(0u, 0u, 0u, 0u);
+        tb = 0u;
+        return false;
+    }
+    first = 0u;
+    ma = mip_a[0];
+    tb = mip_b[0].x;
+    uint e0 = mip_b[0].y;
+    if (wg >= e0) { first = e0; ma = mip_a[1]; tb = mip_b[0].z; }
+    uint e1 = mip_b[0].w;
+    if (wg >= e1) { first = e1; ma = mip_a[2]; tb = mip_b[1].x; }
+    uint e2 = mip_b[1].y;
+    if (wg >= e2) { first = e2; ma = mip_a[3]; tb = mip_b[1].z; }
+    uint e3 = mip_b[1].w;
+    if (wg >= e3) { first = e3; ma = mip_a[4]; tb = mip_b[2].x; }
+    uint e4 = mip_b[2].y;
+    if (wg >= e4) { first = e4; ma = mip_a[5]; tb = mip_b[2].z; }
+    return true;
+}
+
+groupshared uint4 g_tile8[8][17];
+
+[numthreads(16, 8, 1)]
+void main_bpe8(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    uint first, tb;
+    uint4 ma;
+    if (!multi_wg_header(gid.x, first, ma, tb)) {
+        return;
+    }
+    uint width = ma.z & 0xFFFFu;
+    uint height = ma.z >> 16;
+    uint cols = (width + 31u) >> 5;
+    uint local_wg = gid.x - first;
+    uint gy, gx;
+    [branch] if ((cols & (cols - 1u)) == 0u) {
+        gy = local_wg >> firstbithigh(cols);
+        gx = local_wg & (cols - 1u);
+    } else {
+        gy = local_wg / cols;
+        gx = local_wg - gy * cols;
+    }
+    uint bw_log2 = (packed_meta >> 8) & 0xFFu;
+    uint bh_log2 = (packed_meta >> 16) & 0xFFu;
+    uint block_log2 = packed_meta >> 24;
+    uint xor_base = xor_count & 0xFFFFu;
+    uint tail_x = tb & 0xFFu;
+    uint tail_y = (tb >> 8) & 0xFFu;
+    uint blocks_per_row = tb >> 16;
+
+    uint x0 = xf01 & 0xFFFFu;
+    uint x1 = xf01 >> 16;
+    uint x2 = xf23 & 0xFFFFu;
+    uint y0 = yf01 & 0xFFFFu;
+    uint y1 = yf01 >> 16;
+    bool is_s = (x0 == 8u && x1 == 64u && x2 == 128u && y0 == 16u && y1 == 32u);
+    bool is_d = (x0 == 8u && x1 == 32u && x2 == 64u  && y0 == 16u && y1 == 128u);
+    bool is_z = (x0 == 8u && x1 == 32u && x2 == 128u && y0 == 16u && y1 == 64u);
+
+    // Uniform fast path: 128 threads read 8 contiguous 256 B (8x4) micro-tiles
+    // from PCIe/sysmem upload memory into LDS, then write coalesced linear rows.
+    [branch] if ((tail_x & 7u) == 0u && (tail_y & 3u) == 0u
+                 && bw_log2 >= 3u && bh_log2 >= 2u && (is_s || is_d || is_z)) {
+        uint tid = gtid.y * 16u + gtid.x;
+        uint tile = tid >> 4;
+        uint lane = tid & 15u;
+        uint tx_tile = tile & 3u;
+        uint ty_tile = tile >> 2;
+        uint ly = is_s ? (lane & 3u)
+                : is_d ? ((lane & 1u) | ((lane >> 2) & 2u))
+                       : ((lane & 1u) | ((lane >> 1) & 2u));
+        uint lx_pair = is_s ? (lane >> 2)
+                     : is_d ? ((lane >> 1) & 3u)
+                            : (((lane >> 1) & 1u) | ((lane >> 2) & 2u));
+        uint rx = gx * 32u + tx_tile * 8u + lx_pair * 2u;
+        uint ry = gy * 8u  + ty_tile * 4u + ly;
+
+        uint bx_t = gx * 32u + tx_tile * 8u + tail_x;
+        uint by_t = gy * 8u  + ty_tile * 4u + tail_y;
+        uint tile_base = ma.x
+                       + (((by_t >> bh_log2) * blocks_per_row + (bx_t >> bw_log2)) << block_log2)
+                       + (xor_base ^ fold_axis_hi(by_t, yf23, yf45, yf67, yf89)
+                                   ^ fold_axis_hi(bx_t, xf23, xf45, xf67, xf89));
+        uint4 v = uint4(0u, 0u, 0u, 0u);
+        if (rx < width && ry < height) {
+            uint src = tile_base + lane * 16u;
+            v = (rx + 1u < width) ? tiled.Load4(src) : uint4(tiled.Load2(src), 0u, 0u);
+        }
+        g_tile8[ty_tile * 4u + ly][tx_tile * 4u + lx_pair] = v;
+        GroupMemoryBarrierWithGroupSync();
+
+        uint wx = (gx * 16u + gtid.x) * 2u;
+        uint wy = gy * 8u + gtid.y;
+        if (wx < width && wy < height) {
+            uint dst = ma.y + wy * ma.w + wx * 8u;
+            uint4 q = g_tile8[gtid.y][gtid.x];
+            if (wx + 1u < width) {
+                out_bytes.Store4(dst, q);
+            } else {
+                out_bytes.Store2(dst, q.xy);
+            }
+        }
+        return;
+    }
+
+    uint x = (gx * 16u + gtid.x) * 2u;
+    uint y = gy * 8u + gtid.y;
+    [branch] if (x >= width || y >= height) {
+        return;
+    }
+
+    uint tx = x + tail_x;
+    uint ty = y + tail_y;
+    uint y_xor = xor_base ^ fold_axis_full(ty, yf01, yf23, yf45, yf67, yf89);
+    uint row_blocks = (ty >> bh_log2) * blocks_per_row;
+    uint dst = ma.y + y * ma.w + x * 8u;
+
+    // For bpe == 8, MICRO_S/D/Z all place bx(0) at address bit 3 (`+8 B`), so
+    // any even aligned pair inside a block is always a single contiguous 16 B Load4.
+    [branch] if ((tail_x & 1u) == 0u && bw_log2 >= 1u && x + 1u < width) {
+        uint block_base = ma.x + ((row_blocks + (tx >> bw_log2)) << block_log2);
+        uint off0 = y_xor ^ fold_axis_hi(tx, xf23, xf45, xf67, xf89)
+                          ^ (((tx & 2u) != 0u) ? (xf01 >> 16) : 0u);
+        out_bytes.Store4(dst, tiled.Load4(block_base + off0));
+        return;
+    }
+
+    uint s0 = ma.x + ((row_blocks + (tx >> bw_log2)) << block_log2)
+            + (y_xor ^ fold_axis_full(tx, xf01, xf23, xf45, xf67, xf89));
+    [branch] if (x + 1u < width) {
+        uint tx1 = tx + 1u;
+        uint s1 = ma.x + ((row_blocks + (tx1 >> bw_log2)) << block_log2)
+                + (y_xor ^ fold_axis_full(tx1, xf01, xf23, xf45, xf67, xf89));
+        uint4 q;
+        [branch] if (s1 == s0 + 8u) {
+            q = tiled.Load4(s0);
+        } else {
+            q = uint4(tiled.Load2(s0), tiled.Load2(s1));
+        }
+        out_bytes.Store4(dst, q);
+    } else {
+        out_bytes.Store2(dst, tiled.Load2(s0));
+    }
+}
+
+groupshared uint4 g_tile16[8][33];
+
+[numthreads(32, 8, 1)]
+void main_bpe16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    uint first, tb;
+    uint4 ma;
+    if (!multi_wg_header(gid.x, first, ma, tb)) {
+        return;
+    }
+    uint width = ma.z & 0xFFFFu;
+    uint height = ma.z >> 16;
+    uint cols = (width + 31u) >> 5;
+    uint local_wg = gid.x - first;
+    uint gy, gx;
+    [branch] if ((cols & (cols - 1u)) == 0u) {
+        gy = local_wg >> firstbithigh(cols);
+        gx = local_wg & (cols - 1u);
+    } else {
+        gy = local_wg / cols;
+        gx = local_wg - gy * cols;
+    }
+    uint bw_log2 = (packed_meta >> 8) & 0xFFu;
+    uint bh_log2 = (packed_meta >> 16) & 0xFFu;
+    uint block_log2 = packed_meta >> 24;
+    uint xor_base = xor_count & 0xFFFFu;
+    uint tail_x = tb & 0xFFu;
+    uint tail_y = (tb >> 8) & 0xFFu;
+    uint blocks_per_row = tb >> 16;
+
+    uint x0 = xf01 & 0xFFFFu;
+    uint x1 = xf01 >> 16;
+    uint y0 = yf01 & 0xFFFFu;
+    uint y1 = yf01 >> 16;
+    bool is_s = (x0 == 64u && x1 == 128u && y0 == 16u && y1 == 32u);
+    bool is_dz = (x0 == 16u && x1 == 64u && y0 == 32u && y1 == 128u);
+
+    // Uniform fast path: 16 threads read one contiguous 256 B 4x4 micro-tile
+    // from PCIe/sysmem upload memory into LDS, then write coalesced linear rows.
+    [branch] if ((tail_x & 3u) == 0u && (tail_y & 3u) == 0u
+                 && bw_log2 >= 2u && bh_log2 >= 2u && (is_s || is_dz)) {
+        uint tid = gtid.y * 32u + gtid.x;
+        uint tile = tid >> 4;
+        uint lane = tid & 15u;
+        uint tx_tile = tile & 7u;
+        uint ty_tile = tile >> 3;
+        uint lx = is_s ? (lane >> 2) : ((lane & 1u) | ((lane >> 1) & 2u));
+        uint ly = is_s ? (lane & 3u) : (((lane >> 1) & 1u) | ((lane >> 2) & 2u));
+        uint rx = gx * 32u + tx_tile * 4u + lx;
+        uint ry = gy * 8u  + ty_tile * 4u + ly;
+
+        uint bx_t = gx * 32u + tx_tile * 4u + tail_x;
+        uint by_t = gy * 8u  + ty_tile * 4u + tail_y;
+        uint tile_base = ma.x
+                       + (((by_t >> bh_log2) * blocks_per_row + (bx_t >> bw_log2)) << block_log2)
+                       + (xor_base ^ fold_axis_hi(by_t, yf23, yf45, yf67, yf89)
+                                   ^ fold_axis_hi(bx_t, xf23, xf45, xf67, xf89));
+        uint4 v = uint4(0u, 0u, 0u, 0u);
+        if (rx < width && ry < height) {
+            v = tiled.Load4(tile_base + lane * 16u);
+        }
+        g_tile16[ty_tile * 4u + ly][tx_tile * 4u + lx] = v;
+        GroupMemoryBarrierWithGroupSync();
+
+        uint wx = gx * 32u + gtid.x;
+        uint wy = gy * 8u  + gtid.y;
+        if (wx < width && wy < height) {
+            out_bytes.Store4(ma.y + wy * ma.w + wx * 16u, g_tile16[gtid.y][gtid.x]);
+        }
+        return;
+    }
+
+    uint x = gx * 32u + gtid.x;
+    uint y = gy * 8u + gtid.y;
+    if (x >= width || y >= height) {
+        return;
+    }
+    uint tx = x + tail_x;
+    uint ty = y + tail_y;
+    uint src = ma.x
+             + (((ty >> bh_log2) * blocks_per_row + (tx >> bw_log2)) << block_log2)
+             + (xor_base ^ fold_axis_full(ty, yf01, yf23, yf45, yf67, yf89)
+                         ^ fold_axis_full(tx, xf01, xf23, xf45, xf67, xf89));
+    uint dst = ma.y + y * ma.w + x * 16u;
+    out_bytes.Store4(dst, tiled.Load4(src));
 }
 "#;
 
@@ -855,8 +1204,12 @@ fn pack_pair(lo: u16, hi: u16) -> u32 {
 struct Pass {
     root: ID3D12RootSignature,
     pipeline: ID3D12PipelineState,
+    pipeline_bpe8: ID3D12PipelineState,
+    pipeline_bpe16: ID3D12PipelineState,
     multi_root: ID3D12RootSignature,
     multi_pipeline: ID3D12PipelineState,
+    multi_pipeline_bpe8: ID3D12PipelineState,
+    multi_pipeline_bpe16: ID3D12PipelineState,
 }
 
 static PASS: OnceLock<Option<Pass>> = OnceLock::new();
@@ -984,22 +1337,37 @@ fn output_buffer_in<T: Clone>(
         pool.arenas.push(arena.clone());
         return Some((arena.buffer.clone(), 0, arena));
     }
-    // 4. Pool is at its limit (or another thread is growing it). Only share an
-    //    older-frame in-flight arena while it is under half full so nearly-full
-    //    arenas drain on the next GPU fence instead of being perpetually
-    //    re-pinned by small mips.
-    for arena in &pool.arenas {
-        let at = if Arc::strong_count(arena) == 1 {
-            0
-        } else {
-            arena.used.load(Ordering::Relaxed)
-        };
-        if at < SCRATCH_BYTES / 2 && at + len <= SCRATCH_BYTES {
-            arena.used.store(at + len, Ordering::Relaxed);
-            arena.frame.store(frame, Ordering::Relaxed);
-            arena.idle_since.store(0, Ordering::Relaxed);
-            return Some((arena.buffer.clone(), at, arena.clone()));
+    // 4. Pool is at its limit (or another thread is growing it). Prefer arenas
+    //    that are either current-frame, idle, or < 50% full so nearly-full older
+    //    arenas retire cleanly instead of chain-pinning across frames; only fall
+    //    back to re-pinning an older >=50%-full arena on single-arena tight-VRAM hosts.
+    let mut best: Option<(usize, u64)> = None;
+    for skip_nearly_full in [true, false] {
+        for (i, arena) in pool.arenas.iter().enumerate() {
+            let active = Arc::strong_count(arena) > 1;
+            let at = if active {
+                arena.used.load(Ordering::Relaxed)
+            } else {
+                0
+            };
+            let older = active && arena.frame.load(Ordering::Relaxed) != frame;
+            if skip_nearly_full && older && at >= SCRATCH_BYTES / 2 {
+                continue;
+            }
+            if at + len <= SCRATCH_BYTES && best.is_none_or(|(_, b_at)| at < b_at) {
+                best = Some((i, at));
+            }
         }
+        if best.is_some() || limit > 1 {
+            break;
+        }
+    }
+    if let Some((i, at)) = best {
+        let arena = &pool.arenas[i];
+        arena.used.store(at + len, Ordering::Relaxed);
+        arena.frame.store(frame, Ordering::Relaxed);
+        arena.idle_since.store(0, Ordering::Relaxed);
+        return Some((arena.buffer.clone(), at, arena.clone()));
     }
     None
 }
@@ -1065,6 +1433,13 @@ fn make_pass() -> windows::core::Result<Pass> {
     make_pass_for(&host.device)
 }
 
+fn rollback_scratch<T>(scratch: &Mutex<ScratchPool<T>>, arena: &Arc<Scratch<T>>, at: u64, len: u64) {
+    let _pool = scratch.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = arena
+        .used
+        .compare_exchange(at + len, at, Ordering::Relaxed, Ordering::Relaxed);
+}
+
 fn make_pass_for(device: &ID3D12Device) -> windows::core::Result<Pass> {
     let single_params = [
         crate::host::root_param_constants(0, SINGLE_CONSTANTS),
@@ -1079,33 +1454,40 @@ fn make_pass_for(device: &ID3D12Device) -> windows::core::Result<Pass> {
     ];
     let multi_root = crate::host::root_signature_from_params(device, &multi_params)?;
     let single_code = crate::host::compile(SHADER, s!("main"), s!("cs_5_1"))?;
+    let single_bpe8_code = crate::host::compile(SHADER, s!("main_bpe8"), s!("cs_5_1"))?;
+    let single_bpe16_code = crate::host::compile(SHADER, s!("main_bpe16"), s!("cs_5_1"))?;
     let multi_code = crate::host::compile(MULTI_SHADER, s!("main"), s!("cs_5_1"))?;
-    // SAFETY: the root signatures and compiled DXBC slices live through pipeline creation.
-    unsafe {
-        let pipeline = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            pRootSignature: std::mem::transmute_copy(&root),
-            CS: D3D12_SHADER_BYTECODE {
-                pShaderBytecode: single_code.as_ptr().cast(),
-                BytecodeLength: single_code.len(),
-            },
-            ..Default::default()
-        })?;
-        let multi_pipeline =
+    let multi_bpe8_code = crate::host::compile(MULTI_SHADER, s!("main_bpe8"), s!("cs_5_1"))?;
+    let multi_bpe16_code = crate::host::compile(MULTI_SHADER, s!("main_bpe16"), s!("cs_5_1"))?;
+    let make_pso = |sig: &ID3D12RootSignature, code: &[u8]| -> windows::core::Result<ID3D12PipelineState> {
+        // SAFETY: `sig` and `code` live through pipeline creation.
+        unsafe {
             device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&multi_root),
+                pRootSignature: std::mem::transmute_copy(sig),
                 CS: D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: multi_code.as_ptr().cast(),
-                    BytecodeLength: multi_code.len(),
+                    pShaderBytecode: code.as_ptr().cast(),
+                    BytecodeLength: code.len(),
                 },
                 ..Default::default()
-            })?;
-        Ok(Pass {
-            root,
-            pipeline,
-            multi_root,
-            multi_pipeline,
-        })
-    }
+            })
+        }
+    };
+    let pipeline = make_pso(&root, &single_code)?;
+    let pipeline_bpe8 = make_pso(&root, &single_bpe8_code)?;
+    let pipeline_bpe16 = make_pso(&root, &single_bpe16_code)?;
+    let multi_pipeline = make_pso(&multi_root, &multi_code)?;
+    let multi_pipeline_bpe8 = make_pso(&multi_root, &multi_bpe8_code)?;
+    let multi_pipeline_bpe16 = make_pso(&multi_root, &multi_bpe16_code)?;
+    Ok(Pass {
+        root,
+        pipeline,
+        pipeline_bpe8,
+        pipeline_bpe16,
+        multi_root,
+        multi_pipeline,
+        multi_pipeline_bpe8,
+        multi_pipeline_bpe16,
+    })
 }
 
 /// Whether GPU detiling is on: `VICTORY_GPU_DETILE=0` (or `off`) is the
@@ -1204,11 +1586,12 @@ fn prepare_with_xor(
     mut footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     output_bytes: u64,
 ) -> Option<Prepared> {
-    if !enabled() || !supports(layout, mip) || source.len() > u32::MAX as usize {
+    if !enabled() || !supports(layout, mip) {
         return None;
     }
     let need_src = required_source_bytes(layout, mip)?;
-    if (source.len() as u64) < need_src {
+    let src_len = usize::try_from(need_src).ok()?;
+    if source.len() < src_len || need_src > u64::from(u32::MAX) {
         return None;
     }
     let pipes = Pipes::for_console(crate::console::current());
@@ -1229,21 +1612,36 @@ fn prepare_with_xor(
     if row > pitch || last.checked_add(row)? > output_bytes {
         return None;
     }
+    let scratch_len = output_bytes.checked_next_multiple_of(512)?;
+    if scratch_len == 0 || scratch_len > SCRATCH_BYTES {
+        return None;
+    }
     if pass().is_none() {
         return None;
     }
+    // Reserve scratch BEFORE upload_memory (rolling back `arena.used` if upload
+    // fails) so mips exceeding SCRATCH_BYTES or full scratch arenas never trigger
+    // wasted dedicated `OWN_UPLOAD` heap allocations.
     let (output, output_at, scratch) = output_buffer(output_bytes, make_scratch)?;
-    let (raw, raw_at, data) = crate::texevents::upload_memory(source.len() as u64)?;
-    if (raw_at & 3) != 0 || (output_at & 3) != 0 {
+    if (output_at & 3) != 0 {
+        rollback_scratch(&SCRATCH, &scratch, output_at, scratch_len);
         return None;
     }
-    // SAFETY: upload_memory maps at least source.len() writable bytes at data.
-    unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), data, source.len()) };
+    let Some((raw, raw_at, data)) = crate::texevents::upload_memory(need_src) else {
+        rollback_scratch(&SCRATCH, &scratch, output_at, scratch_len);
+        return None;
+    };
+    if (raw_at & 3) != 0 {
+        rollback_scratch(&SCRATCH, &scratch, output_at, scratch_len);
+        return None;
+    }
+    // SAFETY: upload_memory maps at least `src_len` writable bytes at `data`.
+    unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), data, src_len) };
     footprint.Offset = output_at;
     Some(Prepared {
         raw,
         raw_at,
-        raw_bytes: source.len() as u32,
+        raw_bytes: need_src as u32,
         output,
         output_end: output_at + output_bytes,
         _scratch: scratch,
@@ -1619,8 +2017,42 @@ fn plan_dispatches(items: &[BatchInput]) -> Vec<PlannedDispatch> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BoundPass {
     None,
-    Single,
-    Multi,
+    Single4,
+    Single8,
+    Single16,
+    Multi4,
+    Multi8,
+    Multi16,
+}
+
+impl BoundPass {
+    #[inline]
+    fn for_single_bpe(bpe: u32) -> Self {
+        match bpe {
+            16 => Self::Single16,
+            8 => Self::Single8,
+            _ => Self::Single4,
+        }
+    }
+
+    #[inline]
+    fn for_multi_bpe(bpe: u32) -> Self {
+        match bpe {
+            16 => Self::Multi16,
+            8 => Self::Multi8,
+            _ => Self::Multi4,
+        }
+    }
+
+    #[inline]
+    fn is_single(self) -> bool {
+        matches!(self, Self::Single4 | Self::Single8 | Self::Single16)
+    }
+
+    #[inline]
+    fn is_multi(self) -> bool {
+        matches!(self, Self::Multi4 | Self::Multi8 | Self::Multi16)
+    }
 }
 
 // SAFETY: caller supplies an open list created on the same device as `pass`.
@@ -1636,13 +2068,41 @@ unsafe fn bind_pass(
     // SAFETY: list is open and `pass` belongs to the same D3D12 device.
     unsafe {
         match want {
-            BoundPass::Single => {
-                list.SetComputeRootSignature(&pass.root);
+            BoundPass::Single4 => {
+                if !bound.is_single() {
+                    list.SetComputeRootSignature(&pass.root);
+                }
                 list.SetPipelineState(&pass.pipeline);
             }
-            BoundPass::Multi => {
-                list.SetComputeRootSignature(&pass.multi_root);
+            BoundPass::Single8 => {
+                if !bound.is_single() {
+                    list.SetComputeRootSignature(&pass.root);
+                }
+                list.SetPipelineState(&pass.pipeline_bpe8);
+            }
+            BoundPass::Single16 => {
+                if !bound.is_single() {
+                    list.SetComputeRootSignature(&pass.root);
+                }
+                list.SetPipelineState(&pass.pipeline_bpe16);
+            }
+            BoundPass::Multi4 => {
+                if !bound.is_multi() {
+                    list.SetComputeRootSignature(&pass.multi_root);
+                }
                 list.SetPipelineState(&pass.multi_pipeline);
+            }
+            BoundPass::Multi8 => {
+                if !bound.is_multi() {
+                    list.SetComputeRootSignature(&pass.multi_root);
+                }
+                list.SetPipelineState(&pass.multi_pipeline_bpe8);
+            }
+            BoundPass::Multi16 => {
+                if !bound.is_multi() {
+                    list.SetComputeRootSignature(&pass.multi_root);
+                }
+                list.SetPipelineState(&pass.multi_pipeline_bpe16);
             }
             BoundPass::None => {}
         }
@@ -1691,19 +2151,27 @@ unsafe fn record_wave_with<'a, O>(
             let d = pending[0];
             // SAFETY: open list, matching device pass, and prepare validated resource bounds.
             unsafe {
-                bind_pass(list, pass, bound, BoundPass::Single);
+                bind_pass(list, pass, bound, BoundPass::for_single_bpe(d.params.bpe()));
                 dispatch_single(list, d);
             }
         } else {
             let inputs: smallvec::SmallVec<[BatchInput; 16]> =
                 pending.iter().map(|d| BatchInput::from_prepared(d)).collect();
-            for plan in plan_dispatches(&inputs) {
+            let mut plans = plan_dispatches(&inputs);
+            // Group plans by root signature and PSO (Single4..16, then Multi4..16) so
+            // mixed waves switch SetComputeRootSignature at most once per batch.
+            plans.sort_unstable_by_key(|plan| match plan {
+                PlannedDispatch::Single { index } => BoundPass::for_single_bpe(pending[*index].params.bpe()) as u8,
+                PlannedDispatch::Multi { indices, .. } => BoundPass::for_multi_bpe(pending[indices[0]].params.bpe()) as u8,
+            });
+            for plan in plans {
                 match plan {
                     PlannedDispatch::Single { index } => {
+                        let d = pending[index];
                         // SAFETY: open list, matching device pass, and validated single dispatch.
                         unsafe {
-                            bind_pass(list, pass, bound, BoundPass::Single);
-                            dispatch_single(list, pending[index]);
+                            bind_pass(list, pass, bound, BoundPass::for_single_bpe(d.params.bpe()));
+                            dispatch_single(list, d);
                         }
                     }
                     PlannedDispatch::Multi {
@@ -1717,7 +2185,7 @@ unsafe fn record_wave_with<'a, O>(
                         // SAFETY: every item in `indices` shares `first.raw` and
                         // `first.output` with disjoint UAV spans and checked offsets.
                         unsafe {
-                            bind_pass(list, pass, bound, BoundPass::Multi);
+                            bind_pass(list, pass, bound, BoundPass::for_multi_bpe(first.params.bpe()));
                             dispatch_multi(
                                 list,
                                 &first.raw,

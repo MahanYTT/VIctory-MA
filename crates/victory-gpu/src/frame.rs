@@ -92,14 +92,13 @@ mod waitable {
         Some(unsafe { OwnedHandle::from_raw_handle(raw) })
     }
 
-    pub(super) fn sleep_until(wake: Instant) -> bool {
+    pub(super) fn sleep_for_coarse(coarse: Duration) -> bool {
+        if coarse.is_zero() {
+            return true;
+        }
         let result = TIMER
             .try_with(|timer| {
                 let Some(timer) = timer else { return WAIT_FAILED };
-                let coarse = wake.saturating_duration_since(Instant::now());
-                if coarse.is_zero() {
-                    return WAIT_OBJECT_0;
-                }
                 let Some((due, timeout)) = timer_request(coarse) else { return WAIT_FAILED };
                 let handle = timer.as_raw_handle();
                 // SAFETY: thread-private live timer handle; due time copied synchronously.
@@ -122,6 +121,26 @@ mod waitable {
     }
 }
 
+/// Adaptive spin tail: reduces QPC reads and SMT burn while > 25 us remain,
+/// then tightens to 1-iteration granularity near the deadline.
+#[cfg(windows)]
+#[inline]
+fn spin_to_deadline(deadline: Instant) -> Instant {
+    let mut end = Instant::now();
+    while end < deadline {
+        let spins = if deadline.saturating_duration_since(end) > Duration::from_micros(25) {
+            16
+        } else {
+            1
+        };
+        for _ in 0..spins {
+            std::hint::spin_loop();
+        }
+        end = Instant::now();
+    }
+    end
+}
+
 /// Splits a wait duration into `(coarse_sleep, spin_tail)`: sleeps up to
 /// [`SPIN_MARGIN`] before the deadline and spins the remaining tail.
 fn sleep_spin_split(wait: Duration) -> (Duration, Duration) {
@@ -141,22 +160,12 @@ fn wait_until_deadline(deadline: Instant) -> (Duration, Duration) {
         let began = Instant::now();
         let remaining = deadline.saturating_duration_since(began);
         if remaining > TIMER_MARGIN {
-            if let Some(wake) = deadline.checked_sub(TIMER_MARGIN)
-                && waitable::sleep_until(wake)
-            {
-                let mut end = Instant::now();
-                while end < deadline {
-                    std::hint::spin_loop();
-                    end = Instant::now();
-                }
+            if waitable::sleep_for_coarse(remaining - TIMER_MARGIN) {
+                let end = spin_to_deadline(deadline);
                 return (end.saturating_duration_since(began), end.saturating_duration_since(deadline));
             }
         } else {
-            let mut end = began;
-            while end < deadline {
-                std::hint::spin_loop();
-                end = Instant::now();
-            }
+            let end = spin_to_deadline(deadline);
             return (end.saturating_duration_since(began), end.saturating_duration_since(deadline));
         }
     }
@@ -290,7 +299,10 @@ pub fn restore_title_fps(fps: Option<u32>) {
 impl FrameClock {
     fn timer_at(&mut self, now: Instant) -> &mut Timer {
         let initial = self.configured_fps.filter(|&f| f > 0).map_or(SIXTIETH, interval_of);
-        self.timer.get_or_insert_with(|| Timer::new(now, initial, 0))
+        self.timer.get_or_insert_with(|| {
+            publish_interval(initial);
+            Timer::new(now, initial, 0)
+        })
     }
 
     fn apply(&mut self, configured: Option<u32>, title: Option<u32>, frame: u64) {
@@ -515,7 +527,7 @@ pub(crate) extern "system" fn wait(
     let rebase = flip_rebase();
     let catch = catch_up();
     let index = (kind as usize).min(LAST.len() - 1);
-    let (start, interval, plan) = {
+    let (start, plan) = {
         let mut clock = clock();
         let now = Instant::now();
         let timer = clock.timer_at(now);
@@ -527,9 +539,8 @@ pub(crate) extern "system" fn wait(
         let period = if interval.is_zero() { SIXTIETH } else { interval };
         let c = &mut timer.clocks[index];
         let previous = LAST[index].load(Ordering::Relaxed);
-        (c.start, interval, c.plan_with_rebase(now, period, previous, limit, pacing))
+        (c.start, c.plan_with_rebase(now, period, previous, limit, pacing))
     };
-    publish_interval(interval);
     let Plan { tick, poll, mut hr, target, planned } = plan;
     let _timed = crate::framewaits::call(if poll {
         crate::framewaits::Call::EventPoll
@@ -552,7 +563,9 @@ pub(crate) extern "system" fn wait(
     }
     let wait_us = blocked.as_micros() as u64;
     crate::framewaits::slept(wait_us);
-    crate::host::note_hitch_us(crate::host::HITCH_FRAME_WAIT, wait_us);
+    if wait_us > 0 {
+        crate::host::note_hitch_us(crate::host::HITCH_FRAME_WAIT, wait_us);
+    }
     #[cfg(feature = "diagnostics")]
     {
         use crate::copystat::{C, add};

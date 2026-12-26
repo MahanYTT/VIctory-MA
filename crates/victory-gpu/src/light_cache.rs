@@ -77,7 +77,7 @@ const SRVS: u32 = 14;
 const UAVS: u32 = 16;
 const VIEWS: u32 = SRVS + UAVS;
 const RING_SLOTS: usize = 16;
-const RING_MOST: usize = 128;
+const RING_MOST: usize = 512;
 
 const COUNTER_BYTES: u64 = 64;
 const INDIRECT_BYTES: u64 = 32;
@@ -504,6 +504,7 @@ static const uint BRIGHT_BIT = 0x20000u;
 static const uint KIND_REFLECTED = 1u;
 static const uint NONE_MAT = 0xffffu;
 static const uint UNLIT = 0xffffffffu;
+static const uint SKIP_FILL = 0xfffffffeu;
 static const float UNIT = 1024.0;
 static const float BRIGHTEST = 4096.0;
 
@@ -555,6 +556,7 @@ struct Learnt {
 };
 
 groupshared uint gs_mask[2];
+groupshared uint gs_pair[4];
 groupshared uint gs_base;
 groupshared uint gs_cnt[2];
 groupshared uint gs_unbroken;
@@ -688,6 +690,11 @@ Cell load_cell(uint slot) {
     c.light = sanitize_light(float3(asfloat(raw.x), asfloat(raw.y), asfloat(raw.z)));
     c.state = raw.w;
     return c;
+}
+
+float3 load_cell_light(uint slot) {
+    uint3 raw = u_cells.Load3(slot * 16u);
+    return sanitize_light(asfloat(raw));
 }
 
 void store_cell(uint slot, Cell c) {
@@ -917,18 +924,30 @@ uint2 hash_spot(int3 cell, uint surface) {
 uint known_slot(uint2 spot, uint region, uint unbroken, out uint state) {
     state = 0u;
     uint found_slot = 0xffffffffu;
-    [unroll]
-    for (uint way = 0u; way < WAYS; ++way) {
-        uint slot = spot.x + way;
-        if (found_slot == 0xffffffffu && u_slots.Load(slot * 8u) == spot.y) {
-            found_slot = slot;
-        }
+    uint found_mark = 0u;
+    uint base_off = spot.x * 8u;
+    uint4 s01 = u_slots.Load4(base_off);
+    uint4 s23 = u_slots.Load4(base_off + 16u);
+    if (s01.x == spot.y) {
+        found_slot = spot.x;
+        found_mark = s01.y;
+    } else if (s01.z == spot.y) {
+        found_slot = spot.x + 1u;
+        found_mark = s01.w;
+    } else if (s23.x == spot.y) {
+        found_slot = spot.x + 2u;
+        found_mark = s23.y;
+    } else if (s23.z == spot.y) {
+        found_slot = spot.x + 3u;
+        found_mark = s23.w;
     }
     uint result = 0xffffffffu;
     [branch]
     if (found_slot != 0xffffffffu) {
         uint mark = (region << 16u) | (now & 0xffffu);
-        u_slots.Store(found_slot * 8u + 4u, mark);
+        if (found_mark != mark) {
+            u_slots.Store(found_slot * 8u + 4u, mark);
+        }
         state = u_cells.Load(found_slot * 16u + 12u);
         uint age = (now - (state >> 16u)) & 0xffffu;
         uint reg_changed = u_regions.Load(region * 32u + 28u);
@@ -942,6 +961,32 @@ uint known_slot(uint2 spot, uint region, uint unbroken, out uint state) {
     return result;
 }
 
+// Lightweight LRU mark refresh for coarse slots without touching u_cells or u_regions.
+void touch_slot(uint2 spot, uint region) {
+    uint base_off = spot.x * 8u;
+    uint4 s01 = u_slots.Load4(base_off);
+    uint4 s23 = u_slots.Load4(base_off + 16u);
+    uint found_slot = 0xffffffffu;
+    uint found_mark = 0u;
+    if (s01.x == spot.y) {
+        found_slot = spot.x;
+        found_mark = s01.y;
+    } else if (s01.z == spot.y) {
+        found_slot = spot.x + 1u;
+        found_mark = s01.w;
+    } else if (s23.x == spot.y) {
+        found_slot = spot.x + 2u;
+        found_mark = s23.y;
+    } else if (s23.z == spot.y) {
+        found_slot = spot.x + 3u;
+        found_mark = s23.w;
+    }
+    uint mark = (region << 16u) | (now & 0xffffu);
+    if (found_slot != 0xffffffffu && found_mark != mark) {
+        u_slots.Store(found_slot * 8u + 4u, mark);
+    }
+}
+
 uint recall_slot(
     uint3 hit,
     float3 place,
@@ -950,9 +995,11 @@ uint recall_slot(
     bool allow_coarse,
     uint unbroken,
     inout Learnt found,
-    out uint turns
+    out uint turns,
+    out bool coarse_checked
 ) {
     turns = 7u;
+    coarse_checked = false;
     float safe_reach = (is_finite_f32(reach) && reach > 0.0) ? min(reach, 65535.0) : 0.0;
     uint reach_u = (uint)safe_reach;
     int msb = (reach_u == 0u) ? 0 : (int)firstbithigh(reach_u);
@@ -980,6 +1027,7 @@ uint recall_slot(
         bool steady = ((state & SAMPLES_MASK) >= 24u) && is_finite_f32(spread) && (spread < 0.35);
         turns = steady ? 15u : 7u;
     } else if ((state & DOUBTED_BIT) == 0u && found.coarse.y != 0u) {
+        coarse_checked = true;
         result = known_slot(found.coarse, region, unbroken, state);
         float spread = (result != 0xffffffffu) ? asfloat(u_pasts.Load(result * 16u)) : 1.0;
         bool steady = (result != 0xffffffffu) && ((state & SAMPLES_MASK) >= 24u) && is_finite_f32(spread) && (spread < 0.35);
@@ -988,12 +1036,11 @@ uint recall_slot(
     return result;
 }
 
-void enqueue_learnt(uint at, Learnt found, uint unbroken) {
+void enqueue_learnt(uint at, Learnt found, bool coarse_checked) {
     [branch]
     if (at < queue_length) {
-        if (found.coarse.y != 0u) {
-            uint unused_state;
-            known_slot(found.coarse, found.region, unbroken, unused_state);
+        if (!coarse_checked && found.coarse.y != 0u) {
+            touch_slot(found.coarse, found.region);
         }
         uint off = at * 32u;
         u_queue.Store4(off, uint4(found.ray, found.region, found.fine.x, found.fine.y));
@@ -1100,6 +1147,7 @@ void lookup_main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
     uint light = UNLIT;
     bool hit_cache = false;
     bool valid = false;
+    bool coarse_checked = false;
 
     bool has_identity_ok = ((flags & FLAG_HAS_OBJECTS) != 0u) || ((flags & FLAG_SERVE_WITHOUT_OBJECTS) != 0u);
     bool can_serve = (serving != 0u) && ((flags & FLAG_HAS_RADIANCE) != 0u) && has_identity_ok;
@@ -1130,13 +1178,12 @@ void lookup_main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
                 [branch]
                 if (all(is_finite_f32_3(place)) && all(is_finite_f32_3(d))) {
                     uint turns;
-                    uint slot = recall_slot(hit, place, d, reach, true, unbroken, found, turns);
+                    uint slot = recall_slot(hit, place, d, reach, true, unbroken, found, turns, coarse_checked);
                     hit_cache = (slot != 0xffffffffu);
                     if (can_serve && hit_cache && ray < radiance_len && ray < distances_len) {
                         uint many = u_bins.Load(rem_bins() + material * 4u);
                         if (should_skip(ray, material, many, turns)) {
-                            Cell cell = load_cell(slot);
-                            light = pack_light(cell.light * safe_exposure_mul());
+                            light = pack_light(load_cell_light(slot) * safe_exposure_mul());
                         }
                     }
                     valid = true;
@@ -1153,10 +1200,14 @@ void lookup_main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
     if (kept) {
         u_radiance.Store(rem_radiance() + ray * 4u, light);
         store_u16_uav(u_distances, rem_distances(), ray, f32tof16(reach));
-        store_u16_uav(u_materials, rem_materials(), ray, NONE_MAT);
+        // NONE_MAT is 0xffffu, so a single InterlockedOr suffices (saves 1 global atomic per ray).
+        uint mat_pos = rem_materials() + ray * 2u;
+        uint mat_shift = (mat_pos & 2u) * 8u;
+        uint mat_ign;
+        u_materials.InterlockedOr(mat_pos & ~3u, NONE_MAT << mat_shift, mat_ign);
         uncount_material(material);
     } else if (valid) {
-        enqueue_learnt(at, found, unbroken);
+        enqueue_learnt(at, found, coarse_checked);
     }
 }
 
@@ -1182,6 +1233,7 @@ void reflect_main(uint3 tid : SV_DispatchThreadID, uint gidx : SV_GroupIndex) {
     uint light = UNLIT;
     bool hit_cache = false;
     bool valid = false;
+    bool coarse_checked = false;
 
     bool has_identity_ok = ((flags & FLAG_HAS_OBJECTS) != 0u) || ((flags & FLAG_SERVE_WITHOUT_OBJECTS) != 0u);
     [branch]
@@ -1221,15 +1273,14 @@ void reflect_main(uint3 tid : SV_DispatchThreadID, uint gidx : SV_GroupIndex) {
                     [branch]
                     if (all(is_finite_f32_3(place)) && all(is_finite_f32_3(d))) {
                         uint turns;
-                        uint slot = recall_slot(hit, place, d, reach, allow_coarse, unbroken, found, turns);
+                        uint slot = recall_slot(hit, place, d, reach, allow_coarse, unbroken, found, turns, coarse_checked);
                         hit_cache = (slot != 0xffffffffu);
                         if (serving != 0u && has_identity_ok && spread && hit_cache) {
                             uint many = is_special
                                 ? u_special.Load(rem_special() + bin * 4u)
                                 : u_bins.Load(rem_bins() + bin * 4u);
                             if (should_skip(at, material, many, turns)) {
-                                Cell cell = load_cell(slot);
-                                light = pack_light(cell.light * safe_exposure_mul());
+                                light = pack_light(load_cell_light(slot) * safe_exposure_mul());
                             }
                         }
                         valid = true;
@@ -1249,21 +1300,25 @@ void reflect_main(uint3 tid : SV_DispatchThreadID, uint gidx : SV_GroupIndex) {
     }
     [branch]
     if (at < radiance_len) {
-        u_radiance.Store(rem_radiance() + at * 4u, lit ? light : UNLIT);
+        u_radiance.Store(rem_radiance() + at * 4u, lit ? light : (valid ? UNLIT : SKIP_FILL));
     }
     [branch]
     if (lit) {
         u_refl_kept[p] = NONE_MAT;
         uncount_material(material);
     } else if (valid) {
-        enqueue_learnt(queued, found, unbroken);
+        enqueue_learnt(queued, found, coarse_checked);
     }
 }
 
 [numthreads(8, 8, 1)]
-void fill_main(uint3 tid : SV_DispatchThreadID) {
+void fill_main(uint3 tid : SV_DispatchThreadID, uint gidx : SV_GroupIndex) {
     uint2 p = tid.xy;
-    uint2 size = picture_size();
+    if (gidx == 0u) {
+        gs_size = picture_size();
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint2 size = gs_size;
     [branch]
     if (p.x >= size.x || p.y >= size.y) {
         return;
@@ -1275,6 +1330,10 @@ void fill_main(uint3 tid : SV_DispatchThreadID) {
     }
     uint rad_off = rem_radiance() + at * 4u;
     uint light = u_radiance.Load(rad_off);
+    [branch]
+    if (light == SKIP_FILL) {
+        return;
+    }
     [branch]
     if (light != UNLIT) {
         u_refl_lit[p] = float4(unpack_light(light), 1.0);
@@ -1289,17 +1348,23 @@ void fill_main(uint3 tid : SV_DispatchThreadID) {
     }
 }
 
-uint claim_slot(uint first, uint key, uint mark) {
+uint claim_slot(uint first, uint key, uint mark, out uint prev_mark) {
     uint found = 0xffffffffu;
     uint spare = 0xffffffffu;
     uint oldest = 3u;
+    prev_mark = 0u;
+    uint base_off = first * 8u;
+    uint4 s01 = u_slots.Load4(base_off);
+    uint4 s23 = u_slots.Load4(base_off + 16u);
+    uint2 ways[4] = { s01.xy, s01.zw, s23.xy, s23.zw };
     [unroll]
     for (uint way = 0u; way < WAYS; ++way) {
         uint idx = first + way;
-        uint2 held = u_slots.Load2(idx * 8u);
+        uint2 held = ways[way];
         if (found == 0xffffffffu) {
             if (held.x == key) {
                 found = idx;
+                prev_mark = held.y;
             } else {
                 uint idle = (held.x == 0u) ? 0x10000u : ((now - held.y) & 0xffffu);
                 if (idle > oldest) {
@@ -1320,13 +1385,14 @@ uint claim_slot(uint first, uint key, uint mark) {
             u_slots.InterlockedOr(spare * 8u, 0u, cur_key);
             if (cur_key == key) {
                 result = spare;
+                prev_mark = mark;
             }
         } else {
             uint ignored;
             u_slots.InterlockedExchange(spare * 8u, key, ignored);
-            DeviceMemoryBarrier();
-            u_slots.InterlockedExchange(spare * 8u + 4u, mark, ignored);
+            u_slots.Store(spare * 8u + 4u, mark);
             result = spare;
+            prev_mark = mark;
         }
     }
     return result;
@@ -1337,7 +1403,8 @@ uint learn_slot(uint2 spot, uint region, float3 light, bool live) {
     [branch]
     if (live && spot.y != 0u) {
         uint mark = (region << 16u) | (now & 0xffffu);
-        uint slot = claim_slot(spot.x & slot_mask & ~(WAYS - 1u), spot.y, mark);
+        uint prev_mark;
+        uint slot = claim_slot(spot.x & slot_mask & ~(WAYS - 1u), spot.y, mark, prev_mark);
         [branch]
         if (slot != 0xffffffffu) {
             uint cur_w = u_sums.Load(slot * 16u + 12u);
@@ -1362,13 +1429,17 @@ uint learn_slot(uint2 spot, uint region, float3 light, bool live) {
                     bits = (uint3)(light * UNIT + 0.5);
                 }
 
-                u_slots.Store(slot * 8u + 4u, mark);
                 uint prev_w;
                 u_sums.InterlockedAdd(slot * 16u + 12u, 1u, prev_w);
                 uint had = prev_w & COUNT_MASK;
                 uint dummy;
                 [branch]
                 if (had + 1u <= FULL_COUNT) {
+                    // Only the first sample touching `slot` this frame updates
+                    // `u_slots.mark`, avoiding redundant dirty cache-line writes.
+                    if (had == 0u && prev_mark != mark) {
+                        u_slots.Store(slot * 8u + 4u, mark);
+                    }
                     if (bright) {
                         u_sums.InterlockedOr(slot * 16u + 12u, BRIGHT_BIT, dummy);
                     }
@@ -1396,10 +1467,56 @@ uint learn_slot(uint2 spot, uint region, float3 light, bool live) {
     return settled;
 }
 
-void settle_enqueue(uint slot, uint gidx) {
-    uint at = append_workgroup(slot != 0xffffffffu, true, gidx);
-    if (slot != 0xffffffffu && at < touched_length) {
-        u_touched.Store(at * 4u, slot);
+// Fuses fine + coarse touched-slot enqueues into 1 global atomic & 3 barriers
+// (instead of 2 global atomics, 2 InterlockedMaxs, and 6 barriers per group).
+void settle_enqueue_pair(uint s_fine, uint s_coarse, uint gidx) {
+    if (gidx < 4u) {
+        gs_pair[gidx] = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint word = gidx >> 5u;
+    uint bit = 1u << (gidx & 31u);
+    uint ign;
+    if (s_fine != 0xffffffffu) {
+        InterlockedOr(gs_pair[word], bit, ign);
+    }
+    if (s_coarse != 0xffffffffu) {
+        InterlockedOr(gs_pair[word + 2u], bit, ign);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint f0 = gs_pair[0];
+    uint f1 = gs_pair[1];
+    uint c0 = gs_pair[2];
+    uint c1 = gs_pair[3];
+    uint f_lo = countbits(f0);
+    uint f_tot = f_lo + countbits(f1);
+    uint c_lo = countbits(c0);
+    uint c_tot = c_lo + countbits(c1);
+    uint total = f_tot + c_tot;
+    if (gidx == 0u) {
+        uint first = 0u;
+        if (total > 0u) {
+            u_counters.InterlockedAdd(28u, total, first);
+            if (first < touched_length) {
+                uint end_idx = first + min(total, touched_length - first);
+                u_counters.InterlockedMax(16u, (end_idx + 63u) >> 6u, ign);
+            }
+        }
+        gs_base = first;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint lm = (1u << (gidx & 31u)) - 1u;
+    if (s_fine != 0xffffffffu) {
+        uint at = gs_base + ((gidx < 32u) ? countbits(f0 & lm) : (f_lo + countbits(f1 & lm)));
+        if (at < touched_length) {
+            u_touched.Store(at * 4u, s_fine);
+        }
+    }
+    if (s_coarse != 0xffffffffu) {
+        uint at = gs_base + f_tot + ((gidx < 32u) ? countbits(c0 & lm) : (c_lo + countbits(c1 & lm)));
+        if (at < touched_length) {
+            u_touched.Store(at * 4u, s_coarse);
+        }
     }
 }
 
@@ -1427,7 +1544,7 @@ void learn_main(uint3 tid : SV_DispatchThreadID, uint gidx : SV_GroupIndex) {
         [branch]
         if (found.ray < radiance_len) {
             uint packed = u_radiance.Load(rem_radiance() + found.ray * 4u);
-            bool shaded = (packed != UNLIT);
+            bool shaded = (packed != UNLIT && packed != SKIP_FILL);
             if (kind != KIND_REFLECTED) {
                 shaded = shaded && (found.ray < distances_len)
                     && (load_u16_uav(u_distances, rem_distances(), found.ray) != 0u);
@@ -1443,8 +1560,7 @@ void learn_main(uint3 tid : SV_DispatchThreadID, uint gidx : SV_GroupIndex) {
     uint s_fine = learn_slot(valid ? found.fine : uint2(0u, 0u), valid ? found.region : 0u, light, valid);
     bool do_coarse = valid && (found.coarse.y != 0u);
     uint s_coarse = learn_slot(do_coarse ? found.coarse : uint2(0u, 0u), do_coarse ? found.region : 0u, light, do_coarse);
-    settle_enqueue(s_fine, gidx);
-    settle_enqueue(s_coarse, gidx);
+    settle_enqueue_pair(s_fine, s_coarse, gidx);
 }
 
 float compute_surprise(inout Past past, uint sides, uint count) {
@@ -1595,7 +1711,7 @@ void sweep_slots(uint n) {
     uint num_regions = region_mask + 1u;
     uint num_slots = slot_mask + 1u;
     uint turns = max(num_slots / max(num_regions, 1u), 1u);
-    uint slot = n * turns + (now % turns);
+    uint slot = (now % turns) * num_regions + n;
     [branch]
     if (slot < num_slots) {
         uint2 held = u_slots.Load2(slot * 8u);
@@ -1834,16 +1950,28 @@ impl Stream {
 
 struct ReadbackRing {
     buffer: ID3D12Resource,
+    mapped: *const u8,
     tokens: [Arc<()>; READBACK_SLOTS],
     armed: [bool; READBACK_SLOTS],
     next: usize,
 }
 
+// SAFETY: `buffer` is a free-threaded D3D12 readback resource and `mapped` is
+// persistently mapped for its lifetime; accessed exclusively under `Cache::readback`.
+unsafe impl Send for ReadbackRing {}
+
 impl ReadbackRing {
     fn new(host: &Host) -> Option<Self> {
         let buffer = host.read_back_buffer(Pool::RayTracing, COUNTER_BYTES * READBACK_SLOTS as u64)?;
+        let mut ptr = std::ptr::null_mut();
+        // SAFETY: live readback buffer; kept persistently mapped until retired after GPU completion.
+        if unsafe { buffer.Map(0, None, Some(&mut ptr)) }.is_err() || ptr.is_null() {
+            crate::host::retire(buffer);
+            return None;
+        }
         Some(Self {
             buffer,
+            mapped: ptr.cast::<u8>(),
             tokens: std::array::from_fn(|_| Arc::new(())),
             armed: [false; READBACK_SLOTS],
             next: 0,
@@ -1859,24 +1987,17 @@ impl ReadbackRing {
             }
             std::sync::atomic::fence(Ordering::Acquire);
             let offset = slot * COUNTER_BYTES as usize;
-            let range = D3D12_RANGE { Begin: offset, End: offset + COUNTER_BYTES as usize };
-            let mut ptr = std::ptr::null_mut();
-            // SAFETY: live readback buffer; GPU command list finished (token strong_count == 1).
-            if unsafe { self.buffer.Map(0, Some(&range), Some(&mut ptr)) }.is_ok() && !ptr.is_null() {
-                // SAFETY: `ptr` maps subresource 0 covering at least `offset + COUNTER_BYTES` bytes.
-                let (hits, skips) = unsafe {
-                    let base = ptr.cast::<u8>().add(offset);
-                    (
-                        base.add(40).cast::<u32>().read_unaligned(),
-                        base.add(44).cast::<u32>().read_unaligned(),
-                    )
-                };
-                let written = D3D12_RANGE { Begin: 0, End: 0 };
-                // SAFETY: paired with `Map` above; CPU wrote zero bytes.
-                unsafe { self.buffer.Unmap(0, Some(&written)) };
-                total_hits += u64::from(hits);
-                total_skips += u64::from(skips);
-            }
+            // SAFETY: `mapped` persistently covers `READBACK_SLOTS * COUNTER_BYTES` bytes and
+            // the GPU command list writing this slot has finished (`strong_count == 1`).
+            let (hits, skips) = unsafe {
+                let base = self.mapped.add(offset);
+                (
+                    base.add(40).cast::<u32>().read_unaligned(),
+                    base.add(44).cast::<u32>().read_unaligned(),
+                )
+            };
+            total_hits += u64::from(hits);
+            total_skips += u64::from(skips);
             self.armed[slot] = false;
         }
         if total_hits != 0 {

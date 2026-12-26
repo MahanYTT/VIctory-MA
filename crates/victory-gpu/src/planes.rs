@@ -227,18 +227,21 @@ Corner corner(uint i : SV_VertexID) {
 }
 float3 srgb_to_linear(float3 v) {
     v = saturate(v);
-    return lerp(v / 12.92, pow((v + 0.055) / 1.055, 2.4), step(0.04045, v));
+    return v * (v * (v * 0.305306011 + 0.682171111) + 0.012522878);
 }
 float3 linear_to_srgb(float3 v) {
     v = saturate(v);
-    return lerp(v * 12.92, 1.055 * pow(max(v, 1e-8), 1.0 / 2.4) - 0.055, step(0.0031308, v));
+    float3 s1 = sqrt(v);
+    float3 s2 = sqrt(s1);
+    float3 s3 = sqrt(s2);
+    return max(0.0, 0.662002687 * s1 + 0.684122060 * s2 - 0.323583601 * s3 - 0.0225411470 * v);
 }
 float3 pq_to_nits(float3 e) {
     float3 p = pow(saturate(e), 1.0 / 78.84375);
     return 10000.0 * pow(max(p - 0.8359375, 0.0) / max(18.8515625 - 18.6875 * p, 1e-6), 1.0 / 0.1593017578125);
 }
 float3 linear_to_pq(float3 nits) {
-    float3 y = saturate(nits / 10000.0);
+    float3 y = saturate(nits * 0.0001);
     float3 p = pow(y, 0.1593017578125);
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
 }
@@ -277,6 +280,25 @@ float3 grade_curve(float3 e) {
     return a / max(a + b, 1e-6);
 }
 float4 texel(Corner c) : SV_Target {
+#if defined(PLANE_COPY_1TO1)
+    return plane.Load(int3(c.at.xy, 0));
+#elif defined(PLANE_COPY_SCALED)
+    return plane.Sample(stretch, c.uv);
+#elif defined(PLANE_UI_BLEND)
+    float4 col = plane.Sample(stretch, c.uv);
+    if ((flags & 4u) != 0u && dot(col, col) == 0.0) {
+        discard;
+    }
+    if ((flags & 2u) != 0u) {
+        float alpha = saturate(col.a);
+        float3 straight = col.rgb / max(alpha, 1e-4);
+        float3 lin709 = pow(saturate(straight), 2.2);
+        float3 lin2020 = bt709_to_bt2020(lin709);
+        col.rgb = linear_to_pq(lin2020 * paper_white_nits) * alpha;
+        col.a = alpha;
+    }
+    return col;
+#else
     float4 col = plane.Sample(stretch, c.uv);
     // flags & 4: blended UI plane. Skip empty transparent pixels before PQ math or ROP writes.
     if ((flags & 4u) != 0u && dot(col, col) == 0.0) {
@@ -298,31 +320,77 @@ float4 texel(Corner c) : SV_Target {
             float white = max(paper_white_nits, 1.0);
             float3 light = max(bt2020_to_bt709(pq_to_nits(col.rgb)) / white, 0.0);
             float scale = max(1.0, max(light.r, max(light.g, light.b)));
-            float3 graded = srgb_to_linear(grade_curve(linear_to_srgb(grade_linear(light / scale)))) * scale;
-            col.rgb = linear_to_pq(max(bt709_to_bt2020(graded), 0.0) * white);
+            float3 graded = grade_linear(light / scale);
+            [branch]
+            if (abs(grade_contrast - 1.0) > 1e-5) {
+                graded = srgb_to_linear(grade_curve(linear_to_srgb(graded)));
+            }
+            col.rgb = linear_to_pq(max(bt709_to_bt2020(graded * scale), 0.0) * white);
         } else {
-            col.rgb = grade_curve(linear_to_srgb(grade_linear(srgb_to_linear(col.rgb))));
+            float3 graded = grade_linear(srgb_to_linear(col.rgb));
+            col.rgb = linear_to_srgb(graded);
+            [branch]
+            if (abs(grade_contrast - 1.0) > 1e-5) {
+                col.rgb = grade_curve(col.rgb);
+            }
         }
     }
     return col;
+#endif
 }
 "#;
 
 /// Views of planes, in a heap of ours used as a ring: a view lasts until
 /// its list has run, and a present records one for each plane it draws.
-const VIEWS: u32 = 64;
+const VIEWS: u32 = 128;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlaneVariant {
+    Full,
+    Copy1to1,
+    CopyScaled,
+    UiBlend,
+}
+
+impl PlaneVariant {
+    const fn index(self) -> usize {
+        match self {
+            PlaneVariant::Full => 0,
+            PlaneVariant::Copy1to1 => 1,
+            PlaneVariant::CopyScaled => 2,
+            PlaneVariant::UiBlend => 3,
+        }
+    }
+}
+
+fn format_slot(format: DXGI_FORMAT) -> Option<usize> {
+    match format {
+        DXGI_FORMAT_R8G8B8A8_UNORM => Some(0),
+        DXGI_FORMAT_B8G8R8A8_UNORM => Some(1),
+        DXGI_FORMAT_R10G10B10A2_UNORM => Some(2),
+        DXGI_FORMAT_R16G16B16A16_FLOAT => Some(3),
+        _ => None,
+    }
+}
 
 /// What the planes are drawn with: the heap of their views, the root
-/// signature, and a pipeline for each back buffer format, blending or not
+/// signature, cached shader bytecodes, and a pipeline for each `(format, blend, variant)`
 /// (`None`: the host refused).
 struct Pass {
-    views: ID3D12DescriptorHeap,
+    views_slice: [Option<ID3D12DescriptorHeap>; 1],
     cpu: usize,
     gpu: u64,
     step: u32,
     next: AtomicU32,
     root: ID3D12RootSignature,
-    made: Mutex<Vec<(i32, bool, Option<ID3D12PipelineState>)>>,
+    vs: Vec<u8>,
+    ps_full: OnceLock<Option<Vec<u8>>>,
+    ps_copy_1to1: OnceLock<Option<Vec<u8>>>,
+    ps_copy_scaled: OnceLock<Option<Vec<u8>>>,
+    ps_ui_blend: OnceLock<Option<Vec<u8>>>,
+    /// Lock-free PSO slots indexed by `[format_slot][blend][variant]`.
+    fast: [[[OnceLock<Option<ID3D12PipelineState>>; 4]; 2]; 4],
+    made: Mutex<Vec<(i32, bool, PlaneVariant, Option<ID3D12PipelineState>)>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -406,40 +474,105 @@ impl Pass {
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 NodeMask: 0,
             })?;
+            let vs = crate::host::compile(SOURCE, windows::core::s!("corner"), windows::core::s!("vs_5_1"))?;
             Ok(Pass {
                 cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
                 gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
                 step: device.GetDescriptorHandleIncrementSize(kind),
-                views,
+                views_slice: [Some(views)],
                 next: AtomicU32::new(0),
                 root,
+                vs,
+                ps_full: OnceLock::new(),
+                ps_copy_1to1: OnceLock::new(),
+                ps_copy_scaled: OnceLock::new(),
+                ps_ui_blend: OnceLock::new(),
+                fast: std::array::from_fn(|_| std::array::from_fn(|_| std::array::from_fn(|_| OnceLock::new()))),
                 made: Mutex::default(),
             })
         }
     }
 
-    /// The pipeline that draws into a target of `format`, blending over it
-    /// (`blend`) or not.
-    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> Option<ID3D12PipelineState> {
-        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (format.0, blend)) {
-            return pipeline.clone();
-        }
-        let pipeline = match self.make(device, format, blend) {
+    fn ps_bytecode(&self, variant: PlaneVariant) -> windows::core::Result<&[u8]> {
+        use windows::core::s;
+        let (slot, prefix) = match variant {
+            PlaneVariant::Full => (&self.ps_full, ""),
+            PlaneVariant::Copy1to1 => (&self.ps_copy_1to1, "#define PLANE_COPY_1TO1 1\n"),
+            PlaneVariant::CopyScaled => (&self.ps_copy_scaled, "#define PLANE_COPY_SCALED 1\n"),
+            PlaneVariant::UiBlend => (&self.ps_ui_blend, "#define PLANE_UI_BLEND 1\n"),
+        };
+        slot.get_or_init(|| {
+            let src = if prefix.is_empty() {
+                std::borrow::Cow::Borrowed(SOURCE)
+            } else {
+                std::borrow::Cow::Owned(format!("{prefix}{SOURCE}"))
+            };
+            crate::host::compile(&src, s!("texel"), s!("ps_5_1")).ok()
+        })
+        .as_deref()
+        .ok_or_else(windows::core::Error::empty)
+    }
+
+    fn build_logged(
+        &self,
+        device: &ID3D12Device,
+        format: DXGI_FORMAT,
+        blend: bool,
+        variant: PlaneVariant,
+    ) -> Option<ID3D12PipelineState> {
+        match self.make_variant(device, format, blend, variant) {
             Ok(pipeline) => Some(pipeline),
             Err(e) => {
                 tracing::warn!(error = %e, format = format.0, blend, "present planes: no pipeline to draw one, it is not shown");
                 None
             }
-        };
-        made.push((format.0, blend, pipeline.clone()));
-        pipeline
+        }
     }
 
+    /// The pipeline that draws into a target of `format`, blending over it
+    /// (`blend`) or not, specialized for `variant`. Wait-free on common swapchain
+    /// formats and never holds `self.made` across FXC/PSO compilation.
+    fn pipeline_borrowed(
+        &self,
+        device: &ID3D12Device,
+        format: DXGI_FORMAT,
+        blend: bool,
+        variant: PlaneVariant,
+    ) -> Option<std::borrow::Cow<'_, ID3D12PipelineState>> {
+        if let Some(f) = format_slot(format) {
+            return self.fast[f][usize::from(blend)][variant.index()]
+                .get_or_init(|| self.build_logged(device, format, blend, variant))
+                .as_ref()
+                .map(std::borrow::Cow::Borrowed);
+        }
+        {
+            let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, _, _, pso)) = made.iter().find(|m| (m.0, m.1, m.2) == (format.0, blend, variant)) {
+                return pso.clone().map(std::borrow::Cow::Owned);
+            }
+        }
+        let built = self.build_logged(device, format, blend, variant);
+        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, _, _, pso)) = made.iter().find(|m| (m.0, m.1, m.2) == (format.0, blend, variant)) {
+            return pso.clone().map(std::borrow::Cow::Owned);
+        }
+        made.push((format.0, blend, variant, built.clone()));
+        built.map(std::borrow::Cow::Owned)
+    }
+
+    #[cfg(test)]
     fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> windows::core::Result<ID3D12PipelineState> {
-        use windows::core::s;
-        let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
-        let ps = crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1"))?;
+        self.make_variant(device, format, blend, PlaneVariant::Full)
+    }
+
+    fn make_variant(
+        &self,
+        device: &ID3D12Device,
+        format: DXGI_FORMAT,
+        blend: bool,
+        variant: PlaneVariant,
+    ) -> windows::core::Result<ID3D12PipelineState> {
+        let ps = self.ps_bytecode(variant)?;
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
         let mut blending = D3D12_BLEND_DESC::default();
         blending.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
@@ -460,8 +593,8 @@ impl Pass {
         unsafe {
             let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&self.root),
-                VS: code(&vs[..]),
-                PS: code(&ps[..]),
+                VS: code(&self.vs[..]),
+                PS: code(ps),
                 BlendState: blending,
                 SampleMask: u32::MAX,
                 RasterizerState: D3D12_RASTERIZER_DESC {
@@ -498,7 +631,21 @@ pub(crate) fn record(
     blend: bool,
 ) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
-    let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
+    let grade = (!blend).then(colour_grade).flatten();
+    let variant = if blend {
+        PlaneVariant::UiBlend
+    } else if grade.is_some() {
+        PlaneVariant::Full
+    } else {
+        // SAFETY: live plane resource.
+        let pdesc = unsafe { plane.GetDesc() };
+        if pdesc.Width == u64::from(size[0]) && pdesc.Height == size[1] {
+            PlaneVariant::Copy1to1
+        } else {
+            PlaneVariant::CopyScaled
+        }
+    };
+    let Some(pipeline) = pass.pipeline_borrowed(&host.device, format, blend, variant) else { return false };
     let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
     let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: viewed,
@@ -516,32 +663,33 @@ pub(crate) fn record(
     unsafe {
         host.device.CreateShaderResourceView(plane, Some(&view), cpu);
         crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
-        list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        list.SetDescriptorHeaps(&pass.views_slice);
         list.SetGraphicsRootSignature(&pass.root);
-        list.SetPipelineState(&pipeline);
+        list.SetPipelineState(pipeline.as_ref());
         list.SetGraphicsRootDescriptorTable(0, gpu);
-        let hdr = crate::hdr::hdr_active();
-        let grade = (!blend).then(colour_grade).flatten();
-        let mut flags: u32 = if hdr && blend { 2 } else if hdr { 1 } else { 0 };
-        if blend {
-            flags |= 4;
+        if matches!(variant, PlaneVariant::Full | PlaneVariant::UiBlend) {
+            let hdr = crate::hdr::hdr_active();
+            let mut flags: u32 = if hdr && blend { 2 } else if hdr { 1 } else { 0 };
+            if blend {
+                flags |= 4;
+            }
+            if grade.is_some() {
+                flags |= 8;
+            }
+            let grade_words = grade.map_or([0u32; 7], ColourGrade::constants);
+            let constants = [
+                crate::hdr::paper_white().to_bits(),
+                flags,
+                grade_words[0],
+                grade_words[1],
+                grade_words[2],
+                grade_words[3],
+                grade_words[4],
+                grade_words[5],
+                grade_words[6],
+            ];
+            list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         }
-        if grade.is_some() {
-            flags |= 8;
-        }
-        let grade_words = grade.map_or([0u32; 7], ColourGrade::constants);
-        let constants = [
-            crate::hdr::paper_white().to_bits(),
-            flags,
-            grade_words[0],
-            grade_words[1],
-            grade_words[2],
-            grade_words[3],
-            grade_words[4],
-            grade_words[5],
-            grade_words[6],
-        ];
-        list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         list.OMSetRenderTargets(1, Some(&target), false, None);
         list.RSSetViewports(&[D3D12_VIEWPORT {
             TopLeftX: 0.0,

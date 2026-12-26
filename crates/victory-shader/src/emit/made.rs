@@ -233,6 +233,13 @@ fn copied_from(
 /// none whose writer is dominated by the join's block or by one of `through`, the blocks of
 /// the joins already taken apart (a bit written in a loop the join heads would be the last
 /// round's on the edge and this round's in `facts`).
+#[derive(Default)]
+struct ImpliedScratch {
+    facts: Vec<(Bool, bool)>,
+    through: Vec<usize>,
+    all: Vec<(Bool, bool)>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn implied(
     p: &Program,
@@ -240,7 +247,9 @@ fn implied(
     def: &HashMap<Value, (usize, Option<usize>)>,
     dominates: &dyn Fn(usize, usize) -> bool,
     (seen, steps): (&std::cell::RefCell<Meets>, &std::cell::Cell<usize>),
-    (facts, at, through): (&[(Bool, bool)], usize, &[usize]),
+    scratch: &mut ImpliedScratch,
+    facts_range: std::ops::Range<usize>,
+    at: usize,
     t: Bool,
     depth: usize,
 ) -> bool {
@@ -249,9 +258,12 @@ fn implied(
         return false;
     }
     steps.set(steps.get() - 1);
-    let mut all: Vec<(Bool, bool)> = facts.to_vec();
-    all.push((t, false));
-    if !st.bools.meet_seen(&all, &mut seen.borrow_mut()) {
+    let all_len = scratch.all.len();
+    scratch.all.extend_from_slice(&scratch.facts[facts_range.clone()]);
+    scratch.all.push((t, false));
+    let can_fail = st.bools.meet_seen(&scratch.all[all_len..], &mut seen.borrow_mut());
+    scratch.all.truncate(all_len);
+    if !can_fail {
         return true;
     }
     if depth == 0 {
@@ -268,15 +280,28 @@ fn implied(
         && let Some((head, outside, _)) = copied_from(p, st, def, dominates, x)
         && dominates(head, at)
     {
-        let mut through = through.to_vec();
-        through.push(head);
-        if outside.iter().all(|&(e, _)| {
-            !stale(e, &through) && implied(p, st, def, dominates, (seen, steps), (facts, at, &through), e, depth - 1)
-        }) {
+        scratch.through.push(head);
+        let ok = outside.iter().all(|&(e, _)| {
+            !stale(e, &scratch.through)
+                && implied(
+                    p,
+                    st,
+                    def,
+                    dominates,
+                    (seen, steps),
+                    scratch,
+                    facts_range.clone(),
+                    at,
+                    e,
+                    depth - 1,
+                )
+        });
+        scratch.through.pop();
+        if ok {
             return true;
         }
     }
-    let joins: Vec<Value> = facts
+    let mut joins: Vec<Value> = scratch.facts[facts_range.clone()]
         .iter()
         .flat_map(|f| st.bools.support(f.0))
         .filter_map(|a| match a {
@@ -284,6 +309,8 @@ fn implied(
             _ => None,
         })
         .collect();
+    joins.sort_unstable_by_key(|v| v.0);
+    joins.dedup();
     joins.into_iter().any(|x| {
         let Some(&bit) = st.masks.get(&x) else {
             return false;
@@ -294,20 +321,28 @@ fn implied(
         if !dominates(head, at) {
             return false;
         }
-        let mut through = through.to_vec();
-        through.push(head);
+        scratch.through.push(head);
         // (handed round a loop, the bit is as old as the loop's start: `t` must not be
         // built from bits written in the loop either)
-        if outside.iter().any(|&(e, _)| stale(e, &through)) || handed_round && stale(t, &through) {
-            return false;
-        }
-        let with = |more: &[(Bool, bool)], at: usize| {
-            let mut f = facts.to_vec();
-            f.extend_from_slice(more);
-            implied(p, st, def, dominates, (seen, steps), (&f, at, &through), t, depth - 1)
+        let ok = if outside.iter().any(|&(e, _)| stale(e, &scratch.through))
+            || handed_round && stale(t, &scratch.through)
+        {
+            false
+        } else {
+            let mut with = |more: &[(Bool, bool)], at: usize| {
+                let start = scratch.facts.len();
+                scratch.facts.extend_from_within(facts_range.clone());
+                scratch.facts.extend_from_slice(more);
+                let end = scratch.facts.len();
+                let r = implied(p, st, def, dominates, (seen, steps), scratch, start..end, at, t, depth - 1);
+                scratch.facts.truncate(start);
+                r
+            };
+            // (with the bit clear nothing new is known: only what already followed)
+            with(&[(bit, false)], at) && outside.iter().all(|&(e, q)| with(&[(bit, true), (e, true)], q))
         };
-        // (with the bit clear nothing new is known: only what already followed)
-        with(&[(bit, false)], at) && outside.iter().all(|&(e, q)| with(&[(bit, true), (e, true)], q))
+        scratch.through.pop();
+        ok
     })
 }
 
@@ -336,6 +371,11 @@ pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
     // the VGPR values made of scalars, and the compares' answers (by the mask's low dword)
     let mut tags: HashMap<Value, Tag> = HashMap::new();
     let mut answers: HashMap<Value, Tag> = HashMap::new();
+    let mut kinds: Vec<Vec<Option<Kind>>> = p
+        .blocks
+        .iter()
+        .map(|blk| vec![None; blk.insts.len()])
+        .collect();
     for &b in &order {
         let block = &p.blocks[b];
         for phi in &block.phis {
@@ -349,7 +389,9 @@ pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
                 def.insert(w, (b, Some(i)));
             }
             let tag = st.guards[b][i].map_or(Tag::Every, Tag::When);
-            match kind(inst) {
+            let k = kind(inst);
+            kinds[b][i] = k;
+            match k {
                 Some(Kind::Plain(w) | Kind::Select(w, _)) => {
                     tags.insert(w, tag);
                 }
@@ -368,14 +410,26 @@ pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
     };
     // whether `t` holds in every lane that is in block `at` with all of `facts` holding
     // (asked again and again while the set settles: each question is answered once)
-    let asked: std::cell::RefCell<HashMap<(Vec<(Bool, bool)>, usize, Bool), bool>> = Default::default();
+    type FactKey = ([(Bool, bool); 2], u8, usize, Bool);
+    let asked: std::cell::RefCell<HashMap<FactKey, bool>> = Default::default();
+    let scratch = std::cell::RefCell::new(ImpliedScratch::default());
     let implies = |facts: &[(Bool, bool)], at: usize, t: Bool| {
-        let key = (facts.to_vec(), at, t);
+        let key: FactKey = match facts {
+            [a] => ([*a, (Bool::FALSE, false)], 1, at, t),
+            [a, b] => ([*a, *b], 2, at, t),
+            _ => unreachable!("all call sites pass 1 or 2 facts"),
+        };
         if let Some(&known) = asked.borrow().get(&key) {
             return known;
         }
         let steps = std::cell::Cell::new(STEPS);
-        let r = implied(p, st, &def, &dominates, (&seen, &steps), (facts, at, &[]), t, DEPTH);
+        let mut sc = scratch.borrow_mut();
+        sc.facts.clear();
+        sc.through.clear();
+        sc.all.clear();
+        sc.facts.extend_from_slice(facts);
+        let r = implied(p, st, &def, &dominates, (&seen, &steps), &mut sc, 0..facts.len(), at, t, DEPTH);
+        drop(sc);
         asked.borrow_mut().insert(key, r);
         r
     };
@@ -408,10 +462,9 @@ pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
                     // (`c`: what is known of a lane on each edge beyond what holds in the
                     // block the edge leaves)
                     let over = |c: &dyn Fn(usize) -> Option<Bool>| {
-                        args.iter().enumerate().all(|(k, &(t, q))| {
-                            let mut facts = vec![(st.reach[q], true)];
-                            facts.extend(c(k).map(|c| (c, true)));
-                            held(&facts, q, Some(t))
+                        args.iter().enumerate().all(|(k, &(t, q))| match c(k) {
+                            Some(cond) => held(&[(st.reach[q], true), (cond, true)], q, Some(t)),
+                            None => held(&[(st.reach[q], true)], q, Some(t)),
                         })
                     };
                     if over(&|_| None) {
@@ -442,7 +495,7 @@ pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
                 }
             }
             for (i, inst) in block.insts.iter().enumerate() {
-                let Some(k) = kind(inst) else { continue };
+                let Some(k) = kinds[b][i] else { continue };
                 let there = match k {
                     Kind::Plain(w) | Kind::Select(w, _) => tags.contains_key(&w),
                     Kind::Compare(m) => answers.contains_key(&m),
@@ -450,21 +503,27 @@ pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
                 if !there {
                     continue;
                 }
-                let mut facts = vec![(st.reach[b], true)];
-                facts.extend(st.guards[b][i].map(|g| (g, true)));
+                let mut facts_buf = [(st.reach[b], true), (Bool::FALSE, false)];
+                let facts_len = if let Some(g) = st.guards[b][i] {
+                    facts_buf[1] = (g, true);
+                    2
+                } else {
+                    1
+                };
+                let facts = &facts_buf[..facts_len];
                 let mask = select_mask(inst);
                 let mut ok = operands(p, inst).into_iter().all(|reg| match reg {
                     // (every vector instruction reads EXEC; [`kind`] takes none that names it)
                     Reg::S(c) if c == EXEC || c == EXEC + 1 => true,
                     Reg::S(c) if mask.is_some_and(|m| c == m || c == m + 1) => true,
                     Reg::S(_) => inst.read(reg).is_none_or(|x| !is_mask(x)),
-                    Reg::V(_) => held(&facts, b, inst.read(reg).and_then(|x| tags.get(&x).copied())),
+                    Reg::V(_) => held(facts, b, inst.read(reg).and_then(|x| tags.get(&x).copied())),
                     _ => false,
                 });
                 // a select: the lanes that run it ran the compare, whose answer is one for
                 // the wave
                 if let Kind::Select(_, m) = k {
-                    ok = ok && held(&facts, b, answers.get(&m).copied());
+                    ok = ok && held(facts, b, answers.get(&m).copied());
                 }
                 if !ok {
                     match k {
@@ -484,6 +543,20 @@ pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
     let Some(regions) = super::lower::lane_regions(st) else {
         return made;
     };
+    let n_blocks = p.blocks.len();
+    let chosen: Vec<bool> = (0..n_blocks)
+        .map(|b| regions.iter().any(|(x, r)| !r[b] && p.blocks[b].preds.iter().any(|&q| q == *x || r[q])))
+        .collect();
+    let words = regions.len().div_ceil(64);
+    let mut reg_bits = vec![0u64; n_blocks * words];
+    for (ri, (_, r)) in regions.iter().enumerate() {
+        let (w, bit) = (ri / 64, 1u64 << (ri & 63));
+        for (b, &inside) in r.iter().enumerate() {
+            if inside {
+                reg_bits[b * words + w] |= bit;
+            }
+        }
+    }
     for &b in &order {
         for (i, inst) in p.blocks[b].insts.iter().enumerate() {
             if inst.name() != "v_readfirstlane_b32" {
@@ -495,10 +568,15 @@ pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
             };
             let Some(w) = inst.read(Reg::V(reg)) else { continue };
             let guard = st.guards[b][i];
-            let mut facts = vec![(st.reach[b], true)];
-            facts.extend(guard.map(|g| (g, true)));
+            let mut facts_buf = [(st.reach[b], true), (Bool::FALSE, false)];
+            let facts_len = if let Some(g) = guard {
+                facts_buf[1] = (g, true);
+                2
+            } else {
+                1
+            };
             // a lane of EXEC here ran the instruction that made the value
-            if !held(&facts, b, tags.get(&w).copied()) {
+            if !held(&facts_buf[..facts_len], b, tags.get(&w).copied()) {
                 continue;
             }
             // and there is one
@@ -525,7 +603,7 @@ pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
             }
             // What the read is made of, and whether every lane of the console wave that
             // holds it holds the same: see [`alike`].
-            match alike(p, &def, &regions, w, b) {
+            match alike(p, &def, &kinds, &chosen, &reg_bits, words, w, b) {
                 Ok((needed, compares)) => {
                     made.reads.insert((b, i));
                     made.needed.extend(needed);
@@ -549,26 +627,32 @@ pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
 /// per-lane loop left at different rounds), stand too; and no join of them takes its value
 /// by an edge that a per-lane branch chose. Each thread of the two host waves then computes
 /// the value the console's first lane of EXEC holds, whichever lane that is.
+#[allow(clippy::too_many_arguments)]
 fn alike(
     p: &Program,
     def: &HashMap<Value, (usize, Option<usize>)>,
-    regions: &[(usize, Vec<bool>)],
+    kinds: &[Vec<Option<Kind>>],
+    chosen: &[bool],
+    reg_bits: &[u64],
+    words: usize,
     w: Value,
     at: usize,
 ) -> Result<(HashSet<Value>, HashSet<(usize, usize)>), usize> {
     // made in `d`, used in `u`: `d` in a per-lane region that `u` is not in
-    let apart = |d: usize, u: usize| regions.iter().any(|(_, r)| r[d] && !r[u]);
-    // a join some of whose ways in a per-lane branch chose
-    let chosen = |b: usize| {
-        regions.iter().any(|(x, r)| !r[b] && p.blocks[b].preds.iter().any(|&q| q == *x || r[q]))
+    let apart = |d: usize, u: usize| {
+        let ds = &reg_bits[d * words..(d + 1) * words];
+        let us = &reg_bits[u * words..(u + 1) * words];
+        ds.iter().zip(us).any(|(&a, &b)| (a & !b) != 0)
     };
-    let vectors = |b: usize, i: usize| {
+    let push_vectors = |work: &mut Vec<(Value, usize)>, b: usize, i: usize| {
         let inst = &p.blocks[b].insts[i];
-        operands(p, inst)
-            .into_iter()
-            .filter(|r| matches!(r, Reg::V(_)))
-            .filter_map(|r| inst.read(r))
-            .collect::<Vec<Value>>()
+        for r in operands(p, inst) {
+            if matches!(r, Reg::V(_))
+                && let Some(a) = inst.read(r)
+            {
+                work.push((a, b));
+            }
+        }
     };
     let (mut needed, mut compares) = (HashSet::new(), HashSet::new());
     let mut seen: HashSet<(Value, usize)> = HashSet::new();
@@ -584,7 +668,7 @@ fn alike(
         }
         match i {
             None => {
-                if chosen(b) {
+                if chosen[b] {
                     return Err(p.blocks[b].offset);
                 }
                 if let Some(phi) = p.blocks[b].phis.iter().find(|phi| phi.value == v) {
@@ -592,15 +676,15 @@ fn alike(
                 }
             }
             Some(i) => {
-                work.extend(vectors(b, i).into_iter().map(|a| (a, b)));
-                if let Some(Kind::Select(_, m)) = kind(&p.blocks[b].insts[i])
+                push_vectors(&mut work, b, i);
+                if let Some(Kind::Select(_, m)) = kinds[b][i]
                     && let Some(&(cb, Some(ci))) = def.get(&m)
                 {
                     if apart(cb, b) {
                         return Err(p.blocks[b].offset);
                     }
                     compares.insert((cb, ci));
-                    work.extend(vectors(cb, ci).into_iter().map(|a| (a, cb)));
+                    push_vectors(&mut work, cb, ci);
                 }
             }
         }

@@ -120,7 +120,7 @@ pub(crate) const ACCESS_COPY_DEST: u32 = 0x400;
 pub(crate) const ACCESS_COPY_SOURCE: u32 = 0x800;
 const ACCESS_RESOLVE_DEST: u32 = 0x1000;
 const ACCESS_RESOLVE_SOURCE: u32 = 0x2000;
-const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
+pub(crate) const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 // D3D12_BARRIER_LAYOUT values; 31 is the console's for a back buffer handed
 // to the display.
 pub(crate) const LAYOUT_UNDEFINED: u32 = u32::MAX;
@@ -777,11 +777,25 @@ pub(crate) struct Read {
     twins: Vec<(bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6])>,
     /// Pure UAV dependencies on the legacy colour and optional plane twin.
     twin_waits: Vec<std::sync::Arc<crate::resource::Twin>>,
+    /// Depth-twin pure UAV waits whose host layout is already COMMON and
+    /// ordered by `twin_waits`; still published to `HostList::stated` in exact
+    /// recording order (keyed by `textures.len()` at capture time) so a later
+    /// transition on the same texture is never overwritten.
+    stated_only: Vec<(usize, usize, [u32; 6], u32, bool)>,
     /// Texture entries whose texture has no host texture (the host refused
     /// it): not passed.
     refused: u32,
-    /// Diagnostics: resource and index in `textures` for whole-texture
-    /// barriers, in recording order, and resources named by a range.
+    /// 32-entry Copy-only direct-mapped cache avoiding repeated `resource::host_side` +
+    /// `depth_and_unordered` lookups and `Arc<Twin>` refcount churn when a `Barrier()` call
+    /// ping-pongs across textures or multi-mip slices; `twins_cache` runs parallel to `copies`
+    /// and is cleared at the end of `title_groups` so no `Arc<Twin>` stays pinned in TLS.
+    tex_cache: [(usize, usize, bool); 32],
+    twins_cache: Vec<Option<std::sync::Arc<crate::resource::Twin>>>,
+    cache_dirty: u32,
+    copy_index: crate::host::FastMap<*mut core::ffi::c_void, usize>,
+    /// Diagnostics: resource and index in `textures` (`usize::MAX` for
+    /// `LAYOUT_COMMON`) for whole-texture barriers, in recording order,
+    /// and resources named by a range.
     #[cfg(feature = "diagnostics")]
     told: Vec<(usize, usize)>,
     #[cfg(feature = "diagnostics")]
@@ -803,10 +817,20 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.any_access = 0;
     read.textures.clear();
     read.copies.clear();
+    read.twins_cache.clear();
     read.says.clear();
     read.twins.clear();
     read.twin_waits.clear();
+    read.stated_only.clear();
     read.refused = 0;
+    let mut dirty = read.cache_dirty;
+    while dirty != 0 {
+        let i = dirty.trailing_zeros() as usize;
+        dirty &= dirty - 1;
+        read.tex_cache[i] = (0, usize::MAX, false);
+    }
+    read.cache_dirty = 0;
+    read.copy_index.clear();
     #[cfg(feature = "diagnostics")]
     {
         read.told.clear();
@@ -971,6 +995,7 @@ fn expand_sync(s: u32) -> u32 {
 /// Whether sync scope `a` covers every stage of sync scope `b`, with
 /// aggregate scopes expanded on both sides ([`expand_sync`]). `ALL`
 /// covers everything.
+#[cfg(test)]
 fn sync_covers(a: u32, b: u32) -> bool {
     a & SYNC_ALL != 0 || expand_sync(a) & expand_sync(b) == expand_sync(b)
 }
@@ -1033,31 +1058,164 @@ fn dedup_globals(kept: &mut Vec<Global>) {
 /// either step. When it is off, only the exact-duplicate removal and
 /// `FULL` collapse below run.
 fn dedup_globals_with(kept: &mut Vec<Global>, merge_enabled: bool) {
-    if merge_enabled && kept.len() > 1 {
+    if !merge_enabled {
+        if kept.len() <= 1 {
+            return;
+        }
         if kept.contains(&FULL) {
-            // `FULL` covers every non-split entry; split halves keep
-            // their pairing beside it.
+            // `FULL` covers every non-split entry; split halves keep their
+            // pairing beside it even when the merge pass is off.
             kept.retain(|&g| has_split(g));
             kept.insert(0, FULL);
+            return;
+        }
+        if kept.len() <= 16 {
+            let mut write = 0;
+            for read in 0..kept.len() {
+                let g = kept[read];
+                if !kept[..write].contains(&g) {
+                    kept[write] = g;
+                    write += 1;
+                }
+            }
+            kept.truncate(write);
+        } else {
+            let mut seen = crate::host::FastSet::with_capacity_and_hasher(kept.len(), Default::default());
+            kept.retain(|&g| seen.insert(g));
+        }
+        return;
+    }
+    if kept.len() <= 1 {
+        return;
+    }
+    if kept.contains(&FULL) {
+        // `FULL` covers every non-split entry; split halves keep
+        // their pairing beside it.
+        kept.retain(|&g| has_split(g));
+        kept.insert(0, FULL);
+        return;
+    }
+    #[derive(Clone, Copy)]
+    struct DedupPre {
+        g: Global,
+        es: u64,
+        all_mask: u64,
+        split: bool,
+        alive: bool,
+    }
+    const EMPTY_PRE: DedupPre = DedupPre {
+        g: FULL,
+        es: 0,
+        all_mask: 0,
+        split: false,
+        alive: false,
+    };
+    let covers = |a: &DedupPre, b: &DedupPre| {
+        ((a.es | a.all_mask) & b.es) == b.es
+            && access_covers(a.g.access[0], b.g.access[0])
+            && access_covers(a.g.access[1], b.g.access[1])
+    };
+    // Stack fast path for <= 16 entries: zero TLS RefCell traffic and skips
+    // rewriting `kept` when nothing merged or dropped.
+    if kept.len() <= 16 {
+        let mut merged = [FULL; 16];
+        let mut merged_len = 0usize;
+        let mut changed = false;
+        for &g in kept.iter() {
+            if has_split(g) {
+                merged[merged_len] = g;
+                merged_len += 1;
+                continue;
+            }
+            let mut combined = false;
+            for prev in &mut merged[..merged_len] {
+                if !has_split(*prev)
+                    && prev.sync == g.sync
+                    && let (Some(a0), Some(a1)) =
+                        (merge_access(prev.access[0], g.access[0]), merge_access(prev.access[1], g.access[1]))
+                {
+                    let candidate = Global { sync: prev.sync, access: [a0, a1] };
+                    if candidate.global_takes() {
+                        *prev = candidate;
+                        combined = true;
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            if !combined {
+                merged[merged_len] = g;
+                merged_len += 1;
+            }
+        }
+        let mut pre = [EMPTY_PRE; 16];
+        for (slot, &g) in pre[..merged_len].iter_mut().zip(&merged[..merged_len]) {
+            let es = u64::from(expand_sync(g.sync[0])) | (u64::from(expand_sync(g.sync[1])) << 32);
+            let all_mask = if g.sync[0] & SYNC_ALL != 0 { 0xFFFF_FFFFu64 } else { 0 }
+                | if g.sync[1] & SYNC_ALL != 0 { 0xFFFF_FFFFu64 << 32 } else { 0 };
+            *slot = DedupPre { g, es, all_mask, split: has_split(g), alive: true };
+        }
+        for i in 0..merged_len {
+            if pre[i].split {
+                continue;
+            }
+            for j in 0..merged_len {
+                if i == j || !pre[j].alive || pre[j].split {
+                    continue;
+                }
+                if covers(&pre[j], &pre[i]) && !(i < j && covers(&pre[i], &pre[j])) {
+                    pre[i].alive = false;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if changed {
+            kept.clear();
+            for p in &pre[..merged_len] {
+                if p.alive {
+                    kept.push(p.g);
+                }
+            }
+        }
+        return;
+    }
+    #[derive(Default)]
+    struct DedupScratch {
+        seen: crate::host::FastSet<Global>,
+        by_sync: crate::host::FastMap<[u32; 2], smallvec::SmallVec<[usize; 2]>>,
+        merged: Vec<Global>,
+        pre: Vec<DedupPre>,
+    }
+    thread_local! {
+        static DEDUP_SCRATCH: std::cell::RefCell<DedupScratch> = Default::default();
+    }
+    DEDUP_SCRATCH.with_borrow_mut(|scratch| {
+        // 0. Exact-dup fast collapse for large calls (preserving split halves).
+        scratch.seen.clear();
+        scratch.seen.reserve(kept.len());
+        kept.retain(|&g| has_split(g) || scratch.seen.insert(g));
+        if kept.len() <= 1 {
             return;
         }
         // 1. Merge entries with identical sync masks when neither uses
         //    `NO_ACCESS` and the combined access pair still satisfies
         //    `Global::global_takes()`.
-        let mut merged = smallvec::SmallVec::<[Global; 8]>::with_capacity(kept.len());
+        scratch.merged.clear();
+        scratch.merged.reserve(kept.len());
+        scratch.by_sync.clear();
+        scratch.by_sync.reserve(kept.len());
         for &g in kept.iter() {
             if has_split(g) {
-                merged.push(g);
+                scratch.merged.push(g);
                 continue;
             }
+            let bucket = scratch.by_sync.entry(g.sync).or_default();
             let mut combined = false;
-            for prev in &mut merged {
-                if has_split(*prev) {
-                    continue;
-                }
-                if prev.sync == g.sync
-                    && let (Some(a0), Some(a1)) =
-                        (merge_access(prev.access[0], g.access[0]), merge_access(prev.access[1], g.access[1]))
+            for &idx in bucket.iter() {
+                let prev = &mut scratch.merged[idx];
+                if let (Some(a0), Some(a1)) =
+                    (merge_access(prev.access[0], g.access[0]), merge_access(prev.access[1], g.access[1]))
                 {
                     let candidate = Global { sync: prev.sync, access: [a0, a1] };
                     if candidate.global_takes() {
@@ -1068,52 +1226,46 @@ fn dedup_globals_with(kept: &mut Vec<Global>, merge_enabled: bool) {
                 }
             }
             if !combined {
-                merged.push(g);
+                bucket.push(scratch.merged.len());
+                scratch.merged.push(g);
             }
         }
         // 2. Drop entries covered on both sync and both access slots by
         //    another entry in the same call (mutually equivalent entries keep
-        //    the earliest). Split entries are neither dropped nor coverers.
-        let covers = |a: Global, b: Global| {
-            sync_covers(a.sync[0], b.sync[0])
-                && sync_covers(a.sync[1], b.sync[1])
-                && access_covers(a.access[0], b.access[0])
-                && access_covers(a.access[1], b.access[1])
-        };
-        kept.clear();
-        for (i, &g) in merged.iter().enumerate() {
-            let covered = !has_split(g)
-                && merged.iter().enumerate().any(|(j, &other)| {
-                    i != j
-                        && !has_split(other)
-                        && covers(other, g)
-                        && !(i < j && covers(g, other))
-                });
-            if !covered {
-                kept.push(g);
+        //    the earliest). Pack expanded sync masks into a single u64 check.
+        scratch.pre.clear();
+        scratch.pre.extend(scratch.merged.iter().map(|&g| {
+            let es = u64::from(expand_sync(g.sync[0])) | (u64::from(expand_sync(g.sync[1])) << 32);
+            let all_mask = if g.sync[0] & SYNC_ALL != 0 { 0xFFFF_FFFFu64 } else { 0 }
+                | if g.sync[1] & SYNC_ALL != 0 { 0xFFFF_FFFFu64 << 32 } else { 0 };
+            DedupPre { g, es, all_mask, split: has_split(g), alive: true }
+        }));
+        let n = scratch.pre.len();
+        for i in 0..n {
+            if scratch.pre[i].split {
+                continue;
+            }
+            for j in 0..n {
+                if i == j || !scratch.pre[j].alive || scratch.pre[j].split {
+                    continue;
+                }
+                if covers(&scratch.pre[j], &scratch.pre[i]) && !(i < j && covers(&scratch.pre[i], &scratch.pre[j])) {
+                    scratch.pre[i].alive = false;
+                    break;
+                }
             }
         }
-        return;
-    }
-    if kept.len() <= 1 {
-        return;
-    }
-    if kept.contains(&FULL) {
-        // `FULL` covers every non-split entry; split halves keep their
-        // pairing beside it even when the merge pass is off.
-        kept.retain(|&g| has_split(g));
-        kept.insert(0, FULL);
-        return;
-    }
-    let mut write = 0;
-    for read in 0..kept.len() {
-        let g = kept[read];
-        if !kept[..write].contains(&g) {
-            kept[write] = g;
-            write += 1;
+        kept.clear();
+        kept.extend(scratch.pre.iter().filter(|p| p.alive).map(|p| p.g));
+        if scratch.merged.capacity() > MOST_RECORDS as usize
+            || scratch.seen.capacity() > MOST_RECORDS as usize
+        {
+            scratch.merged = Vec::new();
+            scratch.pre = Vec::new();
+            scratch.seen = Default::default();
+            scratch.by_sync = Default::default();
         }
-    }
-    kept.truncate(write);
+    });
 }
 
 impl Read {
@@ -1156,26 +1308,71 @@ impl Read {
     /// says to the list and to the texture's twin.
     fn texture(&mut self, r: &TextureRecord) {
         use windows::core::Interface;
-        let resource = r.resource as crate::object::This;
-        let Some((copy, twin)) = (!resource.is_null()).then(|| crate::resource::host_side(resource)).flatten() else {
+        let raw_title = r.resource;
+        if raw_title == 0 {
             self.refused += 1;
             return;
-        };
-        // A texture of the layer's own (an object at a loaded handle,
-        // `crate::resource::HostTexture::rest`): its uses move it.
-        if copy.rest().is_some() {
-            return;
         }
-        let depth_unordered = crate::resource::depth_and_unordered(resource);
-        let resource = copy.texture.as_raw();
-        let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
-            Some(at) => at,
-            None => {
-                self.copies.push(copy);
-                self.copies.len() - 1
-            }
-        };
-        if let Some(twin) = twin {
+        let slot_idx = ((raw_title as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 59) as usize;
+        let (at, resource, depth_unordered) =
+            if self.tex_cache[slot_idx].0 == raw_title && self.tex_cache[slot_idx].1 != usize::MAX {
+                let (_, at, depth_unordered) = self.tex_cache[slot_idx];
+                (at, self.copies[at].texture.as_raw(), depth_unordered)
+            } else {
+                let title_ptr = raw_title as crate::object::This;
+                let Some((copy, twin)) = crate::resource::host_side(title_ptr) else {
+                    self.refused += 1;
+                    return;
+                };
+                // A texture of the layer's own (an object at a loaded handle,
+                // `crate::resource::HostTexture::rest`): its uses move it.
+                if copy.rest().is_some() {
+                    return;
+                }
+                let depth_unordered = crate::resource::depth_and_unordered(title_ptr);
+                let host_raw = copy.texture.as_raw();
+                let at = if self.copies.len() > 16 {
+                    use std::collections::hash_map::Entry;
+                    match self.copy_index.entry(host_raw) {
+                        Entry::Occupied(e) => {
+                            let idx = *e.get();
+                            if self.twins_cache[idx].is_none() && twin.is_some() {
+                                self.twins_cache[idx] = twin;
+                            }
+                            idx
+                        }
+                        Entry::Vacant(e) => {
+                            let idx = self.copies.len();
+                            self.copies.push(copy);
+                            self.twins_cache.push(twin);
+                            e.insert(idx);
+                            idx
+                        }
+                    }
+                } else if let Some(idx) = self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
+                    if self.twins_cache[idx].is_none() && twin.is_some() {
+                        self.twins_cache[idx] = twin;
+                    }
+                    idx
+                } else {
+                    let idx = self.copies.len();
+                    self.copies.push(copy);
+                    self.twins_cache.push(twin);
+                    if self.copies.len() == 17 {
+                        self.copy_index.reserve(32);
+                        for (i, c) in self.copies.iter().enumerate() {
+                            self.copy_index.insert(c.texture.as_raw(), i);
+                        }
+                    }
+                    idx
+                };
+                self.tex_cache[slot_idx] = (raw_title, at, depth_unordered);
+                self.cache_dirty |= 1u32 << slot_idx;
+                (at, host_raw, depth_unordered)
+            };
+        let mut skip_texture_barrier = false;
+        let mut emit_twin_global = false;
+        if let Some(twin) = self.twins_cache[at].as_ref() {
             let [from, to] = r.layout;
             let (emit_global, copy) = twin_barrier_actions(from, to, r.flags);
             let scoped_wait = emit_global && scoped_barriers() && pure_twin_wait(r);
@@ -1188,17 +1385,35 @@ impl Read {
             }
             if scoped_wait {
                 self.twin_waits.push(twin.clone());
+                skip_texture_barrier = true;
             } else if emit_global {
-                // The shaders' unordered access is the twin's, a texture the
-                // entry does not name: its sync and access also as a global
-                // barrier when entering, leaving, or staying in a twin layout.
-                self.take(Global { sync: r.sync, access: r.access });
+                emit_twin_global = true;
             }
-            if let Some(into_twin) = copy {
-                self.twins.push((into_twin, at, twin, r.sub));
+            // Skip provably no-op `twin_out` when neither `colour` nor `plane`
+            // was ever handed out for a UAV view.
+            if let Some(into_twin) = copy
+                && (into_twin || twin.colour_asked() || twin.plane_if_made().is_some())
+            {
+                self.twins.push((into_twin, at, twin.clone(), r.sub));
             }
         }
-        self.push_texture(at, resource, r, depth_unordered);
+        if emit_twin_global {
+            // The shaders' unordered access is the twin's, a texture the
+            // entry does not name: its sync and access also as a global
+            // barrier when entering, leaving, or staying in a twin layout.
+            self.take(Global { sync: r.sync, access: r.access });
+        }
+        if skip_texture_barrier {
+            #[cfg(feature = "diagnostics")]
+            if r.sub[1] != 0 || r.sub[0] != ALL_SUBRESOURCES {
+                self.ranged_named.push(r.resource);
+            } else {
+                self.told.push((r.resource, usize::MAX));
+            }
+            self.stated_only.push((self.textures.len(), at, r.sub, LAYOUT_COMMON, written_layout(r.layout[1])));
+        } else {
+            self.push_texture(at, resource, r, depth_unordered);
+        }
     }
 
     fn push_texture(&mut self, at: usize, resource: *mut core::ffi::c_void, r: &TextureRecord, depth_unordered: bool) {
@@ -1227,15 +1442,16 @@ impl Read {
     fn prepare_for_list(&mut self, compute: bool) {
         self.widen();
         self.host_access();
-        dedup_globals(&mut self.kept);
         if compute {
-            for global in &mut self.kept {
+            self.kept.retain_mut(|global| {
                 *global = sanitize_compute_global(global);
-            }
+                has_split(*global) || global.sync != [SYNC_NONE, SYNC_NONE]
+            });
             for texture in &mut self.textures {
                 *texture = sanitize_compute_texture(texture);
             }
         }
+        dedup_globals(&mut self.kept);
     }
 
     fn statements(&self) -> impl Iterator<Item = (usize, &Texture, bool)> {
@@ -1777,26 +1993,39 @@ fn adjacent_transition(a: &Texture, b: &Texture) -> Option<Texture> {
     extended.then_some(joined)
 }
 
+#[cfg(test)]
 fn transition_runs(textures: &[Texture], enabled: bool) -> std::borrow::Cow<'_, [Texture]> {
     use std::borrow::Cow;
     if !enabled {
         return Cow::Borrowed(textures);
     }
+    let mut runs = Vec::new();
+    if compact_runs_into(textures, &mut runs) {
+        Cow::Owned(runs)
+    } else {
+        Cow::Borrowed(textures)
+    }
+}
+
+fn compact_runs_into(textures: &[Texture], out: &mut Vec<Texture>) -> bool {
+    if textures.len() < 2 {
+        return false;
+    }
     let Some(start) = textures.windows(2).position(|w| adjacent_transition(&w[0], &w[1]).is_some()) else {
-        return Cow::Borrowed(textures);
+        return false;
     };
-    let mut runs = Vec::with_capacity(textures.len());
-    runs.extend_from_slice(&textures[..=start]);
+    out.clear();
+    out.extend_from_slice(&textures[..=start]);
     for &texture in &textures[start + 1..] {
         let mut next = texture;
         // Two complete mip runs can themselves form one slice run.
-        while let Some(joined) = runs.last().and_then(|tail| adjacent_transition(tail, &next)) {
-            runs.pop();
+        while let Some(joined) = out.last().and_then(|tail| adjacent_transition(tail, &next)) {
+            out.pop();
             next = joined;
         }
-        runs.push(next);
+        out.push(next);
     }
-    Cow::Owned(runs)
+    true
 }
 
 /// Only compact the ranges of identical finalized tuples. The original
@@ -1815,33 +2044,65 @@ fn record_ordered(globals: &[Global], textures: &[Texture], prefix: usize, emit:
     static RUNS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let enabled = textures.len() > 1 && *RUNS.get_or_init(|| crate::enabled_by_default("VICTORY_TRANSITION_RUNS"));
     let (before, after) = textures.split_at(prefix);
-    let before = transition_runs(before, enabled);
-    let after = transition_runs(after, enabled);
-    let texture_group = |run: &[Texture]| D3D12_BARRIER_GROUP {
-        Type: D3D12_BARRIER_TYPE_TEXTURE,
-        NumBarriers: run.len() as u32,
-        Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: run.as_ptr().cast() },
-    };
-    let mut groups = [D3D12_BARRIER_GROUP::default(); 3];
-    let mut count = 0;
-    if !before.is_empty() {
-        groups[count] = texture_group(&before);
-        count += 1;
-    }
-    if !globals.is_empty() {
-        groups[count] = D3D12_BARRIER_GROUP {
-            Type: D3D12_BARRIER_TYPE_GLOBAL,
-            NumBarriers: globals.len() as u32,
-            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: globals.as_ptr().cast() },
+    let build_and_emit = |before_slice: &[Texture], after_slice: &[Texture], emit: &mut dyn FnMut(&[D3D12_BARRIER_GROUP])| {
+        let texture_group = |run: &[Texture]| D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: run.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: run.as_ptr().cast() },
         };
-        count += 1;
+        let mut groups = [D3D12_BARRIER_GROUP::default(); 3];
+        let mut count = 0;
+        if !before_slice.is_empty() {
+            groups[count] = texture_group(before_slice);
+            count += 1;
+        }
+        if !globals.is_empty() {
+            groups[count] = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: globals.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: globals.as_ptr().cast() },
+            };
+            count += 1;
+        }
+        if !after_slice.is_empty() {
+            groups[count] = texture_group(after_slice);
+            count += 1;
+        }
+        // Global and Texture have the native layouts. Both runs live through emit.
+        emit(&groups[..count]);
+    };
+    let mut emit = Some(emit);
+    if !enabled {
+        let mut once = |g: &[D3D12_BARRIER_GROUP]| emit.take().unwrap()(g);
+        build_and_emit(before, after, &mut once);
+        return;
     }
-    if !after.is_empty() {
-        groups[count] = texture_group(&after);
-        count += 1;
+    thread_local! {
+        static RUN_SCRATCH: std::cell::RefCell<[Vec<Texture>; 2]> =
+            const { std::cell::RefCell::new([Vec::new(), Vec::new()]) };
     }
-    // Global and Texture have the native layouts. Both runs live through emit.
-    emit(&groups[..count]);
+    RUN_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let [buf_before, buf_after] = &mut *scratch;
+        let before_slice = if compact_runs_into(before, buf_before) {
+            buf_before.as_slice()
+        } else {
+            before
+        };
+        let after_slice = if compact_runs_into(after, buf_after) {
+            buf_after.as_slice()
+        } else {
+            after
+        };
+        let mut once = |g: &[D3D12_BARRIER_GROUP]| emit.take().unwrap()(g);
+        build_and_emit(before_slice, after_slice, &mut once);
+        if buf_before.capacity() > MOST_RECORDS as usize {
+            *buf_before = Vec::new();
+        }
+        if buf_after.capacity() > MOST_RECORDS as usize {
+            *buf_after = Vec::new();
+        }
+    });
 }
 
 /// Finalized barriers from one or more consecutive title calls.
@@ -1851,6 +2112,18 @@ pub(crate) struct Batch {
     textures: Vec<Texture>,
     /// Number of textures queued before the single contiguous global group.
     prefix: usize,
+    /// Cached `ordering_boundary(&self.globals, &self.textures)` avoiding O(N)
+    /// re-scans on every `try_merge` call.
+    has_boundary: bool,
+    /// Cached `textures.iter().any(|t| !is_read_access(t.access[1]))` for O(1)
+    /// `mixed_hazard` checks during `try_merge_with`.
+    has_non_read_tex: bool,
+    /// True when `globals` grew past 16 entries and deferred `dedup_globals`
+    /// until `dedup_at` or `Batch::record`.
+    globals_dirty: bool,
+    dedup_at: usize,
+    /// Lazy index built once `textures.len() > 8` for O(1) per-resource overlap checks.
+    tex_index: crate::host::FastMap<*mut core::ffi::c_void, smallvec::SmallVec<[usize; 2]>>,
 }
 
 // SAFETY: texture pointers reference free-threaded D3D12 resources. The
@@ -1887,22 +2160,67 @@ fn mixed_barriers_enabled() -> bool {
 /// a texture prefix ahead of a global barrier. COMMON can include writes,
 /// and unrecognized masks do not prove independence. No sync or access mask
 /// is rewritten by this test.
-fn mixed_hazard(textures: &[Texture], globals: &[Global]) -> bool {
-    const BUFFER_ONLY: u32 = 0x1 | ACCESS_CONSTANT_BUFFER | 0x4 | ACCESS_INDIRECT_ARGUMENT;
-    const READS: u32 = BUFFER_ONLY | ACCESS_DEPTH_STENCIL_READ | ACCESS_SHADER_RESOURCE
-        | ACCESS_COPY_SOURCE | ACCESS_RESOLVE_SOURCE | 0x10000;
-    let read = |access: u32| access != ACCESS_COMMON && access & !READS == 0;
+const MIXED_BUFFER_ONLY: u32 = 0x1 | ACCESS_CONSTANT_BUFFER | 0x4 | ACCESS_INDIRECT_ARGUMENT;
+const MIXED_READS: u32 = MIXED_BUFFER_ONLY | ACCESS_DEPTH_STENCIL_READ | ACCESS_SHADER_RESOURCE
+    | ACCESS_COPY_SOURCE | ACCESS_RESOLVE_SOURCE | 0x10000;
+
+#[inline]
+fn is_mixed_read_access(access: u32) -> bool {
+    access != ACCESS_COMMON && access & !MIXED_READS == 0
+}
+
+fn mixed_hazard_cached(has_non_read_tex: bool, globals: &[Global]) -> bool {
     globals.iter().any(|g| {
-        if g.access.iter().all(|&a| a != ACCESS_COMMON && a & !BUFFER_ONLY == 0) {
+        if g.access.iter().all(|&a| a != ACCESS_COMMON && a & !MIXED_BUFFER_ONLY == 0) {
             return false;
         }
-        !read(g.access[0]) || textures.iter().any(|t| !read(t.access[1]))
+        !is_mixed_read_access(g.access[0]) || has_non_read_tex
     })
 }
 
 impl Batch {
     pub(crate) fn new(globals: &[Global], textures: &[Texture]) -> Self {
-        Self { globals: globals.to_vec(), textures: textures.to_vec(), prefix: 0 }
+        let has_boundary = ordering_boundary(globals, textures);
+        let has_non_read_tex = textures.iter().any(|t| !is_mixed_read_access(t.access[1]));
+        let mut batch = Self {
+            globals: globals.to_vec(),
+            textures: textures.to_vec(),
+            prefix: 0,
+            has_boundary,
+            has_non_read_tex,
+            globals_dirty: false,
+            dedup_at: 32,
+            tex_index: Default::default(),
+        };
+        if batch.textures.len() > 8 {
+            batch.rebuild_tex_index();
+        }
+        batch
+    }
+
+    fn rebuild_tex_index(&mut self) {
+        self.tex_index.clear();
+        self.tex_index.reserve(self.textures.len());
+        for (i, t) in self.textures.iter().enumerate() {
+            self.tex_index.entry(t.resource).or_default().push(i);
+        }
+    }
+
+    fn overlaps_textures(&self, incoming: &[Texture]) -> bool {
+        if incoming.is_empty() || self.textures.is_empty() {
+            return false;
+        }
+        if !self.tex_index.is_empty() {
+            incoming.iter().any(|b| {
+                self.tex_index.get(&b.resource).is_some_and(|indices| {
+                    indices.iter().any(|&i| subresources_overlap(self.textures[i].sub, b.sub))
+                })
+            })
+        } else {
+            incoming.iter().any(|b| {
+                self.textures.iter().any(|a| a.resource == b.resource && subresources_overlap(a.sub, b.sub))
+            })
+        }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -1913,6 +2231,11 @@ impl Batch {
         self.globals.clear();
         self.textures.clear();
         self.prefix = 0;
+        self.has_boundary = false;
+        self.has_non_read_tex = false;
+        self.globals_dirty = false;
+        self.dedup_at = 32;
+        self.tex_index.clear();
         // Do not retain an exceptional run spanning many groups on
         // every pooled command list. Keep up to one full group per kind.
         if self.globals.capacity() > MOST_RECORDS as usize {
@@ -1920,6 +2243,9 @@ impl Batch {
         }
         if self.textures.capacity() > MOST_RECORDS as usize {
             self.textures = Vec::new();
+        }
+        if self.tex_index.capacity() > MOST_RECORDS as usize {
+            self.tex_index = Default::default();
         }
     }
 
@@ -1933,34 +2259,59 @@ impl Batch {
         if globals.is_empty() && textures.is_empty() {
             return true;
         }
+        if !self.is_empty() && self.has_boundary {
+            return self.full() && globals == [FULL] && textures.is_empty();
+        }
+        let incoming_boundary = ordering_boundary(globals, textures);
+        self.try_merge_inner(globals, textures, incoming_boundary, false, mixed)
+    }
+
+    fn try_merge_batch(&mut self, batch: &Batch, mixed: bool) -> bool {
+        if batch.is_empty() {
+            return true;
+        }
+        if !self.is_empty() && self.has_boundary {
+            return self.full() && batch.globals == [FULL] && batch.textures.is_empty();
+        }
+        self.try_merge_inner(
+            &batch.globals,
+            &batch.textures,
+            batch.has_boundary,
+            batch.globals_dirty,
+            mixed,
+        )
+    }
+
+    fn try_merge_inner(
+        &mut self,
+        globals: &[Global],
+        textures: &[Texture],
+        incoming_boundary: bool,
+        incoming_dirty: bool,
+        mixed: bool,
+    ) -> bool {
         if !self.is_empty() {
-            if self.full() && globals == [FULL] && textures.is_empty() {
-                return true;
-            }
             // A trailing `FULL` global barrier with no intervening texture
             // transitions strictly subsumes preceding non-split globals.
             if self.textures.is_empty()
                 && textures.is_empty()
                 && globals == [FULL]
-                && !ordering_boundary(&self.globals, &[])
             {
                 self.globals.clear();
                 self.globals.push(FULL);
+                self.has_boundary = true;
+                self.globals_dirty = false;
+                self.dedup_at = 32;
                 return true;
             }
-            if ordering_boundary(&self.globals, &self.textures)
-                || ordering_boundary(globals, textures)
-                || textures.iter().any(|b| {
-                    self.textures.iter().any(|a| a.resource == b.resource && subresources_overlap(a.sub, b.sub))
-                })
-            {
+            if incoming_boundary || self.overlaps_textures(textures) {
                 return false;
             }
             if !self.textures.is_empty() && !globals.is_empty() {
                 // G,T,G needs two distinct global groups. Never deduplicate
                 // globals across intervening transitions.
                 if !mixed || (!self.globals.is_empty() && self.prefix != self.textures.len())
-                    || mixed_hazard(&self.textures, globals)
+                    || mixed_hazard_cached(self.has_non_read_tex, globals)
                 {
                     return false;
                 }
@@ -1968,13 +2319,40 @@ impl Batch {
             }
         }
         if !globals.is_empty() {
-            let had_globals = !self.globals.is_empty();
-            self.globals.extend_from_slice(globals);
-            if had_globals {
-                dedup_globals(&mut self.globals);
+            let exact_single_dup =
+                self.globals.len() == 1 && globals.len() == 1 && self.globals[0] == globals[0];
+            if !exact_single_dup {
+                let had_globals = !self.globals.is_empty();
+                self.globals.extend_from_slice(globals);
+                if had_globals {
+                    let threshold = self.dedup_at.max(32);
+                    if self.globals.len() <= 16 || self.globals.len() >= threshold {
+                        dedup_globals(&mut self.globals);
+                        self.globals_dirty = false;
+                        self.dedup_at = self.globals.len().saturating_mul(2).max(32);
+                    } else {
+                        self.globals_dirty = true;
+                    }
+                } else {
+                    self.globals_dirty = incoming_dirty;
+                }
             }
         }
+        let prev_len = self.textures.len();
         self.textures.extend_from_slice(textures);
+        if !textures.is_empty() {
+            if !self.has_non_read_tex {
+                self.has_non_read_tex = textures.iter().any(|t| !is_mixed_read_access(t.access[1]));
+            }
+            if !self.tex_index.is_empty() {
+                for (offset, t) in textures.iter().enumerate() {
+                    self.tex_index.entry(t.resource).or_default().push(prev_len + offset);
+                }
+            } else if self.textures.len() > 8 {
+                self.rebuild_tex_index();
+            }
+        }
+        self.has_boundary |= incoming_boundary;
         true
     }
 
@@ -1983,12 +2361,32 @@ impl Batch {
     }
 
     pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList7) {
-        if !self.is_empty() {
+        if self.is_empty() {
+            return;
+        }
+        if !self.globals_dirty {
             record_ordered(&self.globals, &self.textures, self.prefix, |groups| {
                 // SAFETY: open list, textures held by the originating host list.
                 unsafe { list.Barrier(groups) };
             });
+            return;
         }
+        thread_local! {
+            static RECORD_GLOBALS: std::cell::RefCell<Vec<Global>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        RECORD_GLOBALS.with_borrow_mut(|scratch| {
+            scratch.clear();
+            scratch.extend_from_slice(&self.globals);
+            dedup_globals(scratch);
+            record_ordered(scratch, &self.textures, self.prefix, |groups| {
+                // SAFETY: open list, textures held by the originating host list.
+                unsafe { list.Barrier(groups) };
+            });
+            if scratch.capacity() > MOST_RECORDS as usize {
+                *scratch = Vec::new();
+            }
+        });
     }
 }
 
@@ -2001,22 +2399,50 @@ fn coalesce_batches(batches: &[Batch], enabled: bool, mut emit: impl FnMut(&Batc
         }
         return;
     }
+    let mixed = mixed_barriers_enabled();
+    let mut single: Option<&Batch> = None;
     let mut pending = Batch::default();
     for batch in batches.iter().filter(|b| !b.is_empty()) {
         // An already coalesced input cannot be flattened back into G,T.
         if batch.prefix != 0 {
-            if !pending.is_empty() {
+            if let Some(prev) = single.take() {
+                emit(prev);
+            } else if !pending.is_empty() {
                 emit(&pending);
                 pending.clear();
             }
             emit(batch);
-        } else if !pending.try_merge(&batch.globals, &batch.textures) {
+            continue;
+        }
+        if let Some(prev) = single {
+            // Fast check for boundary/overlap conflicts before materializing `pending`.
+            let cannot_merge = (prev.has_boundary && !(prev.full() && batch.globals == [FULL] && batch.textures.is_empty()))
+                || (batch.has_boundary && !(prev.textures.is_empty() && batch.textures.is_empty() && batch.globals == [FULL]))
+                || prev.overlaps_textures(&batch.textures);
+            if cannot_merge {
+                emit(prev);
+                single = Some(batch);
+                continue;
+            }
+            pending.try_merge_batch(prev, mixed);
+            if pending.try_merge_batch(batch, mixed) {
+                single = None;
+            } else {
+                emit(prev);
+                pending.clear();
+                single = Some(batch);
+            }
+        } else if pending.is_empty() {
+            single = Some(batch);
+        } else if !pending.try_merge_batch(batch, mixed) {
             emit(&pending);
             pending.clear();
-            pending.try_merge(&batch.globals, &batch.textures);
+            single = Some(batch);
         }
     }
-    if !pending.is_empty() {
+    if let Some(prev) = single {
+        emit(prev);
+    } else if !pending.is_empty() {
         emit(&pending);
     }
 }
@@ -2058,9 +2484,18 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         #[cfg(feature = "diagnostics")]
         stated(list, read);
         let mut invalidates_twin = false;
-        for (at, texture, says) in read.statements() {
+        let mut so_idx = 0usize;
+        for (tex_idx, (at, texture, says)) in read.statements().enumerate() {
+            while so_idx < read.stated_only.len() && read.stated_only[so_idx].0 == tex_idx {
+                let (_, so_at, sub, layout, so_says) = read.stated_only[so_idx];
+                list.stated(&read.copies[so_at], sub, layout, so_says);
+                so_idx += 1;
+            }
             list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
             invalidates_twin |= texture.discards_contents();
+        }
+        for &(_, so_at, sub, layout, so_says) in &read.stated_only[so_idx..] {
+            list.stated(&read.copies[so_at], sub, layout, so_says);
         }
         if invalidates_twin {
             list.invalidate_twin_contents();
@@ -2106,10 +2541,21 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             list.twin_in(&read.copies[*at], twin, *sub);
         }
         // (The list holds the textures from here: `HostList::stated`.)
+        // Clear `twins_cache` and dirty `tex_cache` slots too so depth twins are
+        // never pinned in TLS across frames.
         read.textures.clear();
         read.copies.clear();
+        read.twins_cache.clear();
         read.twins.clear();
         read.twin_waits.clear();
+        read.stated_only.clear();
+        let mut dirty = read.cache_dirty;
+        while dirty != 0 {
+            let i = dirty.trailing_zeros() as usize;
+            dirty &= dirty - 1;
+            read.tex_cache[i] = (0, usize::MAX, false);
+        }
+        read.cache_dirty = 0;
         read.orders_indirect
     })
 }
@@ -2203,7 +2649,12 @@ fn stated(list: &HostList, read: &Read) {
     }
     let mut marks = marks(list);
     for &(resource, index) in &read.told {
-        marks.stated.insert(resource, Some(read.textures[index].layout[1]));
+        let layout = if index == usize::MAX {
+            LAYOUT_COMMON
+        } else {
+            read.textures[index].layout[1]
+        };
+        marks.stated.insert(resource, Some(layout));
     }
     for &resource in &read.ranged_named {
         marks.stated.insert(resource, None);

@@ -12,11 +12,14 @@
 //! every page [`fresh`]. While that mark has not moved, no page of the chunk
 //! can be stale, so the chunk is skipped in O(1).
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ops::Range;
 
 /// Pages of a chunk: 2 MiB of 64 KiB pages.
 pub(crate) const CHUNK_PAGES: usize = 32;
+/// Chunks covered by one 64 MiB journal shard (`64 MiB / 2 MiB = 32`).
+const SHARD_CHUNKS: usize = 32;
 
 /// `VICTORY_COLD_SKIP`: 0 off, 1 on (default), 2 alternating (`alt`).
 pub(crate) fn mode() -> u8 {
@@ -39,9 +42,16 @@ pub(crate) fn fresh(taken: u64, write: u64) -> bool {
 
 /// A journal shard's written pages (`page -> asking`) together with per-2 MiB
 /// chunk write marks when `VICTORY_COLD_SKIP` is active.
+///
+/// Each 64 MiB journal shard holds exactly [`SHARD_CHUNKS`] (32) aligned 2 MiB
+/// chunks, stored inline in a flat `[u64; 32]` array (4 cache lines, zero heap
+/// allocations or tree walks on the hot write-note path); any out-of-shard
+/// chunks (e.g. unit tests spanning multiple shards) spill into `overflow`.
 pub(crate) struct Written {
     pages: BTreeMap<usize, u64>,
-    marks: BTreeMap<usize, u64>,
+    shard_base: usize,
+    marks: [u64; SHARD_CHUNKS],
+    overflow: BTreeMap<usize, u64>,
     notes: u64,
 }
 
@@ -50,7 +60,9 @@ impl Written {
     pub(crate) const fn new() -> Self {
         Written {
             pages: BTreeMap::new(),
-            marks: BTreeMap::new(),
+            shard_base: usize::MAX,
+            marks: [0; SHARD_CHUNKS],
+            overflow: BTreeMap::new(),
             notes: 0,
         }
     }
@@ -70,23 +82,43 @@ impl Written {
         for p in keys {
             self.pages.remove(&p);
         }
-        let chunks = first / CHUNK_PAGES..last.div_ceil(CHUNK_PAGES);
-        let mark_keys: Vec<usize> = self.marks.range(chunks).map(|(&c, _)| c).collect();
+        let c0 = first / CHUNK_PAGES;
+        let c1 = last.div_ceil(CHUNK_PAGES);
+        if self.shard_base != usize::MAX {
+            let lo = c0.max(self.shard_base);
+            let hi = c1.min(self.shard_base + SHARD_CHUNKS);
+            if lo < hi {
+                for slot in &mut self.marks[lo - self.shard_base..hi - self.shard_base] {
+                    *slot = 0;
+                }
+            }
+        }
+        let mark_keys: Vec<usize> = self.overflow.range(c0..c1).map(|(&c, _)| c).collect();
         for c in mark_keys {
-            self.marks.remove(&c);
+            self.overflow.remove(&c);
         }
     }
 
     fn note(&mut self, page: usize, asking: u64, mark: bool) -> Option<u64> {
         if mark {
             self.notes += 1;
-            self.marks.insert(page / CHUNK_PAGES, self.notes);
+            let chunk = page / CHUNK_PAGES;
+            if self.shard_base == usize::MAX {
+                self.shard_base = chunk & !(SHARD_CHUNKS - 1);
+            }
+            let rel = chunk.wrapping_sub(self.shard_base);
+            if rel < SHARD_CHUNKS {
+                self.marks[rel] = self.notes;
+            } else {
+                self.overflow.insert(chunk, self.notes);
+            }
         }
         self.pages.insert(page, asking)
     }
 
     /// Appends `[first, last)` written `(page, asking)` entries into `out` and,
-    /// when `marks` is `Some`, appends the covering `(chunk, mark)` pairs.
+    /// when `marks` is `Some`, appends the covering `(chunk, mark)` pairs in
+    /// strictly ascending chunk order.
     pub(crate) fn extend_noted(
         &self,
         first: usize,
@@ -95,8 +127,31 @@ impl Written {
         out: &mut Vec<(usize, u64)>,
     ) {
         if let Some(marks) = marks {
-            let chunks = first / CHUNK_PAGES..last.div_ceil(CHUNK_PAGES);
-            marks.extend(self.marks.range(chunks).map(|(&c, &m)| (c, m)));
+            let c0 = first / CHUNK_PAGES;
+            let c1 = last.div_ceil(CHUNK_PAGES);
+            if c0 < c1 {
+                if self.shard_base != usize::MAX {
+                    let lo = c0.max(self.shard_base);
+                    let hi = c1.min(self.shard_base + SHARD_CHUNKS);
+                    if !self.overflow.is_empty() && c0 < lo {
+                        marks.extend(self.overflow.range(c0..lo).map(|(&c, &m)| (c, m)));
+                    }
+                    if lo < hi {
+                        let s = lo - self.shard_base;
+                        let e = hi - self.shard_base;
+                        for (i, &m) in self.marks[s..e].iter().enumerate() {
+                            if m != 0 {
+                                marks.push((lo + i, m));
+                            }
+                        }
+                    }
+                    if !self.overflow.is_empty() && hi < c1 {
+                        marks.extend(self.overflow.range(hi..c1).map(|(&c, &m)| (c, m)));
+                    }
+                } else if !self.overflow.is_empty() {
+                    marks.extend(self.overflow.range(c0..c1).map(|(&c, &m)| (c, m)));
+                }
+            }
         }
         out.extend(self.pages.range(first..last).map(|(&p, &w)| (p, w)));
     }
@@ -122,6 +177,8 @@ pub(crate) struct Chunks<'a> {
     pages: Range<usize>,
     verified: &'a mut Vec<u64>,
     marks: &'a [(usize, u64)],
+    cursor: Cell<usize>,
+    last: Cell<(usize, u64)>,
 }
 
 impl<'a> Chunks<'a> {
@@ -140,16 +197,33 @@ impl<'a> Chunks<'a> {
             pages,
             verified,
             marks,
+            cursor: Cell::new(0),
+            last: Cell::new((usize::MAX, 0)),
         }
     }
 
     fn of(&self, page: usize) -> (usize, u64) {
         let chunk = page / CHUNK_PAGES;
-        let mark = self
-            .marks
-            .binary_search_by_key(&chunk, |m| m.0)
-            .map_or(0, |i| self.marks[i].1);
-        (chunk.saturating_sub(self.pages.start / CHUNK_PAGES), mark)
+        let slot = chunk.saturating_sub(self.pages.start / CHUNK_PAGES);
+        let (lc, lm) = self.last.get();
+        if lc == chunk {
+            return (slot, lm);
+        }
+        let mut i = self.cursor.get();
+        if i < self.marks.len() && self.marks[i].0 > chunk {
+            i = 0;
+        }
+        while i < self.marks.len() && self.marks[i].0 < chunk {
+            i += 1;
+        }
+        let mark = if i < self.marks.len() && self.marks[i].0 == chunk {
+            self.marks[i].1
+        } else {
+            0
+        };
+        self.cursor.set(i);
+        self.last.set((chunk, mark));
+        (slot, mark)
     }
 
     /// True if every page of `span` was verified fresh and its chunk mark has

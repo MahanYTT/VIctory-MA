@@ -221,9 +221,12 @@ impl Mirror {
     pub(crate) fn set_buffer(&self, index: u32, on: bool) {
         let word = &self.buffers[index as usize / 64];
         let bit = 1 << (index % 64);
+        let cur = word.load(Relaxed);
         if on {
-            word.fetch_or(bit, Relaxed);
-        } else {
+            if cur & bit == 0 {
+                word.fetch_or(bit, Relaxed);
+            }
+        } else if cur & bit != 0 {
             word.fetch_and(!bit, Relaxed);
         }
     }
@@ -253,6 +256,72 @@ static BACKLOG: Mutex<Backlog> = Mutex::new(Backlog {
 });
 static WAKE: Condvar = Condvar::new();
 
+/// Approximate bits per texel for reaper backlog accounting so BC1/BC4/BC7
+/// textures do not over-charge the 64 MiB reaper cap by 4x-8x.
+fn approx_bits_per_texel(format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> u64 {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    match format {
+        DXGI_FORMAT_BC1_TYPELESS
+        | DXGI_FORMAT_BC1_UNORM
+        | DXGI_FORMAT_BC1_UNORM_SRGB
+        | DXGI_FORMAT_BC4_TYPELESS
+        | DXGI_FORMAT_BC4_UNORM
+        | DXGI_FORMAT_BC4_SNORM => 4,
+        DXGI_FORMAT_BC2_TYPELESS
+        | DXGI_FORMAT_BC2_UNORM
+        | DXGI_FORMAT_BC2_UNORM_SRGB
+        | DXGI_FORMAT_BC3_TYPELESS
+        | DXGI_FORMAT_BC3_UNORM
+        | DXGI_FORMAT_BC3_UNORM_SRGB
+        | DXGI_FORMAT_BC5_TYPELESS
+        | DXGI_FORMAT_BC5_UNORM
+        | DXGI_FORMAT_BC5_SNORM
+        | DXGI_FORMAT_BC6H_TYPELESS
+        | DXGI_FORMAT_BC6H_UF16
+        | DXGI_FORMAT_BC6H_SF16
+        | DXGI_FORMAT_BC7_TYPELESS
+        | DXGI_FORMAT_BC7_UNORM
+        | DXGI_FORMAT_BC7_UNORM_SRGB
+        | DXGI_FORMAT_R8_TYPELESS
+        | DXGI_FORMAT_R8_UNORM
+        | DXGI_FORMAT_R8_UINT
+        | DXGI_FORMAT_R8_SNORM
+        | DXGI_FORMAT_R8_SINT
+        | DXGI_FORMAT_A8_UNORM => 8,
+        DXGI_FORMAT_R16_TYPELESS
+        | DXGI_FORMAT_R16_FLOAT
+        | DXGI_FORMAT_D16_UNORM
+        | DXGI_FORMAT_R16_UNORM
+        | DXGI_FORMAT_R16_UINT
+        | DXGI_FORMAT_R16_SNORM
+        | DXGI_FORMAT_R16_SINT
+        | DXGI_FORMAT_R8G8_TYPELESS
+        | DXGI_FORMAT_R8G8_UNORM
+        | DXGI_FORMAT_R8G8_UINT
+        | DXGI_FORMAT_R8G8_SNORM
+        | DXGI_FORMAT_R8G8_SINT
+        | DXGI_FORMAT_B5G6R5_UNORM
+        | DXGI_FORMAT_B5G5R5A1_UNORM => 16,
+        DXGI_FORMAT_R16G16B16A16_TYPELESS
+        | DXGI_FORMAT_R16G16B16A16_FLOAT
+        | DXGI_FORMAT_R16G16B16A16_UNORM
+        | DXGI_FORMAT_R16G16B16A16_UINT
+        | DXGI_FORMAT_R16G16B16A16_SNORM
+        | DXGI_FORMAT_R16G16B16A16_SINT
+        | DXGI_FORMAT_R32G32_TYPELESS
+        | DXGI_FORMAT_R32G32_FLOAT
+        | DXGI_FORMAT_R32G32_UINT
+        | DXGI_FORMAT_R32G32_SINT
+        | DXGI_FORMAT_R32G8X24_TYPELESS
+        | DXGI_FORMAT_D32_FLOAT_S8X24_UINT => 64,
+        DXGI_FORMAT_R32G32B32A32_TYPELESS
+        | DXGI_FORMAT_R32G32B32A32_FLOAT
+        | DXGI_FORMAT_R32G32B32A32_UINT
+        | DXGI_FORMAT_R32G32B32A32_SINT => 128,
+        _ => 32,
+    }
+}
+
 impl Reaped {
     pub(crate) fn new(resource: ID3D12Resource, desc: &D3D12_RESOURCE_DESC) -> Self {
         let bytes = if crate::host::references(&resource) != 1 {
@@ -260,8 +329,10 @@ impl Reaped {
         } else if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
             desc.Width
         } else {
-            let texels = desc.Width * u64::from(desc.Height) * u64::from(desc.DepthOrArraySize);
-            texels * 4 * if desc.MipLevels > 1 { 4 } else { 3 } / 3
+            let texels = desc.Width.saturating_mul(u64::from(desc.Height))
+                .saturating_mul(u64::from(desc.DepthOrArraySize));
+            let base = texels.saturating_mul(approx_bits_per_texel(desc.Format)) / 8;
+            if desc.MipLevels > 1 { base.saturating_mul(4) / 3 } else { base }
         };
         Self { resource, bytes }
     }
@@ -276,24 +347,25 @@ fn reaper() {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     }
     let mut slice = Vec::with_capacity(SLICE);
+    let mut prev_count = 0usize;
+    let mut prev_bytes = 0u64;
     loop {
         {
             let mut backlog = lock(&BACKLOG);
+            if prev_count != 0 {
+                backlog.objects -= prev_count;
+                backlog.bytes -= prev_bytes;
+            }
             while backlog.pending.is_empty() {
                 backlog = WAKE.wait(backlog).unwrap_or_else(|e| e.into_inner());
             }
             let count = backlog.pending.len().min(SLICE);
             slice.extend(backlog.pending.drain(..count));
         }
-        let count = slice.len();
-        let bytes: u64 = slice.iter().map(|r: &Reaped| r.bytes).sum();
+        prev_count = slice.len();
+        prev_bytes = slice.iter().map(|r: &Reaped| r.bytes).sum();
         for item in slice.drain(..) {
             drop(item.resource);
-        }
-        {
-            let mut backlog = lock(&BACKLOG);
-            backlog.objects -= count;
-            backlog.bytes -= bytes;
         }
         std::thread::yield_now();
     }
@@ -302,6 +374,9 @@ fn reaper() {
 /// Drop fence-complete resources on the worker whenever its backlog has
 /// room. A full backlog or unavailable worker falls back to dropping here.
 pub(crate) fn reap(items: Vec<Reaped>) {
+    if items.is_empty() {
+        return;
+    }
     static STARTED: OnceLock<bool> = OnceLock::new();
     if !*STARTED.get_or_init(|| {
         std::thread::Builder::new()

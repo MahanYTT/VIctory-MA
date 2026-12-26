@@ -170,6 +170,16 @@ float3 weighted_gather_rgb(float4 w, float4 gR, float4 gG, float4 gB)
         dot(select(pos, max(gB, 0.0f), 0.0f), w)));
 }
 
+float3 weighted_gather_rgb_finite(float4 w, float4 gR, float4 gG, float4 gB)
+{
+    bool4 pos = (w > 0.0f);
+    return sanitize_hdr(float3(
+        dot(select(pos, max(gR, 0.0f), 0.0f), w),
+        dot(select(pos, max(gG, 0.0f), 0.0f), w),
+        dot(select(pos, max(gB, 0.0f), 0.0f), w)));
+}
+
+[WaveSize(32)]
 [numthreads(8, 4, 1)]
 void main(uint3 dtid : SV_DispatchThreadID)
 {
@@ -191,33 +201,28 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
     const uint camBias = srv_bias(0u);
 
-    // 2. Depth == 0 or optional 16x16 tile skip mask -> unified early clear.
-    float depth = depthTex.Load(int3(pix, 0)).x;
-    bool doClear = (depth == 0.0f);
+    // 2. Check wave-scalarized 16x16 tile skip mask BEFORE full-res depthTex load (pix >> 4 is group-constant).
+    bool doClear = false;
+    uint2 tileEnable = cbTile_d[157].zw; // +2512 .zw
+    if ((tileEnable.x != 0u) & (tileEnable.y != 0u))
+    {
+        doClear = (WaveReadLaneFirst(asuint(tileMaskTex.Load(int3(pix >> 4u, 0)).x)) != 0u);
+    }
+    float depth = doClear ? 0.0f : depthTex.Load(int3(pix, 0)).x;
     if (!doClear)
     {
-        uint2 tileEnable = cbTile_d[157].zw; // +2512 .zw
-        if ((tileEnable.x != 0u) & (tileEnable.y != 0u))
-        {
-            doClear = (asuint(tileMaskTex.Load(int3(pix >> 4u, 0)).x) != 0u);
-        }
+        doClear = (depth == 0.0f);
     }
 
     if (doClear)
     {
         if (packFlag != 0u)
         {
-            RWTexture2D<float4> outDiffP = uavTab1_736;
-            RWTexture2D<float4> outSpecP = uavTab1_640;
-            outDiffP[pix] = 0.0f;
-            outSpecP[pix] = 0.0f;
+            uavTab1_736[pix] = 0.0f;
         }
         else
         {
-            RWTexture2D<float4> outDiffU = uavTab1_704;
-            RWTexture2D<float4> outSpecU = uavTab1_672;
-            outDiffU[pix] = 0.0f;
-            outSpecU[pix] = 0.0f;
+            uavTab1_704[pix] = 0.0f;
         }
 
         float clearDepth = asfloat(camBuf.Load(camBias + 56u));
@@ -228,10 +233,12 @@ void main(uint3 dtid : SV_DispatchThreadID)
         if (cbTonemap_d[42].x != 0u)
         {
             uavTab1_608[pix] = 0.0f;
+            uavTab1_640[pix] = 0.0f;
         }
         else
         {
             uavTab1_800[pix] = 0.0f;
+            uavTab1_672[pix] = 0.0f;
         }
         return;
     }
@@ -486,45 +493,46 @@ void main(uint3 dtid : SV_DispatchThreadID)
     uint metaWord = (surfaceClass << 6u) | (rough2Packed << 4u) | (uint)min(15, effHistCount);
     outMeta[pix] = asfloat(metaWord).xxxx;
 
-    // Lazily compute shared tonemap parameters and view-ray alignment only when needed.
+    // Lazily compute shared tonemap parameters and view-ray alignment only when a specular/translucent blend can occur.
     uint packSpecFlag = cbTonemap_d[42].x;
 
-    float tonemapScale = 0.0f;
-    float viewAlign = 0.0f;
-    if (hasSpec | (hasTrans & (blendFactor > 0.0f)))
+    float specHistBlend = blendFactor * specHistFactor;
+    float tonemapScale  = 0.0f;
+    float specWeight    = 0.0f;
+    if ((hasSpec | hasTrans) & (specHistBlend != 0.0f))
     {
-        tonemapScale = asfloat(cbTonemap_d[9].x) * expLutTex.Load(int3(0, 0, 0)).x;
-
-        if (blendFactor > 0.0f)
+        float3 pr0 = asfloat(cbMain_d[21].xyz);
+        float3 pr1 = asfloat(cbMain_d[22].xyz);
+        float3 pr2 = asfloat(cbMain_d[23].xyz);
+        float2 prevNdc = float2(mad(prevUV.x, 2.0f, -1.0f), mad(prevUV.y, -2.0f, 1.0f));
+        float3 prevRay = float3(
+            mad(pr0.x, prevNdc.x, mad(pr0.y, prevNdc.y, pr0.z)),
+            mad(pr1.x, prevNdc.x, mad(pr1.y, prevNdc.y, pr1.z)),
+            mad(pr2.x, prevNdc.x, mad(pr2.y, prevNdc.y, pr2.z)));
+        float3 prevScaled = prevRay * negMaxPrevDepth;
+        float prevLen2 = dot(prevScaled, prevScaled);
+        float curLen2  = dot(pos, pos);
+        float viewAlign = 0.0f;
+        if ((prevLen2 > 0.0f) & (curLen2 > 0.0f))
         {
-            float3 pr0 = asfloat(cbMain_d[21].xyz);
-            float3 pr1 = asfloat(cbMain_d[22].xyz);
-            float3 pr2 = asfloat(cbMain_d[23].xyz);
-            float2 prevNdc = float2(mad(prevUV.x, 2.0f, -1.0f), mad(prevUV.y, -2.0f, 1.0f));
-            float3 prevRay = float3(
-                mad(pr0.x, prevNdc.x, mad(pr0.y, prevNdc.y, pr0.z)),
-                mad(pr1.x, prevNdc.x, mad(pr1.y, prevNdc.y, pr1.z)),
-                mad(pr2.x, prevNdc.x, mad(pr2.y, prevNdc.y, pr2.z)));
-            float3 prevScaled = prevRay * negMaxPrevDepth;
-            float prevLen2 = dot(prevScaled, prevScaled);
-            float curLen2  = dot(pos, pos);
-            if ((prevLen2 > 0.0f) & (curLen2 > 0.0f))
-            {
-                float3 prevDir = prevScaled * rsqrt(prevLen2);
-                float3 curDir  = pos * rsqrt(curLen2);
-                viewAlign = saturate((-dot(curDir, prevDir) - 0.995000005f) * 200.000198f);
-            }
+            float3 prevDir = prevScaled * rsqrt(prevLen2);
+            float3 curDir  = pos * rsqrt(curLen2);
+            viewAlign = saturate((-dot(curDir, prevDir) - 0.995000005f) * 200.000198f);
+        }
+        specWeight = specHistBlend * viewAlign;
+        if (specWeight != 0.0f)
+        {
+            tonemapScale = asfloat(cbTonemap_d[9].x) * WaveReadLaneFirst(expLutTex.Load(int3(0, 0, 0)).x);
         }
     }
 
-    // 7. Specular GI temporal accumulation.
+    // 7. Specular GI temporal accumulation (defer tonemap_fwd/inv until a history blend actually occurs).
     float3 specFinal = 0.0f;
     if (hasSpec)
     {
-        float3 curSpec = sanitize_hdr(curSpecTex.Load(int3(pix, 0)).xyz * expCur.x);
-        float3 tmSpec  = tonemap_fwd(curSpec, tonemapScale);
+        float3 specVal = sanitize_hdr(curSpecTex.Load(int3(pix, 0)).xyz * expCur.x);
 
-        if (blendFactor > 0.0f)
+        if (specWeight != 0.0f)
         {
             // Previous-frame `outLinearDepth` encodes `hasSpec` in its sign bit (`-linearZ`);
             // mask out `+linearZ` (`!hasSpec`) taps so aliased `R9G9B9E5` history bytes from
@@ -541,14 +549,15 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 float swSum = sw.x + sw.y + sw.z + sw.w;
                 if (swSum > 0.0f)
                 {
-                    float3 prevSpec = (weighted_gather_rgb(sw, gSpecR, gSpecG, gSpecB) / swSum) * prevExp;
+                    float3 prevSpec   = (weighted_gather_rgb_finite(sw, gSpecR, gSpecG, gSpecB) / swSum) * prevExp;
+                    float3 tmSpec     = tonemap_fwd(specVal, tonemapScale);
                     float3 tmPrevSpec = tonemap_fwd(prevSpec, tonemapScale);
-                    tmSpec = lerp(tmSpec, tmPrevSpec, (blendFactor * specHistFactor) * viewAlign);
+                    specVal = tonemap_inv(lerp(tmSpec, tmPrevSpec, specWeight), tonemapScale);
                 }
             }
         }
 
-        specFinal = sanitize_hdr(tonemap_inv(tmSpec, tonemapScale) * expCur.y);
+        specFinal = sanitize_hdr(specVal * expCur.y);
     }
 
     if (packSpecFlag != 0u)
@@ -571,7 +580,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
     {
         float3 transVal = sanitize_hdr(curTransTex.Load(int3(pix, 0)).xyz * expCur.x);
 
-        if (blendFactor > 0.0f)
+        if (specWeight != 0.0f)
         {
             float4 gTR = prevTransTex.GatherRed(s1, gatherUV);
             float4 gTG = prevTransTex.GatherGreen(s1, gatherUV);
@@ -581,13 +590,12 @@ void main(uint3 dtid : SV_DispatchThreadID)
             float twSum = tw.x + tw.y + tw.z + tw.w;
             if (twSum > 0.0f)
             {
-                float3 prevTransRaw = weighted_gather_rgb(tw, gTR, gTG, gTB) / twSum;
+                float3 prevTransRaw = weighted_gather_rgb_finite(tw, gTR, gTG, gTB) / twSum;
                 if (any(prevTransRaw > 0.0f))
                 {
                     float3 tmTrans     = tonemap_fwd(transVal, tonemapScale);
                     float3 tmPrevTrans = tonemap_fwd(prevTransRaw * prevExp, tonemapScale);
-                    tmTrans = lerp(tmTrans, tmPrevTrans, (blendFactor * specHistFactor) * viewAlign);
-                    transVal = tonemap_inv(tmTrans, tonemapScale);
+                    transVal = tonemap_inv(lerp(tmTrans, tmPrevTrans, specWeight), tonemapScale);
                 }
             }
         }
@@ -616,9 +624,10 @@ void main(uint3 dtid : SV_DispatchThreadID)
             saturate((float)((cur16 >> 6u) & 31u) * 0.0322580636f),
             saturate((float)((cur16 >> 11u) & 31u) * 0.0322580636f));
 
-        if ((saturate(prevUV.x) == prevUV.x) & (saturate(prevUV.y) == prevUV.y))
+        if (reprojInBounds & (blendFactor > 0.0f))
         {
-            uint2 prevHalfPix = uint2(round(prevPixF * 0.5f));
+            int2 maxHalf = int2(max(0.0f, floor((screenParams.xy - 1.0f) * 0.5f)));
+            int2 prevHalfPix = clamp(int2(round(prevPixF * 0.5f)), int2(0, 0), maxHalf);
             uint prev16 = asuint(prevHalfTex.Load(int3(prevHalfPix, 0)).x);
             float3 p = float3(
                 saturate((float)(prev16 & 63u) * 0.0158730168f),

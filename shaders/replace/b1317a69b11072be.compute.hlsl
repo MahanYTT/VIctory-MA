@@ -51,11 +51,32 @@ static const uint AHEAD = 16u;
 static const uint BATCH_STRIDE = 256u * AHEAD; // 4096 elements per unrolled wave pass
 
 groupshared uint hist[256];
-groupshared uint block_sum[16];
 
 uint table_slot(uint table_base, uint byte_off)
 {
     return min(table_lists.Load(((table_base + byte_off) >> 5u) << 2u), NULL_SLOT);
+}
+
+void wave_hist_add(bool active, uint bucket, out uint leader, out uint rank, out uint total)
+{
+    // `bucket` is strictly 0..255, so 0xFFFFFFFFu never collides with any active bucket.
+    uint4 m = WaveMatch(active ? bucket : 0xFFFFFFFFu);
+    uint lane = WaveGetLaneIndex();
+    leader = (m.x != 0u) ? firstbitlow(m.x)
+           : (m.y != 0u) ? (32u + firstbitlow(m.y))
+           : (m.z != 0u) ? (64u + firstbitlow(m.z))
+           : (96u + firstbitlow(m.w));
+    total = countbits(m.x) + countbits(m.y) + countbits(m.z) + countbits(m.w);
+
+    uint lo = (lane < 32u) ? ((1u << lane) - 1u) : 0xFFFFFFFFu;
+    uint hi = (lane <= 32u) ? 0u : ((lane < 64u) ? ((1u << (lane - 32u)) - 1u) : 0xFFFFFFFFu);
+    rank = countbits(m.x & lo) + countbits(m.y & hi);
+    if (lane >= 64u)
+    {
+        uint z0 = (lane < 96u) ? ((1u << (lane - 64u)) - 1u) : 0xFFFFFFFFu;
+        uint z1 = (lane <= 96u) ? 0u : ((1u << (lane - 96u)) - 1u);
+        rank += countbits(m.z & z0) + countbits(m.w & z1);
+    }
 }
 
 void read_ahead(Buffer<float4> bufIn, uint first, uint count, out uint keys[AHEAD])
@@ -94,8 +115,8 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
     hist[tid] = 0u;
     GroupMemoryBarrierWithGroupSync(); // Barrier #1 (TGSM)
 
-    // Step 2: Build 8-bit MSB histogram in 16x read-ahead batches (`group == 0`, so `idx0 == tid`).
-    // When `count <= BATCH_STRIDE` (4096), `keys` stays live in registers through Step 4.
+    // Step 2: Build 8-bit MSB histogram in 16x read-ahead batches with WaveMatch deduplication
+    // (1 LDS atomic per unique bucket per wave instead of up to 32/64 serialized atomics).
     uint keys[AHEAD];
     for (uint i = tid; i < count; i += BATCH_STRIDE)
     {
@@ -103,39 +124,36 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         [unroll]
         for (uint k = 0u; k < AHEAD; ++k)
         {
-            if (i + 256u * k < count)
-                InterlockedAdd(hist[keys[k] >> 24u], 1u);
+            bool active = (i + 256u * k) < count;
+            uint bucket = keys[k] >> 24u;
+            uint leader, rank, total;
+            wave_hist_add(active, bucket, leader, rank, total);
+            if (active && (WaveGetLaneIndex() == leader))
+                InterlockedAdd(hist[bucket], total);
         }
     }
     GroupMemoryBarrierWithGroupSync(); // Barrier #2 (TGSM)
 
-    // Step 3: Wave-independent 16x16 two-level TGSM exclusive prefix sum.
-    if (tid < 16u)
+    // Step 3: Conflict-free single-wave exclusive prefix sum (wave-size-independent, 1 barrier).
+    const uint wSize = WaveGetLaneCount();
+    if (tid < wSize)
     {
-        uint base = tid << 4u;
-        uint sum  = 0u;
-        [unroll]
-        for (uint j = 0u; j < 16u; ++j)
+        uint running = 0u;
+        [loop]
+        for (uint base = 0u; base < 256u; base += wSize)
         {
-            uint c = hist[base + j];
-            hist[base + j] = sum;
-            sum += c;
+            uint idx = base + tid;
+            uint v   = (idx < 256u) ? hist[idx] : 0u;
+            uint p   = WavePrefixSum(v);
+            if (idx < 256u)
+                hist[idx] = running + p;
+            running += WaveActiveSum(v);
         }
-        block_sum[tid] = sum;
     }
     GroupMemoryBarrierWithGroupSync(); // Barrier #3 (TGSM)
 
-    uint blk = tid >> 4u;
-    uint blk_prefix = 0u;
-    [loop]
-    for (uint b = 0u; b < blk; ++b)
-        blk_prefix += block_sum[b];
-    hist[tid] += blk_prefix;
-    GroupMemoryBarrierWithGroupSync(); // Barrier #4 (TGSM)
-
-    // Step 4: Scatter elements into sorted 8-bit MSB buckets.
-    // Separate TGSM slot reservations (`slots[16]`) from bulk `bufOut` stores,
-    // and reuse register-cached `keys` directly when `count <= BATCH_STRIDE`.
+    // Step 4: Scatter elements into sorted 8-bit MSB buckets using wave-aggregated LDS atomics.
+    // Reuse register-cached `keys` directly when `count <= BATCH_STRIDE`.
     uint slots[AHEAD];
     for (uint i = tid; i < count; i += BATCH_STRIDE)
     {
@@ -144,8 +162,14 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         [unroll]
         for (uint k = 0u; k < AHEAD; ++k)
         {
-            if (i + 256u * k < count)
-                InterlockedAdd(hist[keys[k] >> 24u], 1u, slots[k]);
+            bool active = (i + 256u * k) < count;
+            uint bucket = keys[k] >> 24u;
+            uint leader, rank, total;
+            wave_hist_add(active, bucket, leader, rank, total);
+            uint base = 0u;
+            if (active && (WaveGetLaneIndex() == leader))
+                InterlockedAdd(hist[bucket], total, base);
+            slots[k] = WaveReadLaneAt(base, leader) + rank;
         }
         [unroll]
         for (uint k = 0u; k < AHEAD; ++k)

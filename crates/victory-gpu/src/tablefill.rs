@@ -287,49 +287,172 @@ pub fn persistent_tables(array: usize, count: usize, made: usize, layout_at: usi
     }
 }
 
-/// One persistent table.
+/// One persistent table during construction before flattening to SoA arrays.
 struct Table {
     start: u64,
     end: u64,
     index: u32,
 }
 
-/// The persistent tables, by address, and by its index in the title's
-/// array each one's layout (0: no table there) and count of writes.
+#[repr(align(64))]
+struct PaddedU64(AtomicU64);
+
+/// The persistent tables, stored in Structure-of-Arrays form for compact search,
+/// an O(1) open-addressed `start_map` (high-bit Fibonacci shift so 32B/256B-aligned
+/// addresses never cluster) for exact `at()` binds, a 256-bucket linear range mask
+/// for `near()`, and cache-line-padded write counters to eliminate false sharing.
+#[repr(C, align(64))]
 struct Persistent {
-    tables: Vec<Table>,
-    layouts: Box<[u64]>,
-    writes: Box<[AtomicU64]>,
+    // Cache line 0 (52 bytes): hot `written()` / `near()` filter.
     /// The first table's start and the last one's end.
     low: u64,
     high: u64,
+    bucket_mask: [u64; 4],
+    bucket_shift: u32,
+    // Cache line 1: hot `unfilled()` / `at()` and `entries()`.
+    /// Open-addressed `(start, index)` map (`start == 0` is empty sentinel).
+    start_map: Box<[(u64, u32)]>,
+    start_mask: usize,
+    start_shift: u32,
+    layouts: Box<[u64]>,
+    writes: Box<[PaddedU64]>,
+    // Cold: range scan `met()` only.
+    starts: Box<[u64]>,
+    ends: Box<[u64]>,
+    indices: Box<[u32]>,
 }
 
 impl Persistent {
-    /// The index of the table that begins at `table`.
-    fn at(&self, table: u64) -> Option<u32> {
-        let i = self.tables.partition_point(|t| t.start < table);
-        self.tables.get(i).filter(|t| t.start == table).map(|t| t.index)
+    #[inline]
+    fn start_slot(table: u64, shift: u32) -> usize {
+        (table.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> shift) as usize
     }
 
-    /// Whether `[dst, end)` can meet a table at all.
+    fn from_tables(mut tables: Vec<Table>, layouts: Box<[u64]>, count: usize) -> Self {
+        tables.sort_by_key(|t| t.start);
+        let low = tables.first().map_or(0, |t| t.start);
+        let high = tables.iter().map(|t| t.end).max().unwrap_or(0);
+        let span = high.saturating_sub(low);
+        let bucket_shift = if span <= 256 {
+            0
+        } else {
+            let pow = span.checked_next_power_of_two().map_or(64, u64::trailing_zeros);
+            pow.saturating_sub(8)
+        };
+        let mut bucket_mask = [0u64; 4];
+        let mut starts = Vec::with_capacity(tables.len());
+        let mut ends = Vec::with_capacity(tables.len());
+        let mut indices = Vec::with_capacity(tables.len());
+        let map_cap = (tables.len().max(1) * 2).next_power_of_two();
+        let start_mask = map_cap - 1;
+        let start_shift = 64 - map_cap.trailing_zeros();
+        let mut start_map = vec![(0u64, 0u32); map_cap].into_boxed_slice();
+        for t in tables {
+            starts.push(t.start);
+            ends.push(t.end);
+            indices.push(t.index);
+            if t.start != 0 {
+                let mut slot = Self::start_slot(t.start, start_shift);
+                while start_map[slot].0 != 0 && start_map[slot].0 != t.start {
+                    slot = (slot + 1) & start_mask;
+                }
+                start_map[slot] = (t.start, t.index);
+            }
+            if t.end > t.start {
+                let b0 = ((t.start.saturating_sub(low)) >> bucket_shift).min(255) as usize;
+                let b1 = (((t.end - 1).saturating_sub(low)) >> bucket_shift).min(255) as usize;
+                for b in b0..=b1 {
+                    bucket_mask[b >> 6] |= 1u64 << (b & 63);
+                }
+            }
+        }
+        let writes = (0..count).map(|_| PaddedU64(AtomicU64::new(0))).collect();
+        Persistent {
+            starts: starts.into_boxed_slice(),
+            ends: ends.into_boxed_slice(),
+            indices: indices.into_boxed_slice(),
+            start_map,
+            start_mask,
+            start_shift,
+            layouts,
+            writes,
+            low,
+            high,
+            bucket_shift,
+            bucket_mask,
+        }
+    }
+
+    #[inline]
+    fn bucket_of(&self, addr: u64) -> usize {
+        ((addr.saturating_sub(self.low)) >> self.bucket_shift).min(255) as usize
+    }
+
+    /// The index of the table that begins at `table`.
+    #[inline]
+    fn at(&self, table: u64) -> Option<u32> {
+        if table == 0 {
+            return None;
+        }
+        let mut slot = Self::start_slot(table, self.start_shift);
+        loop {
+            let (k, idx) = self.start_map[slot];
+            if k == table {
+                return Some(idx);
+            }
+            if k == 0 {
+                return None;
+            }
+            slot = (slot + 1) & self.start_mask;
+        }
+    }
+
+    /// Whether `[dst, end)` can meet a table at all (zero false negatives).
     #[inline]
     fn near(&self, dst: u64, end: u64) -> bool {
-        end > self.low && dst < self.high
+        if end <= self.low || dst >= self.high || dst >= end {
+            return false;
+        }
+        let b0 = self.bucket_of(dst);
+        let b1 = self.bucket_of(end - 1);
+        if b0 == b1 {
+            return (self.bucket_mask[b0 >> 6] & (1u64 << (b0 & 63))) != 0;
+        }
+        let w0 = b0 >> 6;
+        let w1 = b1 >> 6;
+        if w0 == w1 {
+            let width = (b1 - b0) as u32;
+            let mask = if width >= 63 { u64::MAX } else { ((2u64 << width) - 1) << (b0 & 63) };
+            return (self.bucket_mask[w0] & mask) != 0;
+        }
+        let lo_mask = !0u64 << (b0 & 63);
+        if (self.bucket_mask[w0] & lo_mask) != 0 {
+            return true;
+        }
+        for w in (w0 + 1)..w1 {
+            if self.bucket_mask[w] != 0 {
+                return true;
+            }
+        }
+        let hi_mask = u64::MAX >> (63 - (b1 & 63));
+        (self.bucket_mask[w1] & hi_mask) != 0
     }
 
-    /// The tables `[dst, end)` meets. They are disjoint: from the last that
-    /// begins at or before `dst`.
-    fn met(&self, dst: u64, end: u64) -> impl Iterator<Item = &Table> {
-        let from = self.tables.partition_point(|t| t.start <= dst).saturating_sub(1);
-        self.tables[from..].iter().take_while(move |t| t.start < end).filter(move |t| t.end > dst)
+    /// The indices of tables `[dst, end)` meets. They are disjoint: from the
+    /// last that begins at or before `dst`.
+    fn met(&self, dst: u64, end: u64) -> impl Iterator<Item = u32> + '_ {
+        let from = self.starts.partition_point(|&s| s <= dst).saturating_sub(1);
+        (from..self.starts.len())
+            .take_while(move |&i| self.starts[i] < end)
+            .filter(move |&i| self.ends[i] > dst)
+            .map(|i| self.indices[i])
     }
 
     /// Moves the count of writes of each table `[dst, end)` meets.
     #[inline(never)]
     fn moved(&self, dst: u64, end: u64) {
-        for t in self.met(dst, end) {
-            self.writes[t.index as usize].fetch_add(1, Relaxed);
+        for idx in self.met(dst, end) {
+            self.writes[idx as usize].0.fetch_add(1, Relaxed);
         }
     }
 }
@@ -368,12 +491,9 @@ fn persistent() -> Option<&'static Persistent> {
         layouts[i] = layout;
         tables.push(Table { start, end: start + 32 * slots, index: i as u32 });
     }
-    tables.sort_by_key(|t| t.start);
-    let (low, high) = (tables.first().map_or(0, |t| t.start), tables.iter().map(|t| t.end).max().unwrap_or(0));
-    let writes = (0..count).map(|_| AtomicU64::new(0)).collect();
-    let p = PERSISTENT.get_or_init(|| Persistent { tables, layouts, writes, low, high });
+    let p = PERSISTENT.get_or_init(|| Persistent::from_tables(tables, layouts, count));
     tracing::debug!(
-        tables = p.tables.len(),
+        tables = p.starts.len(),
         "descriptor tables: the persistent ones read from the title's table objects, {:#x} to {:#x}",
         p.low,
         p.high
@@ -383,7 +503,7 @@ fn persistent() -> Option<&'static Persistent> {
 
 /// The count of writes into persistent table `i` so far.
 pub(crate) fn writes(i: u32) -> u64 {
-    PERSISTENT.get().and_then(|p| p.writes.get(i as usize)).map_or(0, |w| w.load(Relaxed))
+    PERSISTENT.get().and_then(|p| p.writes.get(i as usize)).map_or(0, |w| w.0.load(Relaxed))
 }
 
 /// The device is about to write the view descriptors `[dst, dst + len)`
@@ -405,9 +525,9 @@ fn rewrite_will_write(dst: u64, len: u64) {
     let Some(p) = persistent() else {
         return;
     };
-    let end = dst + len;
+    let end = dst.saturating_add(len);
     if p.near(dst, end) {
-        p.met(dst, end).for_each(|t| crate::list::table_writing(t.index));
+        p.met(dst, end).for_each(crate::list::table_writing);
     }
 }
 
@@ -418,7 +538,7 @@ pub(crate) fn written(dst: u64, len: u64) {
     let Some(p) = PERSISTENT.get() else {
         return;
     };
-    let end = dst + len;
+    let end = dst.saturating_add(len);
     if p.near(dst, end) {
         p.moved(dst, end);
     }
@@ -430,24 +550,29 @@ mod persistent_tests {
 
     fn tables() -> Persistent {
         let table = |start, end, index| Table { start, end, index };
-        Persistent {
-            tables: vec![table(0x1000, 0x1040, 3), table(0x1040, 0x1060, 1), table(0x2000, 0x2080, 0)],
-            layouts: vec![0; 4].into_boxed_slice(),
-            writes: (0..4).map(|_| AtomicU64::new(0)).collect(),
-            low: 0x1000,
-            high: 0x2080,
-        }
+        Persistent::from_tables(
+            vec![table(0x1000, 0x1040, 3), table(0x1040, 0x1060, 1), table(0x2000, 0x2080, 0)],
+            vec![0; 4].into_boxed_slice(),
+            4,
+        )
     }
 
     #[test]
     fn a_write_meets_exactly_the_tables_it_overlaps() {
         let p = tables();
+        assert_eq!(p.at(0x1000), Some(3));
+        assert_eq!(p.at(0x1040), Some(1));
+        assert_eq!(p.at(0x2000), Some(0));
+        assert_eq!(p.at(0x1800), None);
+        assert_eq!(p.at(0), None);
         for dst in (0xFC0..0x20C0u64).step_by(0x20) {
             for len in [1, 0x20, 0x40, 0x80, 0x1000] {
                 let end = dst + len;
-                let expected: Vec<u32> =
-                    p.tables.iter().filter(|t| t.start < end && t.end > dst).map(|t| t.index).collect();
-                let met: Vec<u32> = p.met(dst, end).map(|t| t.index).collect();
+                let expected: Vec<u32> = (0..p.starts.len())
+                    .filter(|&i| p.starts[i] < end && p.ends[i] > dst)
+                    .map(|i| p.indices[i])
+                    .collect();
+                let met: Vec<u32> = p.met(dst, end).collect();
                 assert_eq!(met, expected, "{dst:#x}+{len:#x}");
                 assert!(p.near(dst, end) || expected.is_empty(), "{dst:#x}+{len:#x}");
             }
@@ -455,7 +580,7 @@ mod persistent_tests {
         p.moved(0x1020, 0x1060);
         p.moved(0x1040, 0x1041);
         p.moved(0x1800, 0x1820);
-        let counts: Vec<u64> = p.writes.iter().map(|w| w.load(Relaxed)).collect();
+        let counts: Vec<u64> = p.writes.iter().map(|w| w.0.load(Relaxed)).collect();
         assert_eq!(counts, [0, 2, 0, 1]);
     }
 }

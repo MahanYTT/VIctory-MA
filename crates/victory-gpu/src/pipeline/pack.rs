@@ -186,8 +186,9 @@ fn parse_and_validate_slice(bytes: &[u8]) -> Option<HashMap<[u8; 32], PackEntry>
 }
 
 /// Validates a pack file's header, index table, record bounds, and footer
-/// BLAKE3 without mapping the data section, returning its index entries.
-fn read_pack_index(path: &Path) -> Option<Vec<([u8; 32], PackEntry)>> {
+/// BLAKE3 without mapping the data section, returning its file length, raw
+/// header bytes, and validated index entries.
+fn read_pack_index_full(path: &Path) -> Option<(u64, [u8; HEADER_LEN], Vec<([u8; 32], PackEntry)>)> {
     let mut file = File::open(path).ok()?;
     let file_len = file.metadata().ok()?.len();
     if file_len < (HEADER_LEN + FOOTER_LEN) as u64 {
@@ -224,8 +225,35 @@ fn read_pack_index(path: &Path) -> Option<Vec<([u8; 32], PackEntry)>> {
     for rec in records {
         out.push(parse_record(rec, hdr.index_offset)?);
     }
-    Some(out)
+    Some((file_len, header_bytes, out))
 }
+
+fn read_pack_index(path: &Path) -> Option<Vec<([u8; 32], PackEntry)>> {
+    read_pack_index_full(path).map(|(_, _, entries)| entries)
+}
+
+#[cfg(windows)]
+#[inline]
+fn prefetch_range(slice: &[u8]) {
+    if slice.len() < (64 << 10) {
+        return;
+    }
+    use windows_sys::Win32::System::Memory::{PrefetchVirtualMemory, WIN32_MEMORY_RANGE_ENTRY};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let entry = WIN32_MEMORY_RANGE_ENTRY {
+        VirtualAddress: slice.as_ptr().cast_mut().cast(),
+        NumberOfBytes: slice.len(),
+    };
+    // SAFETY: `slice` points into the live read-only `MappedFile` view owned by
+    // `BlobPack`; `PrefetchVirtualMemory` is strictly an advisory read hint.
+    unsafe {
+        let _ = PrefetchVirtualMemory(GetCurrentProcess(), 1, &entry, 0);
+    }
+}
+
+#[cfg(not(windows))]
+#[inline]
+fn prefetch_range(_slice: &[u8]) {}
 
 #[cfg(windows)]
 struct MappedFile {
@@ -403,11 +431,13 @@ impl BlobPack {
         let _ = std::fs::remove_file(&tmp_path);
 
         let mut promoted = false;
+        let mut promoted_index: Option<(u64, [u8; HEADER_LEN], Vec<([u8; 32], PackEntry)>)> = None;
         if next_path.is_file() {
-            if read_pack_index(&next_path).is_some() {
+            if let Some(validated) = read_pack_index_full(&next_path) {
                 match std::fs::rename(&next_path, &pack_path) {
                     Ok(()) => {
                         promoted = true;
+                        promoted_index = Some(validated);
                         tracing::info!(
                             path = %pack_path.display(),
                             "pipeline blob pack: promoted staged pack-v1.next before mapping"
@@ -446,7 +476,22 @@ impl BlobPack {
             }
         };
 
-        let Some(index) = parse_and_validate_slice(mapped.as_slice()) else {
+        // Reuse the already-verified `pack-v1.next` index when the promoted file's
+        // length and header match, avoiding a redundant multi-MB BLAKE3 pass.
+        let index = match promoted_index {
+            Some((expected_len, expected_hdr, entries))
+                if mapped.as_slice().len() as u64 == expected_len
+                    && mapped.as_slice().get(..HEADER_LEN) == Some(&expected_hdr[..]) =>
+            {
+                let mut map = HashMap::with_capacity(entries.len());
+                for (name, entry) in entries {
+                    map.insert(name, entry);
+                }
+                Some(map)
+            }
+            _ => parse_and_validate_slice(mapped.as_slice()),
+        };
+        let Some(index) = index else {
             tracing::warn!(
                 path = %pack_path.display(),
                 "pipeline blob pack: rejected corrupted or truncated pack-v1.bin; falling back to loose files"
@@ -527,7 +572,7 @@ impl BlobPack {
         !self.is_rejected(&key) && self.index.contains_key(&key)
     }
 
-    fn lookup_slice(&self, key: &[u8; 32]) -> Option<&[u8]> {
+    fn lookup_slice(&self, key: &[u8; 32], verify_hash: bool) -> Option<&[u8]> {
         if self.is_rejected(key) {
             return None;
         }
@@ -535,7 +580,8 @@ impl BlobPack {
         let start = usize::try_from(entry.offset).ok()?;
         let end = start.checked_add(entry.len as usize)?;
         let slice = self.mapped.as_slice().get(start..end)?;
-        if blake3::hash(slice).as_bytes() != &entry.blake3 {
+        prefetch_range(slice);
+        if verify_hash && blake3::hash(slice).as_bytes() != &entry.blake3 {
             self.invalidate_key(*key);
             tracing::warn!("pipeline blob pack: per-entry BLAKE3 mismatch; falling back to loose file");
             return None;
@@ -543,17 +589,25 @@ impl BlobPack {
         Some(slice)
     }
 
+    /// Zero-copy O(1) lookup returning a `&'static [u8]` directly into the
+    /// process-lifetime read-only memory mapping (`PACK` is never unmapped).
+    pub(super) fn lookup_mapped(&'static self, name: &str, verify_hash: bool) -> Option<&'static [u8]> {
+        let key = name_key(name)?;
+        self.lookup_slice(&key, verify_hash)
+    }
+
     /// O(1) lookup from the memory-mapped pack, verifying the entry's BLAKE3
     /// digest before returning the blob bytes.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn lookup(&self, name: &str) -> Option<Vec<u8>> {
         let key = name_key(name)?;
-        self.lookup_slice(&key).map(<[u8]>::to_vec)
+        self.lookup_slice(&key, true).map(<[u8]>::to_vec)
     }
 
     /// Verifies that `name` exists in the pack and its payload matches its
     /// recorded BLAKE3 digest without copying the payload.
     pub(super) fn valid_entry(&self, name: &str) -> bool {
-        name_key(name).and_then(|key| self.lookup_slice(&key)).is_some()
+        name_key(name).and_then(|key| self.lookup_slice(&key, true)).is_some()
     }
 
     /// Claims the one-shot post-startup working-set trim.
@@ -622,38 +676,37 @@ fn scan_loose_files(entries_dir: &Path) -> BTreeMap<[u8; 32], PathBuf> {
     found
 }
 
-fn loose_header_matches(path: &Path, expected_len: u64, expected_blake3: &[u8; 32]) -> bool {
-    let Ok(mut file) = File::open(path) else {
-        return false;
-    };
-    let Ok(meta) = file.metadata() else {
-        return false;
-    };
-    if meta.len() != super::HEADER as u64 + expected_len {
-        return false;
-    }
-    let mut hdr = [0u8; super::HEADER];
-    if file.read_exact(&mut hdr).is_err() {
-        return false;
-    }
-    &hdr[..8] == super::TAG
-        && u64::from_le_bytes(hdr[8..16].try_into().unwrap_or_default()) == expected_len
-        && hdr[16..super::HEADER] == expected_blake3[..16]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LooseHeaderStatus {
+    Matches,
+    ValidOther,
+    Invalid,
 }
 
-fn loose_header_is_valid(path: &Path) -> bool {
+fn inspect_loose_header(path: &Path, expected_len: u64, expected_blake3: &[u8; 32]) -> LooseHeaderStatus {
     let Ok(mut file) = File::open(path) else {
-        return false;
+        return LooseHeaderStatus::Invalid;
     };
     let Ok(meta) = file.metadata() else {
-        return false;
+        return LooseHeaderStatus::Invalid;
     };
     let mut hdr = [0u8; super::HEADER];
     if file.read_exact(&mut hdr).is_err() || &hdr[..8] != super::TAG {
-        return false;
+        return LooseHeaderStatus::Invalid;
     }
     let len = u64::from_le_bytes(hdr[8..16].try_into().unwrap_or_default());
-    len > 0 && meta.len().checked_sub(super::HEADER as u64) == Some(len)
+    if len == 0 || meta.len().checked_sub(super::HEADER as u64) != Some(len) {
+        return LooseHeaderStatus::Invalid;
+    }
+    if len == expected_len && hdr[16..super::HEADER] == expected_blake3[..16] {
+        LooseHeaderStatus::Matches
+    } else {
+        LooseHeaderStatus::ValidOther
+    }
+}
+
+fn loose_header_matches(path: &Path, expected_len: u64, expected_blake3: &[u8; 32]) -> bool {
+    inspect_loose_header(path, expected_len, expected_blake3) == LooseHeaderStatus::Matches
 }
 
 fn reconcile_loose_files(entries_dir: &Path, pack: &BlobPack, prune_matching: bool) -> (usize, usize) {
@@ -663,15 +716,19 @@ fn reconcile_loose_files(entries_dir: &Path, pack: &BlobPack, prune_matching: bo
         let Some(entry) = pack.index.get(&key) else {
             continue;
         };
-        if loose_header_matches(&path, u64::from(entry.len), &entry.blake3) {
-            if prune_matching && std::fs::remove_file(&path).is_ok() {
-                removed += 1;
+        match inspect_loose_header(&path, u64::from(entry.len), &entry.blake3) {
+            LooseHeaderStatus::Matches => {
+                if prune_matching && std::fs::remove_file(&path).is_ok() {
+                    removed += 1;
+                }
             }
-        } else if loose_header_is_valid(&path) {
-            // A newer replacement loose blob was written after this pack was
-            // built; preserve it and shadow the stale pack record.
-            pack.invalidate_key(key);
-            overridden += 1;
+            LooseHeaderStatus::ValidOther => {
+                // A newer replacement loose blob was written after this pack was
+                // built; preserve it and shadow the stale pack record.
+                pack.invalidate_key(key);
+                overridden += 1;
+            }
+            LooseHeaderStatus::Invalid => {}
         }
     }
     (removed, overridden)
@@ -705,12 +762,13 @@ pub(super) fn compact_loose(entries_dir: &Path, defer_to_next: bool) -> io::Resu
 
     let write_result = (|| -> io::Result<(CompactStats, Vec<(PathBuf, u64, [u8; 32])>)> {
         let tmp_file = File::create(&tmp_path)?;
-        let mut writer = BufWriter::with_capacity(256 << 10, tmp_file);
+        let mut writer = BufWriter::with_capacity(8 << 20, tmp_file);
         writer.write_all(&[0u8; HEADER_LEN])?;
 
-        let mut records: Vec<([u8; 32], PackEntry)> = Vec::new();
+        let est = loose.len() + base_pack.as_ref().map_or(0, |(_, e)| e.len());
+        let mut records: Vec<([u8; 32], PackEntry)> = Vec::with_capacity(est);
         let mut written_loose: HashSet<[u8; 32]> = HashSet::with_capacity(loose.len());
-        let mut folded_loose: Vec<(PathBuf, u64, [u8; 32])> = Vec::new();
+        let mut folded_loose: Vec<(PathBuf, u64, [u8; 32])> = Vec::with_capacity(loose.len());
         let mut offset = HEADER_LEN as u64;
         let mut from_pack = 0usize;
         let mut from_loose = 0usize;
@@ -722,7 +780,7 @@ pub(super) fn compact_loose(entries_dir: &Path, defer_to_next: bool) -> io::Resu
             let Ok(raw) = std::fs::read(&path) else {
                 continue;
             };
-            let Some(payload) = super::validated_payload(&raw) else {
+            let Some((payload, hash)) = super::validated_payload_with_hash(&raw) else {
                 continue;
             };
             let Ok(len) = u32::try_from(payload.len()) else {
@@ -731,7 +789,6 @@ pub(super) fn compact_loose(entries_dir: &Path, defer_to_next: bool) -> io::Resu
             if len == 0 {
                 continue;
             }
-            let hash = *blake3::hash(payload).as_bytes();
             writer.write_all(payload)?;
             records.push((key, PackEntry { offset, len, blake3: hash }));
             offset = offset.checked_add(u64::from(len)).ok_or_else(|| {
@@ -748,11 +805,23 @@ pub(super) fn compact_loose(entries_dir: &Path, defer_to_next: bool) -> io::Resu
             // of publishing a truncated pack.
             base_entries.retain(|(key, _)| !written_loose.contains(key));
             base_entries.sort_unstable_by_key(|(_, entry)| entry.offset);
-            let mut base_file = File::open(&base_path)?;
+            let mut base_file = std::io::BufReader::with_capacity(4 << 20, File::open(&base_path)?);
+            let mut cur_pos: u64 = 0;
             for (key, entry) in base_entries {
-                base_file.seek(SeekFrom::Start(entry.offset))?;
-                copy_buf.resize(entry.len as usize, 0);
-                base_file.read_exact(&mut copy_buf)?;
+                if entry.offset != cur_pos {
+                    base_file.seek(SeekFrom::Start(entry.offset))?;
+                    cur_pos = entry.offset;
+                }
+                let need = entry.len as usize;
+                copy_buf.clear();
+                if copy_buf.capacity() < need {
+                    copy_buf.reserve(need);
+                }
+                base_file.by_ref().take(u64::from(entry.len)).read_to_end(&mut copy_buf)?;
+                if copy_buf.len() != need {
+                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                }
+                cur_pos = cur_pos.saturating_add(u64::from(entry.len));
                 if blake3::hash(&copy_buf).as_bytes() != &entry.blake3 {
                     continue;
                 }

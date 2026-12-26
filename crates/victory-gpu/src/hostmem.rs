@@ -161,27 +161,73 @@ pub(crate) fn place_of(heap: &D3D12_HEAP_PROPERTIES) -> Place {
     }
 }
 
-/// Bytes alive by pool and place: committed resources, heaps used whole,
-/// pieces of `crate::heaps`' heaps (not `crate::texheap`'s, read at
-/// [`now`]).
-static BYTES: [[AtomicU64; 2]; N] = [const { [const { AtomicU64::new(0) }; 2] }; N];
+/// Sharded byte counters eliminate cross-core cache-line bouncing on `BYTES`
+/// and `IN_HEAPS` across recording, staging, and reaper threads. `add` and
+/// `sub` may occur on different threads; summing all shards in two's-complement
+/// arithmetic yields the exact live count (clamped to 0 on transient overlap).
+const MEM_SHARDS: usize = 16;
+
+#[repr(align(64))]
+struct ByteShard {
+    bytes: [[AtomicU64; 2]; N],
+}
+
+#[repr(align(64))]
+struct HeapShard {
+    in_heaps: [AtomicU64; 2],
+}
+
+static BYTE_SHARDS: [ByteShard; MEM_SHARDS] =
+    [const { ByteShard { bytes: [const { [const { AtomicU64::new(0) }; 2] }; N] } }; MEM_SHARDS];
 /// `crate::heaps`' heaps by place, and the bytes of their pieces taken.
 static HEAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-static IN_HEAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static HEAP_SHARDS: [HeapShard; MEM_SHARDS] =
+    [const { HeapShard { in_heaps: [const { AtomicU64::new(0) }; 2] } }; MEM_SHARDS];
 /// Objects that took no private data, so are not counted (said once).
 static UNTAGGED: AtomicU64 = AtomicU64::new(0);
+static NEXT_SHARD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[inline]
+fn shard_index() -> usize {
+    thread_local! {
+        static IDX: usize = NEXT_SHARD.fetch_add(1, Ordering::Relaxed) & (MEM_SHARDS - 1);
+    }
+    IDX.try_with(|&i| i).unwrap_or(0)
+}
+
+#[inline]
+fn clamp_sum(sum: u64) -> u64 {
+    if (sum as i64) < 0 { 0 } else { sum }
+}
+
+fn sum_bytes(pool: usize, place: usize) -> u64 {
+    let mut sum = 0u64;
+    for shard in &BYTE_SHARDS {
+        sum = sum.wrapping_add(shard.bytes[pool][place].load(Ordering::Relaxed));
+    }
+    clamp_sum(sum)
+}
+
+fn sum_in_heaps(place: usize) -> u64 {
+    let mut sum = 0u64;
+    for shard in &HEAP_SHARDS {
+        sum = sum.wrapping_add(shard.in_heaps[place].load(Ordering::Relaxed));
+    }
+    clamp_sum(sum)
+}
 
 fn add(pool: Pool, place: Place, bytes: u64) {
-    BYTES[pool as usize][place as usize].fetch_add(bytes, Ordering::Relaxed);
+    BYTE_SHARDS[shard_index()].bytes[pool as usize][place as usize]
+        .fetch_add(bytes, Ordering::Relaxed);
 }
 
 fn sub(pool: usize, place: usize, bytes: u64) {
-    BYTES[pool][place].fetch_sub(bytes, Ordering::Relaxed);
+    BYTE_SHARDS[shard_index()].bytes[pool][place].fetch_sub(bytes, Ordering::Relaxed);
 }
 
 /// Live bytes counted in `pool` on the card (lock-free atomic read).
 pub(crate) fn card_bytes(pool: Pool) -> u64 {
-    BYTES[pool as usize][Place::Card as usize].load(Ordering::Relaxed)
+    sum_bytes(pool as usize, Place::Card as usize)
 }
 
 /// `resource`, made committed in a heap of `heap`'s properties, is counted
@@ -221,14 +267,16 @@ pub(crate) fn heap_of_pieces_gone(place: Place, bytes: u64) {
 /// A piece of `bytes` of a heap of `crate::heaps`' at `place` was taken for
 /// `pool`; [`piece_back`] when it is given back.
 pub(crate) fn piece(pool: Pool, place: Place, bytes: u64) {
-    add(pool, place, bytes);
-    IN_HEAPS[place as usize].fetch_add(bytes, Ordering::Relaxed);
+    let idx = shard_index();
+    BYTE_SHARDS[idx].bytes[pool as usize][place as usize].fetch_add(bytes, Ordering::Relaxed);
+    HEAP_SHARDS[idx].in_heaps[place as usize].fetch_add(bytes, Ordering::Relaxed);
 }
 
 /// A piece [`piece`] counted was given back.
 pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
-    sub(pool as usize, place as usize, bytes);
-    IN_HEAPS[place as usize].fetch_sub(bytes, Ordering::Relaxed);
+    let idx = shard_index();
+    BYTE_SHARDS[idx].bytes[pool as usize][place as usize].fetch_sub(bytes, Ordering::Relaxed);
+    HEAP_SHARDS[idx].in_heaps[place as usize].fetch_sub(bytes, Ordering::Relaxed);
 }
 
 /// Counts `bytes` at `place` into `pool` until the host destroys `object`.
@@ -338,10 +386,10 @@ impl Account {
 /// layer's).
 pub(crate) fn now() -> Account {
     let mut pools = [[0u64; 2]; N];
-    for (p, bytes) in pools.iter_mut().zip(&BYTES) {
-        *p = [0, 1].map(|i| bytes[i].load(Ordering::Relaxed));
+    for (p, row) in pools.iter_mut().enumerate() {
+        *row = [sum_bytes(p, 0), sum_bytes(p, 1)];
     }
-    let free_of = |i: usize| HEAPS[i].load(Ordering::Relaxed).saturating_sub(IN_HEAPS[i].load(Ordering::Relaxed));
+    let free_of = |i: usize| HEAPS[i].load(Ordering::Relaxed).saturating_sub(sum_in_heaps(i));
     let mut free = [free_of(0), free_of(1)];
     let [heaps, taken] = crate::texheap::bytes().unwrap_or_default();
     let streamed_free = heaps.saturating_sub(taken);

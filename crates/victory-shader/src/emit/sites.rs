@@ -321,8 +321,9 @@ pub const SLOT_RTAS: u8 = 248;
 pub const SLOT_RT_COUNTS: u8 = 252;
 /// Dwords of the [`SLOT_RT_COUNTS`] buffer.
 pub const RT_COUNTS: u32 = 4 * 64;
-/// Spare VGPRs per site with a candidate body ([`Synthetic::spares`]).
-pub(crate) const SPARES: u8 = 16;
+/// Spare VGPRs per site with a candidate body ([`Synthetic::spares`]):
+/// `PROCEED` (1) + `CANDIDATE_FIELDS` (5) + `COMMITTED_FIELDS` (5) = 11.
+pub(crate) const SPARES: u8 = COMMITTED_FIELDS + FIELD_REGS;
 /// The samples of the committed hits, in the [`SLOT_RT_COUNTS`] buffer from this dword
 /// (after the counters and the instance pass's misses): for each of the first
 /// [`SAMPLE_SITES`] sites by ordinal, [`SITE_SAMPLES`] dwords: the count of lanes that left
@@ -634,15 +635,24 @@ impl Synthetic {
         (0..FIELD_REGS).map(|k| Reg::V(self.spare + CANDIDATE_FIELDS + k)).collect()
     }
 
-    /// The committed hit's field registers.
+    /// The committed hit's field registers (empty when the site has no committed
+    /// field loads and therefore no committed field bank allocated).
     pub(crate) fn committed_fields(self) -> Vec<Reg> {
+        if self.fields == u8::MAX {
+            return Vec::new();
+        }
         (0..FIELD_REGS).map(|k| Reg::V(self.fields + k)).collect()
     }
 
-    /// The spare registers ([`SPARES`] from [`Self::spare`]): the proceed flag and the
-    /// candidate's fields ([`PROCEED`], [`CANDIDATE_FIELDS`]), then the committed hit's.
-    fn spares(self) -> Vec<Reg> {
-        (0..SPARES).map(|k| Reg::V(self.spare + k)).collect()
+    /// The spare registers allocated for this site: the shared proceed flag and
+    /// candidate field registers ([`PROCEED`], [`CANDIDATE_FIELDS`]), plus its
+    /// committed field bank when allocated (`self.fields != u8::MAX`).
+    pub(crate) fn spares(self) -> Vec<Reg> {
+        let mut regs = Vec::with_capacity(usize::from(SPARES));
+        regs.push(self.proceed());
+        regs.extend(self.candidate_fields());
+        regs.extend(self.committed_fields());
+        regs
     }
 
     /// Registers read and written (the IR's effects; a VGPR written is read too, for the
@@ -663,7 +673,8 @@ impl Synthetic {
             Kind::Query => (self.operand_reads(lanes).into_iter().chain(outputs.clone()).collect(), outputs),
             // (at the program's start, in every lane: nothing to keep)
             Kind::Init => (Vec::new(), spares),
-            Kind::Trace | Kind::Commit => (self.operand_reads(lanes), Vec::new()),
+            Kind::Trace => (self.operand_reads(lanes), vec![self.proceed()]),
+            Kind::Commit => (self.operand_reads(lanes), Vec::new()),
             Kind::Proceed => (reads_and(&[self.proceed()]), vec![self.proceed()]),
             Kind::Candidate => (reads_and(&candidates), candidates),
             Kind::Committed => (reads_and(&committed), committed),
@@ -730,6 +741,10 @@ impl Planned {
 #[derive(Debug)]
 pub(crate) struct Plan {
     sites: Vec<Planned>,
+    /// Offsets of per-lane resource loop compares proven on the original program `p`
+    /// (`None` when resource tracking failed on `p`), cached so `loops_kept` avoids
+    /// re-running `structure(p)` and `resource::track(p)`.
+    proven_compare_offsets: Option<BTreeSet<usize>>,
 }
 
 impl Plan {
@@ -798,9 +813,30 @@ fn check_all(entry: &Entry, native: &crate::NativeProgram, p: &Program) -> Resul
     // The resources as the program translates with its walks (its per-lane loops proven
     // there are lowered as one pass). Untracked, none is taken as proven.
     let res = crate::resource::track(p, &native.layout, native.stage, Some(&st)).ok();
+    let proven_compare_offsets = res.as_ref().map(|r| {
+        r.waterfall
+            .compares
+            .iter()
+            .map(|&(b, i)| p.blocks[b].insts[i].machine.offset)
+            .collect()
+    });
     let mut sites: Vec<Planned> = Vec::new();
     let mut walks: Vec<Vec<bool>> = Vec::new();
     let mut ranges: Vec<Option<Range>> = Vec::new();
+    let has_any_body = entry.sites.iter().any(|s| s.body.is_some());
+    // All body walks are proven disjoint below, and PROCEED + CANDIDATE_FIELDS are
+    // strictly dead outside each site's [E..X] walk, so every body site shares one
+    // 6-VGPR scratch bank instead of duplicating it per site.
+    let shared_spare = if has_any_body {
+        if spare + u16::from(COMMITTED_FIELDS) > 256 {
+            return Err("no spare VGPR for the queries".into());
+        }
+        let base = spare as u8;
+        spare += u16::from(COMMITTED_FIELDS);
+        base
+    } else {
+        0
+    };
     for (k, site) in entry.sites.iter().enumerate() {
         let at = |why: String| format!("site {k} (E {:#x}): {why}", site.entry);
         let w = check_site(site, p).map_err(at)?;
@@ -820,25 +856,17 @@ fn check_all(entry: &Entry, native: &crate::NativeProgram, p: &Program) -> Resul
         };
         walks.push(w);
         ranges.push(range.clone());
-        if site.body.is_some() && spare + u16::from(SPARES) > 256 {
-            return Err("no spare VGPR for the queries".into());
-        }
-        let fields = match site.pair {
-            Some(m) if m < k => sites[m].fields,
-            _ => spare as u8 + COMMITTED_FIELDS,
-        };
         let (e, x) = (block_at(p, site.entry).unwrap_or(0), block_at(p, site.exit).unwrap_or(0));
         sites.push(Planned {
             ordinal: first + k as u32,
             site,
-            spare: spare as u8,
-            fields,
+            spare: if site.body.is_some() { shared_spare } else { 0 },
+            fields: u8::MAX,
             e,
             x,
             body: range,
             vcc,
         });
-        spare += u16::from(SPARES);
     }
     // Two sites must not share blocks.
     for a in 0..walks.len() {
@@ -848,14 +876,113 @@ fn check_all(entry: &Entry, native: &crate::NativeProgram, p: &Program) -> Resul
             }
         }
     }
+    // Allocate committed-field banks only for body groups with non-empty `loads`,
+    // sharing one bank across non-interfering sequential groups via backward CFG
+    // liveness from each group's committed loads.
+    if has_any_body {
+        let mut offset_blocks: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (b, block) in p.blocks.iter().enumerate() {
+            for inst in &block.insts {
+                offset_blocks.entry(inst.machine.offset).or_default().push(b);
+            }
+        }
+        struct CommGroup {
+            members: Vec<usize>,
+            exits: Vec<usize>,
+            live: Vec<bool>,
+            live_all: bool,
+        }
+        let mut groups: Vec<CommGroup> = Vec::new();
+        for k in 0..entry.sites.len() {
+            let site = &entry.sites[k];
+            if site.body.is_none() || site.pair.is_some_and(|m| m < k) {
+                continue;
+            }
+            let mut members = vec![k];
+            if let Some(m) = site.pair {
+                members.push(m);
+            }
+            let has_loads = members.iter().any(|&s| !entry.sites[s].loads.is_empty());
+            if !has_loads {
+                continue;
+            }
+            let exits: Vec<usize> = members.iter().map(|&s| sites[s].x).collect();
+            let mut live = vec![false; p.blocks.len()];
+            let mut work = Vec::new();
+            let mut live_all = false;
+            for &s in &members {
+                for &(o, _) in entry.sites[s].loads {
+                    match offset_blocks.get(&o) {
+                        Some(bs) if !bs.is_empty() => {
+                            for &b in bs {
+                                if !live[b] {
+                                    live[b] = true;
+                                    work.push(b);
+                                }
+                            }
+                        }
+                        _ => live_all = true,
+                    }
+                }
+            }
+            if !live_all {
+                while let Some(u) = work.pop() {
+                    // If every incoming edge to exit block `u` comes from this group's
+                    // walks, `Kind::Committed` at `X'` overwrites the bank on every entry.
+                    let killed_on_entry = exits.contains(&u)
+                        && !p.blocks[u].preds.is_empty()
+                        && p.blocks[u].preds.iter().all(|&pred| members.iter().any(|&s| walks[s][pred]));
+                    if killed_on_entry {
+                        continue;
+                    }
+                    for &pred in &p.blocks[u].preds {
+                        if !live[pred] {
+                            live[pred] = true;
+                            work.push(pred);
+                        }
+                    }
+                }
+            }
+            groups.push(CommGroup { members, exits, live, live_all });
+        }
+        let mut group_color: Vec<usize> = Vec::with_capacity(groups.len());
+        let mut bank_bases: Vec<u8> = Vec::new();
+        for i in 0..groups.len() {
+            let mut used_colors = 0u64;
+            for j in 0..i {
+                let interferes = groups[i].live_all
+                    || groups[j].live_all
+                    || groups[j].exits.iter().any(|&x| groups[i].live[x])
+                    || groups[i].exits.iter().any(|&x| groups[j].live[x]);
+                if interferes && group_color[j] < 64 {
+                    used_colors |= 1u64 << group_color[j];
+                }
+            }
+            let color = (0..bank_bases.len())
+                .find(|&c| c < 64 && (used_colors & (1u64 << c)) == 0)
+                .unwrap_or_else(|| bank_bases.len());
+            if color == bank_bases.len() {
+                if spare + u16::from(FIELD_REGS) > 256 {
+                    return Err("no spare VGPR for the queries".into());
+                }
+                bank_bases.push(spare as u8);
+                spare += u16::from(FIELD_REGS);
+            }
+            group_color.push(color);
+            let base = bank_bases[color];
+            for &s in &groups[i].members {
+                sites[s].fields = base;
+            }
+        }
+    }
     let ends: Vec<End> = entry
         .sites
         .iter()
         .zip(&ranges)
         .zip(&sites)
         .map(|((site, body), planned)| End {
-            e: block_at(p, site.entry).unwrap_or(0),
-            x: block_at(p, site.exit).unwrap_or(0),
+            e: planned.e,
+            x: planned.x,
             site,
             body: body.clone(),
             vcc_kept: planned.vcc.is_some(),
@@ -882,7 +1009,7 @@ fn check_all(entry: &Entry, native: &crate::NativeProgram, p: &Program) -> Resul
         return Err(TOO_LARGE.into());
     }
     checked?;
-    Ok(Plan { sites })
+    Ok(Plan { sites, proven_compare_offsets })
 }
 
 /// The checks made on the lane conditions of `lanes`: check 4, the reads of the node pointers
@@ -1270,25 +1397,54 @@ fn walk_defs(p: &Program, w: &[bool], body: Option<&Range>, vcc_kept: bool) -> H
 /// X, and the body, which neither reads nor writes it, does not see or change it.
 fn vcc_keeper(p: &Program, w: &[bool], range: &Range) -> Result<Option<u8>, String> {
     let n = 1 + u8::from(p.wave64);
-    let vcc: Vec<Reg> = (0..n).map(|i| Reg::S(crate::ir::VCC + i)).collect();
-    let walk = || {
-        p.blocks
-            .iter()
-            .enumerate()
-            .filter(|(b, _)| w[*b])
-            .flat_map(|(b, block)| block.insts.iter().enumerate().map(move |(i, inst)| (b, i, inst)))
-    };
-    if walk().any(|(_, _, inst)| vcc.iter().any(|&r| inst.write(r).is_some())) {
+    let vcc_mask = ((1u128 << n) - 1) << crate::ir::VCC;
+    let mut written = 0u128;
+    let mut in_body = 0u128;
+    let mut walk_writes_vcc = false;
+    let mut body_reads_vcc = false;
+    for (b, block) in p.blocks.iter().enumerate() {
+        if !w[b] {
+            continue;
+        }
+        for (i, inst) in block.insts.iter().enumerate() {
+            let body = range.contains(b, i);
+            for &(r, _) in &inst.writes {
+                if let Reg::S(s) = r && s < 128 {
+                    let bit = 1u128 << s;
+                    if (bit & vcc_mask) != 0 {
+                        walk_writes_vcc = true;
+                    }
+                    if body {
+                        in_body |= bit;
+                    } else {
+                        written |= bit;
+                    }
+                }
+            }
+            if body {
+                for &(r, _) in &inst.reads {
+                    if let Reg::S(s) = r && s < 128 {
+                        let bit = 1u128 << s;
+                        if (bit & vcc_mask) != 0 {
+                            body_reads_vcc = true;
+                        }
+                        in_body |= bit;
+                    }
+                }
+            }
+        }
+    }
+    if walk_writes_vcc {
         return Ok(None);
     }
-    if range_insts(p, range).any(|inst| vcc.iter().any(|&r| inst.read(r).is_some())) {
+    if body_reads_vcc {
         return Err("VCC: the body reads VCC, which the substituted loop's test writes".into());
     }
-    let written = |r: Reg| walk().any(|(b, i, inst)| !range.contains(b, i) && inst.write(r).is_some());
-    let in_body = |r: Reg| range_insts(p, range).any(|inst| inst.read(r).is_some() || inst.write(r).is_some());
+    let free = written & !in_body;
+    let need = (1u128 << n) - 1;
     (0..crate::ir::VCC)
         .step_by(usize::from(n))
-        .find(|&k| (k..k + n).all(|r| written(Reg::S(r)) && !in_body(Reg::S(r))))
+        .find(|&k| ((free >> k) & need) == need)
         .map(Some)
         .ok_or_else(|| "VCC: no scalar register the walk defines and the body leaves alone to keep VCC around the loop".into())
 }
@@ -1487,52 +1643,49 @@ fn exec_kept(p: &Program, w: &[bool], e: usize, x: usize) -> bool {
     {
         return true;
     }
-    let transfer = |held: &mut BTreeSet<Reg>, inst: &Inst| {
-        let name = inst.name();
-        let before = held.clone();
-        let src: Vec<Vec<Reg>> = match &inst.fields {
-            Fields::Sop { src, .. } => src.iter().map(regs_of).collect(),
-            _ => Vec::new(),
-        };
-        let single = |k: usize| match src.get(k).map(Vec::as_slice) {
-            Some(&[r]) => Some(r),
+    let exec_bit = 1u128 << EXEC;
+    let transfer = |held: &mut u128, inst: &Inst| {
+        let before = *held;
+        let single = |src: &[Operand], k: usize| match src.get(k) {
+            Some(&Operand::Scalar { code, dwords: 1 }) if code < 128 => Some(1u128 << code),
             _ => None,
         };
-        let dst = match &inst.fields {
-            Fields::Sop { dst: Some(d), .. } => match regs_of(d)[..] {
-                [r] => Some(r),
-                _ => None,
-            },
-            _ => None,
-        };
-        let carried = match name {
-            "s_mov_b32" => single(0).is_some_and(|s| before.contains(&s)),
-            "s_and_b32" | "s_or_b32" => {
-                single(0).is_some_and(|s| before.contains(&s)) && single(1).is_some_and(|s| before.contains(&s))
+        let carried = match (&inst.fields, inst.name()) {
+            (Fields::Sop { src, .. }, "s_mov_b32") => single(src, 0).is_some_and(|b| (before & b) != 0),
+            (Fields::Sop { src, .. }, "s_and_b32" | "s_or_b32") => {
+                single(src, 0).is_some_and(|b| (before & b) != 0)
+                    && single(src, 1).is_some_and(|b| (before & b) != 0)
             }
-            _ if name.contains("saveexec") => before.contains(&exec),
+            (Fields::Sop { .. }, name) if name.contains("saveexec") => (before & exec_bit) != 0,
             _ => false,
         };
-        for (r, _) in &inst.writes {
-            held.remove(r);
+        for &(r, _) in &inst.writes {
+            if let Reg::S(s) = r
+                && s < 128
+            {
+                *held &= !(1u128 << s);
+            }
         }
-        if carried && let Some(d) = dst {
-            held.insert(d);
+        if carried
+            && let Fields::Sop { dst: Some(Operand::Scalar { code, dwords: 1 }), .. } = &inst.fields
+            && *code < 128
+        {
+            *held |= 1u128 << *code;
         }
     };
     let order = crate::ir::reverse_postorder(&p.blocks);
     // `None`: not reached yet (every register).
-    let mut out: Vec<Option<BTreeSet<Reg>>> = vec![None; p.blocks.len()];
+    let mut out: Vec<Option<u128>> = vec![None; p.blocks.len()];
     let mut changed = true;
     while changed {
         changed = false;
         for &b in order.iter().filter(|&&b| w[b]) {
-            let mut held: Option<BTreeSet<Reg>> = (b == e).then(|| BTreeSet::from([exec]));
+            let mut held: Option<u128> = (b == e).then_some(exec_bit);
             for &q in p.blocks[b].preds.iter().filter(|&&q| w[q]) {
-                if let Some(o) = &out[q] {
+                if let Some(o) = out[q] {
                     held = Some(match held {
-                        None => o.clone(),
-                        Some(h) => h.intersection(o).copied().collect(),
+                        None => o,
+                        Some(h) => h & o,
                     });
                 }
             }
@@ -1540,7 +1693,7 @@ fn exec_kept(p: &Program, w: &[bool], e: usize, x: usize) -> bool {
             for inst in &p.blocks[b].insts {
                 transfer(&mut held, inst);
             }
-            if out[b].as_ref() != Some(&held) {
+            if out[b] != Some(held) {
                 out[b] = Some(held);
                 changed = true;
             }
@@ -1550,7 +1703,7 @@ fn exec_kept(p: &Program, w: &[bool], e: usize, x: usize) -> bool {
         .preds
         .iter()
         .filter(|&&q| w[q])
-        .all(|&q| out[q].as_ref().is_some_and(|o| o.contains(&exec)))
+        .all(|&q| out[q].is_some_and(|o| (o & exec_bit) != 0))
 }
 
 /// Whether `inst` reads `r` only as the committed-status test reads a node pointer: a
@@ -1629,6 +1782,9 @@ struct Lanes<'a> {
     walk_of: Vec<Option<usize>>,
     /// Per site: its walk's blocks, by reverse-postorder index.
     walk_sets: Vec<Vec<bool>>,
+    /// Memo caches for `forget_walks` and header-less `forget_walk`.
+    forget_walks_cache: HashMap<Bool, Bool>,
+    forget_walk_cache: HashMap<(Bool, usize), Bool>,
 }
 
 impl<'a> Lanes<'a> {
@@ -1655,7 +1811,18 @@ impl<'a> Lanes<'a> {
                 }
             }
         }
-        let lowered = |b: &mut Bools, x: Bool| proven.iter().fold(x, |x, &v| b.compose(x, v, Bool::TRUE));
+        let mut lowered_cache: HashMap<Bool, Bool> = HashMap::new();
+        let mut lowered = |b: &mut Bools, x: Bool| -> Bool {
+            if proven.is_empty() || x == Bool::FALSE || x == Bool::TRUE {
+                return x;
+            }
+            if let Some(&y) = lowered_cache.get(&x) {
+                return y;
+            }
+            let y = proven.iter().fold(x, |x, &v| b.compose(x, v, Bool::TRUE));
+            lowered_cache.insert(x, y);
+            y
+        };
         let guards = st
             .guards
             .iter()
@@ -1742,11 +1909,15 @@ impl<'a> Lanes<'a> {
             own,
             walk_of: vec![None; n],
             walk_sets: Vec::new(),
+            forget_walks_cache: HashMap::new(),
+            forget_walk_cache: HashMap::new(),
         })
     }
 
     /// The sites' walks (each the blocks of one).
     fn set_walks(&mut self, walks: &[Vec<bool>]) {
+        self.forget_walks_cache.clear();
+        self.forget_walk_cache.clear();
         let reached = self.index.iter().filter(|&&i| i != usize::MAX).count();
         self.walk_sets = walks
             .iter()
@@ -1777,11 +1948,16 @@ impl<'a> Lanes<'a> {
 
     /// `c` with the atoms born in any walk forgotten.
     fn forget_walks(&mut self, c: Bool) -> Bool {
-        if c == Bool::FALSE || c == Bool::TRUE {
+        if c == Bool::FALSE || c == Bool::TRUE || self.walk_sets.is_empty() {
             return c;
         }
+        if let Some(&cached) = self.forget_walks_cache.get(&c) {
+            return cached;
+        }
         let walks = &self.walk_sets;
-        self.b.forget_where(c, &|i| walks.iter().any(|w| w.get(i).copied().unwrap_or(false)))
+        let out = self.b.forget_where(c, &|i| walks.iter().any(|w| w.get(i).copied().unwrap_or(false)));
+        self.forget_walks_cache.insert(c, out);
+        out
     }
 
     fn or(&mut self, a: Bool, c: Bool) -> Bool {
@@ -1824,6 +2000,15 @@ impl<'a> Lanes<'a> {
     fn forget_walk(&mut self, c: Bool, k: usize, headers: &[usize]) -> Bool {
         if c == Bool::FALSE || c == Bool::TRUE {
             return c;
+        }
+        if headers.is_empty() {
+            if let Some(&cached) = self.forget_walk_cache.get(&(c, k)) {
+                return cached;
+            }
+            let walk = &self.walk_sets[k];
+            let out = self.b.forget_where(c, &|i| walk.get(i).copied().unwrap_or(false));
+            self.forget_walk_cache.insert((c, k), out);
+            return out;
         }
         let (loops, walk) = (&self.loops, &self.walk_sets[k]);
         let inside = |h: &usize, i: usize| loops.get(h).is_some_and(|set| set.get(i).copied().unwrap_or(false));
@@ -1911,9 +2096,14 @@ impl<'a> Lanes<'a> {
         if c == Bool::FALSE {
             return false;
         }
-        let mut all = vec![(self.reach[blk], true), (c, true)];
-        all.extend(self.guards[blk][i].map(|g| (g, true)));
-        self.b.meet(&all)
+        let mut all = [(self.reach[blk], true), (c, true), (Bool::TRUE, true)];
+        let len = if let Some(g) = self.guards[blk][i] {
+            all[2] = (g, true);
+            3
+        } else {
+            2
+        };
+        self.b.meet(&all[..len])
     }
 
     /// The lanes in which what `inst` writes to `r` (block `blk`, index `i`) carries what
@@ -1922,26 +2112,49 @@ impl<'a> Lanes<'a> {
     /// a write that keeps part of the old value or adds into it ([`old_reads`]) carries the
     /// old value in every lane. Only lanes that reach the block hold what it writes.
     fn written(&mut self, of: &HashMap<Value, Bool>, inst: &Inst, blk: usize, i: usize, r: Reg, new: Bool) -> Bool {
-        let old = |s: &mut Self| match inst.read(r).and_then(|v| of.get(&v).map(|&c| (v, c))) {
-            Some((v, c)) => s.at_use(c, v, blk),
+        let reach = self.reach[blk];
+        if reach == Bool::FALSE {
+            return Bool::FALSE;
+        }
+        let old = match inst.read(r).and_then(|v| of.get(&v).copied().filter(|&c| c != Bool::FALSE).map(|c| (v, c))) {
+            Some((v, c)) => self.at_use(c, v, blk),
             None => Bool::FALSE,
         };
-        let c = match self.guards[blk][i] {
-            _ if old_reads(inst).contains(&r) => {
-                let old = old(self);
-                self.b.or(new, old)
-            }
-            Some(g) if matches!(r, Reg::V(_)) => {
-                let old = old(self);
-                let ran = self.b.and(g, new);
-                let ng = self.b.not(g);
-                let kept = self.b.and(ng, old);
-                self.b.or(ran, kept)
-            }
-            _ => new,
+        if old == new {
+            return if old == Bool::FALSE { Bool::FALSE } else { self.b.and(old, reach) };
+        }
+        let guard = match self.guards[blk][i] {
+            Some(g) if matches!(r, Reg::V(_)) => Some(g),
+            _ => None,
         };
-        let reach = self.reach[blk];
-        self.b.and(c, reach)
+        let c = if old == Bool::FALSE {
+            match guard {
+                Some(g) if !old_reads(inst).contains(&r) => self.b.and(g, new),
+                _ => new,
+            }
+        } else if guard.is_none() || old_reads(inst).contains(&r) {
+            self.b.or(new, old)
+        } else {
+            let g = guard.unwrap();
+            match (new, old) {
+                (Bool::FALSE, _) => {
+                    let ng = self.b.not(g);
+                    self.b.and(ng, old)
+                }
+                (Bool::TRUE, _) => self.b.or(g, old),
+                (_, Bool::TRUE) => {
+                    let ng = self.b.not(g);
+                    self.b.or(ng, new)
+                }
+                _ => {
+                    let ran = self.b.and(g, new);
+                    let ng = self.b.not(g);
+                    let kept = self.b.and(ng, old);
+                    self.b.or(ran, kept)
+                }
+            }
+        };
+        if c == Bool::FALSE { Bool::FALSE } else { self.b.and(c, reach) }
     }
 
     /// The lanes in which the registers `data` that `inst` (in block `blk`) reads carry what
@@ -2619,30 +2832,46 @@ fn memory_check(
     }
     // Each listed load's address from its own site: a root from its view (followed outside
     // the walks), a field from its site's (or pair's) pointers and the bases loaded through
-    // them.
+    // them. Memoize per seed group (view, canonical pair group, candidate site) so multi-load
+    // sites do not repeat identical full-program BDD fixpoints.
     let group = |k: usize| -> Vec<usize> { std::iter::once(k).chain(sites[k].pair).collect() };
+    let mut root_cache: HashMap<usize, HashSet<Value>> = HashMap::new();
+    let mut committed_cache: HashMap<usize, HashMap<Value, Bool>> = HashMap::new();
+    let mut candidate_cache: HashMap<usize, HashMap<Value, Bool>> = HashMap::new();
     for (&o, &(k, what, b, i)) in &at {
-        let (from, whose) = match what {
-            Listed::Root => (views[k].clone(), "view"),
+        let (derived, whose) = match what {
+            Listed::Root => {
+                let from = root_cache.entry(sites[k].view).or_insert_with(|| {
+                    let mut f = views[k].clone();
+                    while order.iter().filter(|&&blk| !inside(blk)).fold(false, |c, &blk| follow(&p.blocks[blk], &mut f) | c) {}
+                    f
+                });
+                (reads_any(p, &p.blocks[b].insts[i], from), "view")
+            }
             Listed::Committed(_) => {
-                let g = group(k);
-                let mut from: HashSet<Value> = g.iter().flat_map(|&s| committed[s].iter().copied()).collect();
-                from.extend(loaded(&|s, w| g.contains(&s) && w == Listed::Committed(Field::Base)));
-                (from, "committed pointers")
+                let key = sites[k].pair.map_or(k, |m| k.min(m));
+                let from = committed_cache.entry(key).or_insert_with(|| {
+                    let g = group(k);
+                    let mut seeds: HashSet<Value> = g.iter().flat_map(|&s| committed[s].iter().copied()).collect();
+                    seeds.extend(loaded(&|s, w| g.contains(&s) && w == Listed::Committed(Field::Base)));
+                    kept.derive(lanes, &seeds)
+                });
+                if lanes.b.overflowed() {
+                    return Err(TOO_LARGE.into());
+                }
+                (kept.reads(lanes, from, b, i), "committed pointers")
             }
             Listed::Candidate(_) => {
-                let mut from = candidate[k].clone();
-                from.extend(loaded(&|s, w| s == k && w == Listed::Candidate(Field::Base)));
-                (from, "candidate's pointers")
+                let from = candidate_cache.entry(k).or_insert_with(|| {
+                    let mut seeds = candidate[k].clone();
+                    seeds.extend(loaded(&|s, w| s == k && w == Listed::Candidate(Field::Base)));
+                    kept.derive(lanes, &seeds)
+                });
+                if lanes.b.overflowed() {
+                    return Err(TOO_LARGE.into());
+                }
+                (kept.reads(lanes, from, b, i), "candidate's pointers")
             }
-        };
-        let derived = if what == Listed::Root {
-            let mut from = from;
-            while order.iter().filter(|&&b| !inside(b)).fold(false, |c, &b| follow(&p.blocks[b], &mut from) | c) {}
-            reads_any(p, &p.blocks[b].insts[i], &from)
-        } else {
-            let from = kept.derive(lanes, &from);
-            kept.reads(lanes, &from, b, i)
         };
         if !derived {
             return Err(match what {
@@ -2794,84 +3023,121 @@ fn pointer_uses(
 /// through a vector write under a guard (the old value kept), and through the walks
 /// ([`Kept::through`]); not through any instruction that computes from it, each of which is
 /// a use. A use counts where some lane can run it with the value there.
+fn unknown_bits_check(
+    p: &Program,
+    kept: &Kept,
+    lanes: &mut Lanes,
+    insts: &[(usize, usize)],
+    unknown: u32,
+    seeds: &HashSet<(usize, usize)>,
+) -> Result<Option<(usize, bool, &'static str)>, String> {
+    // (each seeded load's own value holds the field where it runs; elsewhere its old value)
+    let mut holds: HashMap<Value, Bool> = HashMap::new();
+    let mut changed = true;
+    while changed && !lanes.b.overflowed() {
+        changed = false;
+        for &blk in &kept.order {
+            let block = &p.blocks[blk];
+            if kept.phis(blk) {
+                for ph in &block.phis {
+                    let c = lanes.phi(&holds, blk, ph);
+                    changed |= raise(lanes, &mut holds, ph.value, c);
+                }
+            }
+            for (k, inst) in block.insts.iter().enumerate().filter(|(k, _)| kept.inst(blk, *k)) {
+                let new = if seeds.contains(&(blk, k)) { Bool::TRUE } else { Bool::FALSE };
+                for &(r, w) in &inst.writes {
+                    let c = lanes.written(&holds, inst, blk, k, r, new);
+                    changed |= raise(lanes, &mut holds, w, c);
+                }
+            }
+        }
+        for (v, c) in kept.through(lanes, &holds) {
+            changed |= raise(lanes, &mut holds, v, c);
+        }
+    }
+    if lanes.b.overflowed() {
+        return Err(TOO_LARGE.into());
+    }
+    for &(blk, k) in insts {
+        let inst = &p.blocks[blk].insts[k];
+        let operands = reads_of(p, inst);
+        let mut read = Vec::new();
+        for (r, c) in lanes.used(&holds, inst, blk, &operands) {
+            if lanes.runs(blk, k, c) {
+                read.push(r);
+            }
+        }
+        for r in read {
+            let Fields::Valu(valu) = &inst.fields else {
+                return Ok(Some((inst.machine.offset, false, inst.name())));
+            };
+            let this = |op: &Operand| regs_of(op).first() == Some(&r);
+            let plain = valu.abs == 0 && valu.neg == 0 && valu.opsel == 0 && valu.sdwa.is_none() && valu.dpp.is_none();
+            let k = |n: usize| valu.src.get(n).and_then(constant);
+            let drops = plain
+                && match (inst.name(), &valu.src[..]) {
+                    ("v_and_b32", [a, c]) if this(a) => constant(c).is_some_and(|c| c & unknown == 0),
+                    ("v_and_b32", [c, a]) if this(a) => constant(c).is_some_and(|c| c & unknown == 0),
+                    ("v_lshrrev_b32", [_, a]) if this(a) => k(0).is_some_and(|s| s < 32 && unknown >> s == 0),
+                    ("v_bfe_u32", [a, _, _]) if this(a) => match (k(1), k(2)) {
+                        (Some(off), Some(width)) if off < 32 && width < 32 => (unknown >> off) & ((1u32 << width) - 1) == 0,
+                        _ => false,
+                    },
+                    _ => false,
+                };
+            if !drops {
+                return Ok(Some((inst.machine.offset, true, inst.name())));
+            }
+        }
+    }
+    Ok(None)
+}
+
 fn unknown_bits(
     p: &Program,
     kept: &Kept,
     lanes: &mut Lanes,
     at: &HashMap<usize, (usize, Listed, usize, usize)>,
 ) -> Result<(), String> {
-    let mut loads: Vec<(usize, Listed, usize, usize)> = at.iter().map(|(&o, &(_, what, b, i))| (o, what, b, i)).collect();
-    loads.sort_unstable_by_key(|l| l.0);
-    let insts: Vec<(usize, usize)> = kept.insts().map(|(b, i, _)| (b, i)).collect();
-    for (o, what, b, i) in loads {
+    // Propagation and `lanes.runs` both distribute over disjunction, so batch all
+    // field loads sharing an `unknown` mask into one fixpoint and only isolate
+    // per-load on the cold error path.
+    let mut by_mask: std::collections::BTreeMap<u32, Vec<(usize, Field, usize, usize)>> =
+        std::collections::BTreeMap::new();
+    for (&o, &(_, what, b, i)) in at {
         let Some(field) = what.field() else { continue };
         let unknown = field.unknown();
-        if unknown == 0 {
-            continue;
+        if unknown != 0 {
+            by_mask.entry(unknown).or_default().push((o, field, b, i));
         }
-        // (the load's own value holds the field where it runs; elsewhere its old value)
-        let mut holds: HashMap<Value, Bool> = HashMap::new();
-        let mut changed = true;
-        while changed && !lanes.b.overflowed() {
-            changed = false;
-            for &blk in &kept.order {
-                let block = &p.blocks[blk];
-                if kept.phis(blk) {
-                    for ph in &block.phis {
-                        let c = lanes.phi(&holds, blk, ph);
-                        changed |= raise(lanes, &mut holds, ph.value, c);
-                    }
-                }
-                for (k, inst) in block.insts.iter().enumerate().filter(|(k, _)| kept.inst(blk, *k)) {
-                    let new = if (blk, k) == (b, i) { Bool::TRUE } else { Bool::FALSE };
-                    for &(r, w) in &inst.writes {
-                        let c = lanes.written(&holds, inst, blk, k, r, new);
-                        changed |= raise(lanes, &mut holds, w, c);
-                    }
-                }
-            }
-            for (v, c) in kept.through(lanes, &holds) {
-                changed |= raise(lanes, &mut holds, v, c);
-            }
-        }
-        if lanes.b.overflowed() {
-            return Err(TOO_LARGE.into());
-        }
-        for &(blk, k) in &insts {
-            let inst = &p.blocks[blk].insts[k];
-            let operands = reads_of(p, inst);
-            let mut read = Vec::new();
-            for (r, c) in lanes.used(&holds, inst, blk, &operands) {
-                if lanes.runs(blk, k, c) {
-                    read.push(r);
+    }
+    let insts: Vec<(usize, usize)> = kept.insts().map(|(b, i, _)| (b, i)).collect();
+    for (unknown, mut group) in by_mask {
+        group.sort_unstable_by_key(|l| l.0);
+        let seeds: HashSet<(usize, usize)> = group.iter().map(|&(_, _, b, i)| (b, i)).collect();
+        if let Some((err_off, is_valu, err_name)) =
+            unknown_bits_check(p, kept, lanes, &insts, unknown, &seeds)?
+        {
+            for (o, field, b, i) in group {
+                let one = HashSet::from([(b, i)]);
+                if let Some((off, valu, name)) =
+                    unknown_bits_check(p, kept, lanes, &insts, unknown, &one)?
+                {
+                    return Err(if valu {
+                        format!(
+                            "the field load at {o:#x} ({field:?}): its use at {off:#x} ({name}) may keep bits the query does not give"
+                        )
+                    } else {
+                        format!("the field load at {o:#x} ({field:?}) is read at {off:#x} other than by an ALU instruction")
+                    });
                 }
             }
-            for r in read {
-                let Fields::Valu(valu) = &inst.fields else {
-                    return Err(format!("the field load at {o:#x} ({field:?}) is read at {:#x} other than by an ALU instruction", inst.machine.offset));
-                };
-                let this = |op: &Operand| regs_of(op).first() == Some(&r);
-                let plain = valu.abs == 0 && valu.neg == 0 && valu.opsel == 0 && valu.sdwa.is_none() && valu.dpp.is_none();
-                let k = |n: usize| valu.src.get(n).and_then(constant);
-                let drops = plain
-                    && match (inst.name(), &valu.src[..]) {
-                        ("v_and_b32", [a, c]) if this(a) => constant(c).is_some_and(|c| c & unknown == 0),
-                        ("v_and_b32", [c, a]) if this(a) => constant(c).is_some_and(|c| c & unknown == 0),
-                        ("v_lshrrev_b32", [_, a]) if this(a) => k(0).is_some_and(|s| s < 32 && unknown >> s == 0),
-                        ("v_bfe_u32", [a, _, _]) if this(a) => match (k(1), k(2)) {
-                            (Some(off), Some(width)) if off < 32 && width < 32 => (unknown >> off) & ((1u32 << width) - 1) == 0,
-                            _ => false,
-                        },
-                        _ => false,
-                    };
-                if !drops {
-                    return Err(format!(
-                        "the field load at {o:#x} ({field:?}): its use at {:#x} ({}) may keep bits the query does not give",
-                        inst.machine.offset,
-                        inst.name()
-                    ));
-                }
-            }
+            return Err(if is_valu {
+                format!("a field load's use at {err_off:#x} ({err_name}) may keep bits the query does not give")
+            } else {
+                format!("a field load is read at {err_off:#x} other than by an ALU instruction")
+            });
         }
     }
     Ok(())
@@ -3084,7 +3350,7 @@ pub fn substituted(c: &crate::Container, native: &crate::NativeProgram, p: &Prog
             None
         }
         Ok(plan) => match apply(&plan, p) {
-            Ok(q) if !loops_kept(native, p, &q) => {
+            Ok(q) if !loops_kept(native, plan.proven_compare_offsets.as_ref(), &q) => {
                 note(hash, "translated with its walks: a per-lane resource loop proven on the program is not proven with the queries");
                 None
             }
@@ -3116,15 +3382,17 @@ pub fn substituted(c: &crate::Container, native: &crate::NativeProgram, p: &Prog
 /// which is the program the lowering emits. Copies of a block share their instructions'
 /// offsets and need not be proven alike, so every instruction of `q` at the offset of a
 /// compare proven on `p` must be proven on `q`.
-fn loops_kept(native: &crate::NativeProgram, p: &Program, q: &Program) -> bool {
-    let proven = |p: &Program| -> Option<BTreeSet<(usize, usize)>> {
-        let st = crate::structure::structure(p).ok()?;
-        let res = crate::resource::track(p, &native.layout, native.stage, Some(&st)).ok()?;
+fn loops_kept(native: &crate::NativeProgram, offsets: Option<&BTreeSet<usize>>, q: &Program) -> bool {
+    let Some(offsets) = offsets else { return true };
+    if offsets.is_empty() {
+        return true;
+    }
+    let after: Option<BTreeSet<(usize, usize)>> = (|| {
+        let st = crate::structure::structure(q).ok()?;
+        let res = crate::resource::track(q, &native.layout, native.stage, Some(&st)).ok()?;
         Some(res.waterfall.compares.iter().copied().collect())
-    };
-    let Some(before) = proven(p) else { return true };
-    let offsets: BTreeSet<usize> = before.iter().map(|&(b, i)| p.blocks[b].insts[i].machine.offset).collect();
-    let Some(after) = proven(q) else { return offsets.is_empty() };
+    })();
+    let Some(after) = after else { return false };
     q.blocks.iter().enumerate().all(|(b, block)| {
         block
             .insts

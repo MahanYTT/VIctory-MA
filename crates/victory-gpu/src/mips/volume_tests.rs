@@ -157,7 +157,7 @@ fn refused_growth_cannot_supply_a_retained_level_to_the_next_growth() {
         // The store can still answer a drop back to the complete texture.
         let drop = level_delta(&r, 2);
         assert_eq!(drop, (2, 2));
-        open_change(&mut store, &mut r, 2, drop);
+        open_change(&mut store, &mut r, 2, drop, None);
         assert!(r.changes[0].found);
         assert_eq!(store.by_name[&BASE].users, 2);
         r.changes[0].issued = true;

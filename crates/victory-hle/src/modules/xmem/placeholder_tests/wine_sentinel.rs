@@ -172,10 +172,10 @@ fn exercise_remapping() {
     assert_eq!(count, PAGES);
     let pages = &fixture.pages;
     {
-        // Only a whole SEC_COMMIT allocation starts with every bit set.
+        // Only a whole SEC_COMMIT allocation starts with an empty (all-committed) bitmap.
         let table = physical();
-        let section = &table.pages[&pages[0]].section;
-        assert!(!section.4 && section.1[0].load(Acquire) == u64::MAX, "wrong section path");
+        let section = &table.slabs.range(..=pages[0]).next_back().unwrap().1.section;
+        assert!(!section.4 && section.1.is_empty(), "wrong section path");
     }
     let last = base + (PAGES - 1) * PAGE;
     let check_view = |n| assert_eq!(physical().views.get(&base).map(|v| v.0), Some(n * PAGE));

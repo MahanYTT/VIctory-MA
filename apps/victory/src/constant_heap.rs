@@ -160,6 +160,7 @@ fn near_jmp(from: usize, to: usize) -> Option<[u8; 5]> {
 struct Chunk {
     at: usize,
     units: usize,
+    free_units: usize,
     free: Vec<u64>,
     /// Next-fit cursor matching the title's allocator scan.
     next: usize,
@@ -172,44 +173,104 @@ impl Chunk {
         if let (Some(last), rest @ 1..) = (free.last_mut(), units % 64) {
             *last = (1u64 << rest) - 1;
         }
-        Self { at, units, free, next: 0 }
+        Self { at, units, free_units: units, free, next: 0 }
     }
 
-    #[inline]
-    fn is_free(&self, unit: usize) -> bool {
-        (self.free[unit / 64] >> (unit % 64)) & 1 != 0
-    }
-
-    /// First contiguous run of `need` free units in `[from, to)`.
+    /// First contiguous run of `need` free units in `[from, to)` using word-level bit scans.
     fn run(&self, need: usize, from: usize, to: usize) -> Option<usize> {
-        let (mut start, mut unit) = (from, from);
+        if need == 0 || need > self.free_units || to <= from {
+            return None;
+        }
+        let (mut wi, mut bit) = (from / 64, from % 64);
+        let mut run_start = 0usize;
+        let mut run_len = 0usize;
+        let mut unit = from;
         while unit < to {
-            if unit.is_multiple_of(64) && unit == start && self.free[unit / 64] == 0 {
-                unit += 64;
-                start = unit;
-            } else if self.is_free(unit) {
-                unit += 1;
-                if unit - start == need {
-                    return Some(start);
-                }
-            } else {
-                unit += 1;
-                start = unit;
+            let mut word = self.free[wi] >> bit;
+            let avail = (64 - bit).min(to - unit);
+            if avail < 64 {
+                word &= (1u64 << avail) - 1;
             }
+            if word == 0 {
+                run_len = 0;
+                unit += avail;
+                wi += 1;
+                bit = 0;
+                continue;
+            }
+            if avail == 64 && word == u64::MAX {
+                if run_len == 0 {
+                    run_start = unit;
+                }
+                run_len += 64;
+                if run_len >= need {
+                    return Some(run_start);
+                }
+                unit += 64;
+                wi += 1;
+                bit = 0;
+                continue;
+            }
+            let mut off = 0usize;
+            while off < avail {
+                let shifted = word >> off;
+                let zeros = shifted.trailing_zeros() as usize;
+                if zeros != 0 {
+                    run_len = 0;
+                    off += zeros;
+                    continue;
+                }
+                let ones = shifted.trailing_ones() as usize;
+                if run_len == 0 {
+                    run_start = unit + off;
+                }
+                run_len += ones;
+                if run_len >= need {
+                    return Some(run_start);
+                }
+                off += ones;
+            }
+            unit += avail;
+            wi += 1;
+            bit = 0;
         }
         None
     }
 
+    fn set_range(&mut self, first: usize, end: usize, set_free: bool) -> usize {
+        let mut flipped = 0usize;
+        let mut unit = first;
+        while unit < end {
+            let wi = unit / 64;
+            let bit = unit % 64;
+            let count = (64 - bit).min(end - unit);
+            let mask = if count == 64 { u64::MAX } else { ((1u64 << count) - 1) << bit };
+            let prev = self.free[wi];
+            if set_free {
+                flipped += (!prev & mask).count_ones() as usize;
+                self.free[wi] = prev | mask;
+            } else {
+                flipped += (prev & mask).count_ones() as usize;
+                self.free[wi] = prev & !mask;
+            }
+            unit += count;
+        }
+        if set_free {
+            self.free_units += flipped;
+        } else {
+            self.free_units -= flipped;
+        }
+        flipped
+    }
+
     fn give(&mut self, need: usize) -> Option<usize> {
-        if need == 0 || need > self.units {
+        if need == 0 || need > self.free_units {
             return None;
         }
         let first = self
             .run(need, self.next, self.units)
             .or_else(|| self.run(need, 0, self.units.min(self.next.saturating_add(need))))?;
-        for unit in first..first + need {
-            self.free[unit / 64] &= !(1u64 << (unit % 64));
-        }
+        self.set_range(first, first + need, false);
         self.next = first + need;
         Some(self.at + first * UNIT)
     }
@@ -228,21 +289,17 @@ impl Chunk {
         if first >= self.units {
             return 0;
         }
-        let end = first.saturating_add(units).min(self.units);
-        let mut were_used = 0;
-        for unit in first..end {
-            were_used += usize::from(!self.is_free(unit));
-            self.free[unit / 64] |= 1u64 << (unit % 64);
-        }
-        were_used
+        self.set_range(first, first.saturating_add(units).min(self.units), true)
     }
 }
 
 /// Demand-grown overflow allocator backing exhausted constant-heap requests.
 #[derive(Debug, Default)]
 struct Overflow {
+    /// Kept sorted by `Chunk::at` for `O(log n)` `take_back` lookups.
     chunks: Vec<Chunk>,
     used: usize,
+    held: usize,
 }
 
 impl Overflow {
@@ -257,9 +314,11 @@ impl Overflow {
             None => {
                 let (at, bytes) = more()?;
                 let mut chunk = Chunk::new(at, bytes);
-                let at = chunk.give(units)?;
-                self.chunks.push(chunk);
-                at
+                let out = chunk.give(units)?;
+                self.held = self.held.saturating_add(chunk.units * UNIT);
+                let pos = self.chunks.partition_point(|c| c.at < chunk.at);
+                self.chunks.insert(pos, chunk);
+                out
             }
         };
         self.used = self.used.saturating_add(units * UNIT);
@@ -268,7 +327,12 @@ impl Overflow {
 
     /// Returns `units` at `at` to the owning chunk; returns `false` for foreign addresses.
     fn take_back(&mut self, at: usize, units: usize) -> bool {
-        let Some(chunk) = self.chunks.iter_mut().find(|chunk| chunk.holds(at)) else {
+        let idx = self.chunks.partition_point(|chunk| chunk.at <= at);
+        let Some(chunk) = idx
+            .checked_sub(1)
+            .and_then(|i| self.chunks.get_mut(i))
+            .filter(|chunk| chunk.holds(at))
+        else {
             return false;
         };
         let freed = chunk.take_back(at, units) * UNIT;
@@ -277,12 +341,12 @@ impl Overflow {
     }
 
     fn held(&self) -> usize {
-        self.chunks.iter().map(|chunk| chunk.units * UNIT).sum()
+        self.held
     }
 }
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
-static OVERFLOW: Mutex<Overflow> = Mutex::new(Overflow { chunks: Vec::new(), used: 0 });
+static OVERFLOW: Mutex<Overflow> = Mutex::new(Overflow { chunks: Vec::new(), used: 0, held: 0 });
 static OVERFLOW_HELD: AtomicU64 = AtomicU64::new(0);
 static OVERFLOW_USED: AtomicU64 = AtomicU64::new(0);
 static OVERFLOW_MOST: AtomicU64 = AtomicU64::new(0);

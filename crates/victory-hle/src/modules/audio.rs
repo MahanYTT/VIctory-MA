@@ -106,7 +106,7 @@ impl Drop for Input {
     fn drop(&mut self) {
         let mut inputs = lock(&self.block.inputs);
         // Two decoders can hold identical ranges. Remove just one pin.
-        let index = inputs.iter().position(|r| *r == self.range).unwrap();
+        let index = inputs.iter().rposition(|r| *r == self.range).unwrap();
         inputs.swap_remove(index);
     }
 }
@@ -114,8 +114,8 @@ impl Drop for Input {
 struct Heap {
     /// By host address.
     blocks: BTreeMap<usize, Arc<Block>>,
-    /// Host address by device address.
-    by_apu: BTreeMap<u32, usize>,
+    /// Block by device address (avoids a second `BTreeMap` lookup in `lookup`).
+    by_apu: BTreeMap<u32, Arc<Block>>,
     /// Free device address ranges, start to end, merged with neighbours.
     free: BTreeMap<u32, u32>,
     /// Set by `ApuCreateHeap` or the first allocation: the heap exists.
@@ -137,9 +137,8 @@ const APU_BASE: u32 = 0x0001_0000;
 
 impl Heap {
     fn lookup(&self, apu: u32, len: usize) -> Option<(&Arc<Block>, usize)> {
-        let (&start, &host) = self.by_apu.range(..=apu).next_back()?;
+        let (&start, block) = self.by_apu.range(..=apu).next_back()?;
         let offset = (apu - start) as usize;
-        let block = &self.blocks[&host];
         heap_range_fits(block.size, offset, len).then_some((block, offset))
     }
 
@@ -230,8 +229,8 @@ fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
         layout,
         inputs: Mutex::new(Vec::new()),
     });
+    heap.by_apu.insert(apu, Arc::clone(&block));
     heap.blocks.insert(block.host, block);
-    heap.by_apu.insert(apu, ptr as usize);
     drop(heap);
     // The big ones are named in the log: they are the title's audio memory
     // given out of our allocator, which the memory line counts as ours.
@@ -773,6 +772,11 @@ fn xma() -> RwLockReadGuard<'static, Xma> {
     XMA.read().unwrap_or_else(|e| e.into_inner())
 }
 
+#[inline]
+fn field_of(word: u32, shift: u32, bits: u32) -> u32 {
+    (word >> shift) & ((1 << bits) - 1)
+}
+
 /// A context's words in title memory.
 #[derive(Clone, Copy)]
 struct Context(*mut u32);
@@ -785,18 +789,22 @@ impl Context {
     }
 
     fn field(self, word: usize, shift: u32, bits: u32) -> u32 {
-        (self.get(word) >> shift) & ((1 << bits) - 1)
+        field_of(self.get(word), shift, bits)
     }
 
-    fn set_field(self, word: usize, shift: u32, bits: u32, value: u32) {
-        let mask = ((1u32 << bits) - 1) << shift;
+    fn update_fields(self, word: usize, clear_mask: u32, value: u32) {
         // The title can refill an input while the decoder publishes a write
         // cursor in the same word. Preserve fields changed since our load.
         // SAFETY: same aligned context word as in get.
         let cell = unsafe { AtomicU32::from_ptr(self.0.add(word)) };
         let _ = cell.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
-            Some((old & !mask) | ((value << shift) & mask))
+            Some((old & !clear_mask) | (value & clear_mask))
         });
+    }
+
+    fn set_field(self, word: usize, shift: u32, bits: u32, value: u32) {
+        let mask = ((1u32 << bits) - 1) << shift;
+        self.update_fields(word, mask, value << shift);
     }
 
     fn channels(self) -> usize {
@@ -902,18 +910,18 @@ impl Xma {
         // this read block.
         let slot = &self.slots[index as usize];
         let mut taken = lock_for_command(&slot.ring);
-        let size = context.field(0, 22, 5).max(1);
+        let raw_size = context.field(0, 22, 5);
+        let size = raw_size.max(1);
         let read = advance_block(context.field(9, 0, 5), blocks, size);
         context.set_field(9, 0, 5, read);
         if blocks > 0 {
             context.set_field(1, 31, 1, 1);
             if tuning().lead_ms != 0
+                && raw_size != 0
                 && let Ok(mut voice) = slot.voice.try_lock()
                 && let Some(voice) = &mut *voice
             {
-                while let Some(write) = fill_block(context, voice, Writer::Mixer) {
-                    publish(context, write);
-                }
+                fill_and_publish_mixer_blocks(context, voice, read, raw_size);
             }
         }
         taken.blocks += blocks as usize;
@@ -922,7 +930,9 @@ impl Xma {
         #[cfg(feature = "diagnostics")]
         count::record_read(context, blocks, read);
         drop(taken);
-        wake_decoder_slot(index);
+        if blocks > 0 {
+            wake_decoder_slot(index);
+        }
     }
 
     /// Fills this worker's contexts one block at a time. Each context
@@ -1061,6 +1071,96 @@ enum Writer {
     Notification,
 }
 
+/// Copies all ready blocks for the mixer in one heap/pin lock acquisition.
+/// Caller holds `slot.ring` and `slot.voice`, and already set `read` and `writable = 1`.
+fn fill_and_publish_mixer_blocks(context: Context, voice: &mut Voice, read: u32, size: u32) {
+    if size == 0
+        || voice.pcm.is_empty()
+        || (voice.pcm.len() < SAMPLES_PER_BLOCK && !voice.ended)
+    {
+        return;
+    }
+    let mut write = context.field(0, 27, 5) % size;
+    let ring_apu = context.get(7);
+    let (front, back) = voice.pcm.as_slices();
+    let total = front.len() + back.len();
+    let Ok(heap) = HEAP.try_read() else {
+        return;
+    };
+    let Some((copied, next_write, blocks, filled)) =
+        heap.with_writable(ring_apu, size as usize * BLOCK_BYTES, Writer::Mixer, |ring| {
+            let mut off = 0usize;
+            let mut blocks = 0u32;
+            let mut filled = false;
+            while total - off >= SAMPLES_PER_BLOCK || (voice.ended && off < total) {
+                let count = (total - off).min(SAMPLES_PER_BLOCK);
+                let f_start = off.min(front.len());
+                let f_take = (front.len() - f_start).min(count);
+                let b_start = off.saturating_sub(front.len());
+                let b_take = count - f_take;
+                let f = &front[f_start..f_start + f_take];
+                let b = &back[b_start..b_start + b_take];
+                // SAFETY: `write < size`, full ring is mapped and protected from
+                // pins/writes, and `f.len() + b.len() == count <= SAMPLES_PER_BLOCK`.
+                unsafe {
+                    let dst = ring.add(write as usize * BLOCK_BYTES);
+                    #[cfg(target_endian = "little")]
+                    {
+                        if !f.is_empty() {
+                            std::ptr::copy_nonoverlapping(
+                                f.as_ptr().cast::<u8>(),
+                                dst,
+                                size_of_val(f),
+                            );
+                        }
+                        if !b.is_empty() {
+                            std::ptr::copy_nonoverlapping(
+                                b.as_ptr().cast::<u8>(),
+                                dst.add(size_of_val(f)),
+                                size_of_val(b),
+                            );
+                        }
+                    }
+                    #[cfg(target_endian = "big")]
+                    for (i, &sample) in f.iter().chain(b).enumerate() {
+                        dst.add(i * 2).cast::<i16>().write_unaligned(sample.to_le());
+                    }
+                    if count < SAMPLES_PER_BLOCK {
+                        dst.add(count * 2).write_bytes(0, BLOCK_BYTES - count * 2);
+                    }
+                }
+                off += count;
+                write = advance_block(write, 1, size);
+                blocks += 1;
+                if write == read {
+                    filled = true;
+                    break;
+                }
+            }
+            (off, write, blocks, filled)
+        })
+    else {
+        return;
+    };
+    drop(heap);
+    if blocks == 0 {
+        return;
+    }
+    if cfg!(any(test, feature = "diagnostics")) || tracing::enabled!(tracing::Level::DEBUG) {
+        let f_end = copied.min(front.len());
+        let b_end = copied.saturating_sub(front.len());
+        for &sample in front[..f_end].iter().chain(&back[..b_end]) {
+            voice.trace.peak = voice.trace.peak.max(sample.saturating_abs());
+        }
+    }
+    voice.pcm.drain(..copied);
+    voice.trace.produced += blocks as usize * SAMPLES_PER_BLOCK / context.channels();
+    context.set_field(0, 27, 5, next_write);
+    if filled {
+        context.set_field(1, 31, 1, 0);
+    }
+}
+
 /// Copies a block from decoded PCM, or pads the tail only after input ends.
 /// The caller holds the voice lock.
 fn fill_block(context: Context, voice: &mut Voice, writer: Writer) -> Option<u32> {
@@ -1180,23 +1280,29 @@ fn input_ready(context: Context, voice: &mut Voice, tuning: &Tuning, valid: u32)
 
 /// Decodes the next frame into the voice's PCM queue.
 fn decode(context: Context, voice: &mut Voice, tuning: &Tuning) -> bool {
-    let valid = context.field(0, 20, 2);
+    let w0 = context.get(0);
+    let valid = field_of(w0, 20, 2);
     if !input_ready(context, voice, tuning, valid) {
         return false;
     }
-    let channels = context.channels();
-    let mut current = context.field(4, 31, 1);
-    if valid & (1 << current) == 0 {
+    let w1 = context.get(1);
+    let channels = 1 + field_of(w1, 29, 1) as usize;
+    let sample_rate = SAMPLE_RATES[field_of(w1, 27, 2) as usize];
+    let w4 = context.get(4);
+    let mut current = field_of(w4, 31, 1);
+    let mut at = if valid & (1 << current) == 0 {
         current = 1 - current;
         voice.frame_cursor = xma::PacketCursor::default();
         context.set_field(4, 31, 1, current);
         context.set_field(2, 0, 26, 0);
-    }
-    let (address, packets) = match current {
-        0 => (context.get(5), context.field(0, 0, 12)),
-        _ => (context.get(6), context.field(1, 0, 12)),
+        0usize
+    } else {
+        context.field(2, 0, 26) as usize
     };
-    let mut at = context.field(2, 0, 26) as usize;
+    let (address, packets) = match current {
+        0 => (context.get(5), field_of(w0, 0, 12)),
+        _ => (context.get(6), field_of(w1, 0, 12)),
+    };
     let frame = {
         // SAFETY: current was selected from the valid inputs above. The
         // decoder releases it only after copying the frame to private scratch.
@@ -1217,7 +1323,7 @@ fn decode(context: Context, voice: &mut Voice, tuning: &Tuning) -> bool {
         context.set_field(2, 0, 26, 0);
         return true;
     };
-    let decoder = voice.decoder.get_or_insert_with(|| xma::Decoder::new(channels, context.sample_rate()));
+    let decoder = voice.decoder.get_or_insert_with(|| xma::Decoder::new(channels, sample_rate));
     let pcm = &mut voice.frame;
     pcm.clear();
     voice.trace.frames += 1;
@@ -1234,20 +1340,23 @@ fn decode(context: Context, voice: &mut Voice, tuning: &Tuning) -> bool {
         }
     }
     let mut next = frame.next.unwrap_or(0);
-    let loops = context.field(0, 12, 8);
-    let loop_end = context.field(4, 0, 26) as usize;
+    let loops = field_of(w0, 12, 8);
+    let loop_end = field_of(w4, 0, 26) as usize;
     let ends_loop = loop_end != 0
         && (frame.start == loop_end
             || (frame.start < loop_end && frame.next.is_none_or(|n| loop_end < n)));
     // The loop start's skip belongs to the next frame: this frame's own skip is used first.
     let mut next_skip = None;
+    let mut clear_w0 = 0u32;
+    let mut set_w0 = 0u32;
     if loops > 0 && ends_loop {
-        let keep = (context.field(1, 12, 2) as usize + 1) * xma::SUBFRAME_SAMPLES * channels;
+        let keep = (field_of(w1, 12, 2) as usize + 1) * xma::SUBFRAME_SAMPLES * channels;
         pcm.truncate(keep);
         next = context.field(3, 0, 26) as usize;
-        next_skip = Some(context.field(1, 17, 3) as usize * xma::SUBFRAME_SAMPLES);
+        next_skip = Some(field_of(w1, 17, 3) as usize * xma::SUBFRAME_SAMPLES);
         if loops != 255 {
-            context.set_field(0, 12, 8, loops - 1);
+            clear_w0 |= 0xFF << 12;
+            set_w0 |= (loops - 1) << 12;
         }
     }
     let skip = (voice.skip * channels).min(pcm.len());
@@ -1258,7 +1367,10 @@ fn decode(context: Context, voice: &mut Voice, tuning: &Tuning) -> bool {
         voice.frame_cursor = xma::PacketCursor::default();
     }
     if next == 0 {
-        context.set_field(0, 20 + current, 1, 0);
+        clear_w0 |= 1 << (20 + current);
+    }
+    if clear_w0 != 0 {
+        context.update_fields(0, clear_w0, set_w0);
     }
     context.set_field(2, 0, 26, next as u32);
     true
@@ -1471,10 +1583,12 @@ extern "system" fn submit(
     data: *const c_void,
     notification: u32,
 ) -> HRESULT {
-    static SEEN: Mutex<u64> = Mutex::new(0);
-    if command < 64 && *lock(&SEEN) & 1 << command == 0 {
-        *lock(&SEEN) |= 1 << command;
-        tracing::debug!(command, "audio coprocessor: first command of this kind");
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    if command < 64 {
+        let bit = 1u64 << command;
+        if SEEN.load(Ordering::Relaxed) & bit == 0 && SEEN.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+            tracing::debug!(command, "audio coprocessor: first command of this kind");
+        }
     }
     let word = |at: usize| -> Option<u32> {
         // SAFETY: the command's data starts with these u32 fields.

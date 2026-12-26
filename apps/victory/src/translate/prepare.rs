@@ -118,7 +118,16 @@ impl Queue {
             if q.closed {
                 anyhow::bail!("shader worker exited during discovery");
             }
-            if q.bytes == 0 || size == 0 || size <= limit().saturating_sub(q.bytes) {
+            if q.bytes == 0 || size == 0 {
+                break;
+            }
+            drop(q);
+            let cap = limit();
+            q = lock(&self.state);
+            if q.closed {
+                anyhow::bail!("shader worker exited during discovery");
+            }
+            if q.bytes == 0 || size == 0 || size <= cap.saturating_sub(q.bytes) {
                 break;
             }
             let now = Instant::now();
@@ -153,8 +162,16 @@ impl Queue {
                 q = self.ready.wait(q).unwrap_or_else(|e| e.into_inner());
                 continue;
             }
+            drop(q);
             let (slots, reason) = budget();
             let limit = reason.map(|why| (why, slots));
+            q = lock(&self.state);
+            if q.waiting.is_empty() {
+                if q.closed {
+                    return None;
+                }
+                continue;
+            }
             if q.limit != limit {
                 q.limit = limit;
                 self.limit_changed.notify_one();
@@ -293,21 +310,61 @@ impl Stats {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn report_completion(&mut self, emit: impl FnOnce(String)) {
-        if self.done.is_multiple_of(64) || self.total == Some(self.done) {
-            self.report(emit);
+        if let Some((_, line)) = self.take_completion_report() {
+            emit(line);
         }
     }
 
     // The total is exact only at EOF. Serialize progress with completions so
     // delayed workers cannot move the launcher's counter backwards.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn report(&mut self, emit: impl FnOnce(String)) {
-        if let Some(total) = self.total
-            && self.last_reported != Some(self.done)
-        {
-            emit(format!("PROGRESS {}/{total}", self.done));
-            self.last_reported = Some(self.done);
+        if let Some((_, line)) = self.take_report() {
+            emit(line);
         }
+    }
+
+    fn take_completion_report(&mut self) -> Option<(usize, String)> {
+        (self.done.is_multiple_of(64) || self.total == Some(self.done))
+            .then(|| self.take_report())
+            .flatten()
+    }
+
+    fn take_report(&mut self) -> Option<(usize, String)> {
+        let total = self.total?;
+        if self.last_reported == Some(self.done) {
+            return None;
+        }
+        self.last_reported = Some(self.done);
+        Some((self.done, format!("PROGRESS {}/{total}", self.done)))
+    }
+}
+
+#[derive(Default)]
+struct Blake3BuildHasher;
+struct Blake3IdHasher(u64);
+
+impl std::hash::BuildHasher for Blake3BuildHasher {
+    type Hasher = Blake3IdHasher;
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        Blake3IdHasher(0)
+    }
+}
+
+impl std::hash::Hasher for Blake3IdHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut buf = [0u8; 8];
+        let n = bytes.len().min(8);
+        buf[..n].copy_from_slice(&bytes[..n]);
+        self.0 = u64::from_ne_bytes(buf);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
     }
 }
 
@@ -365,7 +422,7 @@ fn scan_with_interval(
     mut report: impl FnMut(usize, usize),
 ) -> Result<(usize, Duration)> {
     let mut hashing = Duration::ZERO;
-    let mut seen = HashSet::new();
+    let mut seen: HashSet<blake3::Hash, Blake3BuildHasher> = HashSet::with_hasher(Blake3BuildHasher);
     let mut last = Instant::now();
     for (i, entry) in super::input_files(paths).enumerate() {
         let files = i + 1;
@@ -464,9 +521,28 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     // an excessive --jobs value by the number of containers in advance.
     let amd = emit::host_is_amd();
     let threads = worker_threads(jobs, logical, pipelines, amd, |n| n).min(logical.max(24));
-    let slots = || victory_gpu::pipeline::compile_budget(threads);
+    let budget_cache: Mutex<Option<(Instant, (usize, Option<MemoryLimit>))>> = Mutex::new(None);
+    let slots = || {
+        const TTL: Duration = Duration::from_millis(50);
+        if let Some((at, cached)) = *lock(&budget_cache)
+            && at.elapsed() < TTL
+        {
+            return cached;
+        }
+        let fresh = victory_gpu::pipeline::compile_budget(threads);
+        *lock(&budget_cache) = Some((Instant::now(), fresh));
+        fresh
+    };
     let queue = Queue::default();
     let stats = Mutex::new(Stats::default());
+    let progress_tx = Mutex::new(0usize);
+    let emit_progress = |done: usize, line: String| {
+        let mut last = lock(&progress_tx);
+        if done >= *last {
+            *last = done;
+            print_status(line);
+        }
+    };
     // A failed stub pair does not identify a failing gameplay pipeline.
     // Keep a small sample of actual check errors, even on software devices
     // that bypass the native compiler guard.
@@ -483,7 +559,11 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     let ((total, hashing), discovery) = std::thread::scope(|scope| -> Result<_> {
         let _producer = Close(&queue);
         std::thread::Builder::new().name("victory-prepare-limits".into()).spawn_scoped(scope, || {
-            queue.report_status(PROGRESS_INTERVAL, print_status, || lock(&stats).report(print_status));
+            queue.report_status(PROGRESS_INTERVAL, print_status, || {
+                if let Some((done, line)) = lock(&stats).take_report() {
+                    emit_progress(done, line);
+                }
+            });
         })?;
         super::spawn_workers(scope, threads, || {
             let _worker = Close(&queue);
@@ -524,11 +604,16 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
                 }
                 drop(bytes);
                 queue.finish(size);
-                let mut s = lock(&stats);
-                s.record(shader.as_ref().err().map(|why| (why.as_str(), hash)), check);
-                s.shader_time += shader_time;
-                s.pipeline_time += pipeline_time;
-                s.report_completion(print_status);
+                let report = {
+                    let mut s = lock(&stats);
+                    s.record(shader.as_ref().err().map(|why| (why.as_str(), hash)), check);
+                    s.shader_time += shader_time;
+                    s.pipeline_time += pipeline_time;
+                    s.take_completion_report()
+                };
+                if let Some((done, line)) = report {
+                    emit_progress(done, line);
+                }
             }
         })?;
         let mut reporter = ScanReporter::new(print_status);
@@ -542,9 +627,14 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
             },
             |files, unique| reporter.report(files, unique, lock(&stats).done),
         )?;
-        let mut s = lock(&stats);
-        s.total = Some(counts.0);
-        s.report(print_status);
+        let report = {
+            let mut s = lock(&stats);
+            s.total = Some(counts.0);
+            s.take_report()
+        };
+        if let Some((done, line)) = report {
+            emit_progress(done, line);
+        }
         Ok((counts, start.elapsed().saturating_sub(blocked + history)))
     })?;
 

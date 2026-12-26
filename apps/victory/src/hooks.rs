@@ -5,14 +5,92 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
-static DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
-static FALLBACKS: AtomicU64 = AtomicU64::new(0);
-static FAST_HITS: AtomicU64 = AtomicU64::new(0);
-static SPIN_HITS: AtomicU64 = AtomicU64::new(0);
-static WAKE_HITS: AtomicU64 = AtomicU64::new(0);
-static TIMEOUT_HITS: AtomicU64 = AtomicU64::new(0);
-static TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+#[repr(align(64))]
+struct AlignedAtomic<T>(T);
+
+// Read-only after startup; isolated on its own cache line away from the
+// write-heavy hit counters to avoid cross-core false sharing on every wait.
+static FENCE_WAIT_ORIG: AlignedAtomic<AtomicUsize> = AlignedAtomic(AtomicUsize::new(0));
+static DEFAULT_COMPARE: AlignedAtomic<AtomicUsize> = AlignedAtomic(AtomicUsize::new(0));
+
+struct FenceCounters {
+    fallbacks: AlignedAtomic<AtomicU64>,
+    fast_hits: AlignedAtomic<AtomicU64>,
+    spin_hits: AlignedAtomic<AtomicU64>,
+    wake_hits: AlignedAtomic<AtomicU64>,
+    timeout_hits: AlignedAtomic<AtomicU64>,
+    timeouts: AlignedAtomic<AtomicU64>,
+}
+
+static FENCE_COUNTERS: FenceCounters = FenceCounters {
+    fallbacks: AlignedAtomic(AtomicU64::new(0)),
+    fast_hits: AlignedAtomic(AtomicU64::new(0)),
+    spin_hits: AlignedAtomic(AtomicU64::new(0)),
+    wake_hits: AlignedAtomic(AtomicU64::new(0)),
+    timeout_hits: AlignedAtomic(AtomicU64::new(0)),
+    timeouts: AlignedAtomic(AtomicU64::new(0)),
+};
+
+#[inline(always)]
+fn bump_fallback() {
+    thread_local! {
+        static LOCAL_FALLBACK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    let _ = LOCAL_FALLBACK.try_with(|c| {
+        let n = c.get().wrapping_add(1);
+        if n & 0x3F == 0 {
+            FENCE_COUNTERS.fallbacks.0.fetch_add(64, Ordering::Relaxed);
+        }
+        c.set(n);
+    });
+}
+
+#[inline(always)]
+fn bump_fast_hit() {
+    thread_local! {
+        static LOCAL_FAST: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    let _ = LOCAL_FAST.try_with(|c| {
+        let n = c.get().wrapping_add(1);
+        if n & 0xFF == 0 {
+            FENCE_COUNTERS.fast_hits.0.fetch_add(256, Ordering::Relaxed);
+        }
+        c.set(n);
+    });
+}
+
+#[inline(always)]
+fn bump_spin_hit() {
+    thread_local! {
+        static LOCAL_SPIN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    let _ = LOCAL_SPIN.try_with(|c| {
+        let n = c.get().wrapping_add(1);
+        if n & 0x3F == 0 {
+            FENCE_COUNTERS.spin_hits.0.fetch_add(64, Ordering::Relaxed);
+        }
+        c.set(n);
+    });
+}
+
+#[inline(always)]
+fn bump_wake_hit() -> Option<u64> {
+    thread_local! {
+        static LOCAL_WAKE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    LOCAL_WAKE
+        .try_with(|c| {
+            let n = c.get().wrapping_add(1);
+            c.set(n);
+            if n & 0x3F == 0 {
+                Some(FENCE_COUNTERS.wake_hits.0.fetch_add(64, Ordering::Relaxed) + 64)
+            } else {
+                None
+            }
+        })
+        .ok()
+        .flatten()
+}
 
 fn opt_fence_wait_enabled() -> bool {
     match std::env::var("VICTORY_OPT_FENCE_WAIT").ok().as_deref().map(str::trim) {
@@ -36,7 +114,7 @@ pub fn fence_wait(blake3_hex: &str, base: usize) {
         tracing::debug!("hook: fence wait is unavailable for this build");
         return;
     };
-    DEFAULT_COMPARE.store(base + hook.default_compare, Ordering::Relaxed);
+    DEFAULT_COMPARE.0.store(base + hook.default_compare, Ordering::Relaxed);
     let f = hook.wait;
     // SAFETY: this build's entry and signature are known, and the title
     // has not started yet.
@@ -46,7 +124,7 @@ pub fn fence_wait(blake3_hex: &str, base: usize) {
             f.entry,
             f.rip_relative,
             fence_wait_detour as *const () as usize,
-            &FENCE_WAIT_ORIG,
+            &FENCE_WAIT_ORIG.0,
         )
     } {
         Ok(()) => tracing::info!("hook: installed title fence wait (WaitOnAddress)"),
@@ -244,10 +322,10 @@ fn fence_reached(observed: u64, expected: u64) -> bool {
 
 extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *const FenceDesc, mode: u8) {
     let fallback = || {
-        FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        bump_fallback();
         type Original = extern "system" fn(*const c_void, u64, *const FenceDesc, u8);
         // SAFETY: the installed detour saved the original with this ABI.
-        let original: Original = unsafe { std::mem::transmute(FENCE_WAIT_ORIG.load(Ordering::Acquire)) };
+        let original: Original = unsafe { std::mem::transmute(FENCE_WAIT_ORIG.0.load(Ordering::Acquire)) };
         original(obj, expected, desc, mode);
     };
     if obj.is_null() || desc.is_null() {
@@ -255,7 +333,7 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
     }
     // SAFETY: the title passes a live descriptor for this call.
     let desc = unsafe { &*desc };
-    if desc.context != 0 || desc.compare != DEFAULT_COMPARE.load(Ordering::Relaxed) {
+    if desc.context != 0 || desc.compare != DEFAULT_COMPARE.0.load(Ordering::Relaxed) {
         return fallback();
     }
     type Address = extern "system" fn(*const c_void) -> u64;
@@ -275,20 +353,29 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
         return fallback();
     }
     if fence_reached(observed, expected) {
-        FAST_HITS.fetch_add(1, Ordering::Relaxed);
+        bump_fast_hit();
         return;
     }
-    for _ in 0..64 {
+    thread_local! {
+        // Conservative AIMD user-space spin cap `[64, 384]` catches near-ready
+        // fences (~5-15 us) without burning ~30-50 us on every multi-ms
+        // GPU-bound WaitOnAddress miss.
+        static FENCE_SPIN_CAP: std::cell::Cell<u32> = const { std::cell::Cell::new(128) };
+    }
+    let spin_cap = FENCE_SPIN_CAP.try_with(std::cell::Cell::get).unwrap_or(64);
+    for _ in 0..spin_cap {
         std::hint::spin_loop();
         observed = value.load(Ordering::Acquire);
         if observed == u64::MAX {
             return fallback();
         }
         if fence_reached(observed, expected) {
-            SPIN_HITS.fetch_add(1, Ordering::Relaxed);
+            let _ = FENCE_SPIN_CAP.try_with(|c| c.set((spin_cap + 16).min(384)));
+            bump_spin_hit();
             return;
         }
     }
+    let _ = FENCE_SPIN_CAP.try_with(|c| c.set((spin_cap / 2).max(64)));
     // One sample across wakes and retries, excluding spins and the original call.
     #[cfg(feature = "diagnostics")]
     let finish_wait = victory_gpu::fence::waits::start_title();
@@ -306,23 +393,38 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
         if fence_reached(observed, expected) {
             #[cfg(feature = "diagnostics")]
             finish_wait();
-            let hit = if woken { &WAKE_HITS } else { &TIMEOUT_HITS };
-            let hits = hit.fetch_add(1, Ordering::Relaxed) + 1;
-            if hits == 1 || (hits >= 64 && hits.is_power_of_two()) || hits % 4096 == 0 {
-                tracing::info!(
-                    fast_hits = FAST_HITS.load(Ordering::Relaxed),
-                    spin_hits = SPIN_HITS.load(Ordering::Relaxed),
-                    wake_hits = WAKE_HITS.load(Ordering::Relaxed),
-                    timeout_hits = TIMEOUT_HITS.load(Ordering::Relaxed),
-                    timeouts = TIMEOUTS.load(Ordering::Relaxed),
-                    fallbacks = FALLBACKS.load(Ordering::Relaxed),
-                    "hook: title fence wait counters"
-                );
+            if woken {
+                if let Some(hits) = bump_wake_hit()
+                    && (hits == 64 || hits % 16_384 == 0)
+                {
+                    tracing::info!(
+                        fast_hits = FENCE_COUNTERS.fast_hits.0.load(Ordering::Relaxed),
+                        spin_hits = FENCE_COUNTERS.spin_hits.0.load(Ordering::Relaxed),
+                        wake_hits = hits,
+                        timeout_hits = FENCE_COUNTERS.timeout_hits.0.load(Ordering::Relaxed),
+                        timeouts = FENCE_COUNTERS.timeouts.0.load(Ordering::Relaxed),
+                        fallbacks = FENCE_COUNTERS.fallbacks.0.load(Ordering::Relaxed),
+                        "hook: title fence wait counters"
+                    );
+                }
+            } else {
+                let hits = FENCE_COUNTERS.timeout_hits.0.fetch_add(1, Ordering::Relaxed) + 1;
+                if hits == 1 || (hits >= 64 && hits.is_power_of_two()) || hits % 4096 == 0 {
+                    tracing::info!(
+                        fast_hits = FENCE_COUNTERS.fast_hits.0.load(Ordering::Relaxed),
+                        spin_hits = FENCE_COUNTERS.spin_hits.0.load(Ordering::Relaxed),
+                        wake_hits = FENCE_COUNTERS.wake_hits.0.load(Ordering::Relaxed),
+                        timeout_hits = hits,
+                        timeouts = FENCE_COUNTERS.timeouts.0.load(Ordering::Relaxed),
+                        fallbacks = FENCE_COUNTERS.fallbacks.0.load(Ordering::Relaxed),
+                        "hook: title fence wait counters"
+                    );
+                }
             }
             return;
         }
         if !woken {
-            TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+            FENCE_COUNTERS.timeouts.0.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -853,24 +955,23 @@ fn pager_windows() -> victory_hle::streamed::Windows {
     victory_hle::streamed::Windows { cpu: read(0), size: read(1), gpu: read(2) }
 }
 
-/// The physical chunks of a resource map as the title lays it out: counts
-/// of virtual and physical chunks at +0 and +1, chunks of 24 bytes
+/// Iterates the physical chunks of a resource map as the title lays it out:
+/// counts of virtual and physical chunks at +0 and +1, chunks of 24 bytes
 /// `{source, destination, size}` from +16, the physical ones after the
-/// virtual ones; (destination, size) of each.
+/// virtual ones; calls `f(destination, size)` for each without heap allocation.
 ///
 /// # Safety
 /// `map` is a resource map the title passed to one of its functions, alive
 /// for the call.
-unsafe fn physical_chunks(map: *const u8) -> Vec<(usize, usize)> {
+#[inline]
+unsafe fn for_each_physical_chunk(map: *const u8, mut f: impl FnMut(usize, usize)) {
     // SAFETY: by the contract, the header and the chunks it counts.
     unsafe {
         let (virtuals, physicals) = (usize::from(map.read()), usize::from(map.add(1).read()));
-        (virtuals..virtuals + physicals)
-            .map(|i| {
-                let chunk = map.add(16 + 24 * i).cast::<u64>();
-                (chunk.add(1).read_unaligned() as usize, chunk.add(2).read_unaligned() as usize)
-            })
-            .collect()
+        for i in virtuals..virtuals + physicals {
+            let chunk = map.add(16 + 24 * i).cast::<u64>();
+            f(chunk.add(1).read_unaligned() as usize, chunk.add(2).read_unaligned() as usize);
+        }
     }
 }
 
@@ -882,9 +983,34 @@ unsafe fn physical_chunks(map: *const u8) -> Vec<(usize, usize)> {
 /// host's. It has no result (what it leaves in the register is the window's
 /// address or its loop's counter).
 extern "system" fn chunks_placed(map: *const u8) {
-    // SAFETY: the map the title passed, alive for this call.
-    let chunks = unsafe { physical_chunks(map) };
-    victory_hle::streamed::placed(pager_windows(), &chunks);
+    use std::mem::MaybeUninit;
+    // SAFETY: `map` is a live resource map header (`virtuals` at +0, `physicals` at +1).
+    let physicals = unsafe { usize::from(map.add(1).read()) };
+    if physicals <= 32 {
+        let mut stack = [const { MaybeUninit::<(usize, usize)>::uninit() }; 32];
+        let mut n = 0usize;
+        // SAFETY: the map the title passed, alive for this call (`physicals <= 32`).
+        unsafe {
+            for_each_physical_chunk(map, |dst, len| {
+                if n < stack.len() {
+                    stack[n].write((dst, len));
+                    n += 1;
+                }
+            });
+        }
+        // SAFETY: exactly `stack[..n]` were initialized by the loop above.
+        let slice = unsafe { std::slice::from_raw_parts(stack.as_ptr().cast::<(usize, usize)>(), n) };
+        victory_hle::streamed::placed(pager_windows(), slice);
+    } else {
+        let mut vec = Vec::with_capacity(physicals);
+        // SAFETY: the map the title passed, alive for this call.
+        unsafe {
+            for_each_physical_chunk(map, |dst, len| {
+                vec.push((dst, len));
+            });
+        }
+        victory_hle::streamed::placed(pager_windows(), &vec);
+    }
 }
 
 /// In place of `xmem_stream_free_single_chunk_q(address, size,
@@ -916,12 +1042,16 @@ extern "system" fn map_released(manager: usize, map: *const u8) -> u64 {
     let original: extern "system" fn(usize, *const u8) -> u64 =
         unsafe { std::mem::transmute(RELEASE_MAP.load(Ordering::Acquire)) };
     // SAFETY: the map the title passed, alive for this call.
-    let (whole, chunks) = unsafe { (map.add(2).cast::<u16>().read_unaligned() != 0, physical_chunks(map)) };
-    let windows = pager_windows();
-    for (address, size) in chunks {
-        if address != 0 && (whole || size < 0x801) {
-            victory_hle::streamed::released(windows, address, size, victory_hle::streamed::Release::InMap);
-        }
+    let whole = unsafe { map.add(2).cast::<u16>().read_unaligned() != 0 };
+    let mut windows = None;
+    // SAFETY: the map the title passed, alive for this call.
+    unsafe {
+        for_each_physical_chunk(map, |address, size| {
+            if address != 0 && (whole || size < 0x801) {
+                let w = *windows.get_or_insert_with(pager_windows);
+                victory_hle::streamed::released(w, address, size, victory_hle::streamed::Release::InMap);
+            }
+        });
     }
     original(manager, map)
 }
@@ -1219,9 +1349,12 @@ extern "system" fn readback_dest(item: *mut u8) -> u64 {
         if memory == 0 {
             // The resource's GPU address (its vtable's +88).
             let resource = texture.add(0x20).cast::<*mut usize>().read_unaligned();
-            let vtable = resource.read() as *const usize;
-            let gpu_address: extern "system" fn(*mut usize) -> u64 = std::mem::transmute(vtable.add(11).read());
-            memory = gpu_address(resource);
+            if !resource.is_null() {
+                let vtable = resource.read() as *const usize;
+                let gpu_address: extern "system" fn(*mut usize) -> u64 =
+                    std::mem::transmute(vtable.add(11).read());
+                memory = gpu_address(resource);
+            }
         }
         let bytes = u32::from(texture.add(0xC).cast::<u16>().read_unaligned() & 0xFFF)
             .wrapping_mul(texture.add(8).cast::<u32>().read_unaligned());
@@ -1491,14 +1624,20 @@ pub fn reflex(blake3_hex: &str, base: usize) {
 static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 
-#[repr(align(64))]
-struct BlockGate(std::sync::RwLock<()>);
-
 pub(crate) struct GlobalTableGate {
     // A setter can bind other blocks and acquire several thin-list table
     // locks in arbitrary order. Only one outer rewrite may do that at once.
     writer: std::sync::Mutex<()>,
-    blocks: [BlockGate; 64],
+    // Read-only TTAS spin hint on its own cache line so contending threads
+    // avoid bouncing `self.writer`'s SRWLOCK cache line via atomic RMWs.
+    writer_held: AlignedAtomic<AtomicBool>,
+    // Separate cache lines so fallback/write `SRWLOCK` atomic RMWs never
+    // invalidate fast-path readers polling `seqs[stripe]`.
+    locks: [AlignedAtomic<std::sync::RwLock<()>>; 64],
+    /// Even when quiescent, odd while an exclusive table rewrite runs.
+    /// Allows the >99% already-written fast path to verify quiescence with
+    /// pure Acquire loads instead of bouncing `SRWLOCK` via atomic RMWs.
+    seqs: [AlignedAtomic<std::sync::atomic::AtomicU64>; 64],
 }
 
 static GLOBAL_TABLE_GATE: GlobalTableGate = GlobalTableGate::new();
@@ -1513,7 +1652,9 @@ impl GlobalTableGate {
     pub(crate) const fn new() -> Self {
         Self {
             writer: std::sync::Mutex::new(()),
-            blocks: [const { BlockGate(std::sync::RwLock::new(())) }; 64],
+            writer_held: AlignedAtomic(AtomicBool::new(false)),
+            locks: [const { AlignedAtomic(std::sync::RwLock::new(())) }; 64],
+            seqs: [const { AlignedAtomic(std::sync::atomic::AtomicU64::new(0)) }; 64],
         }
     }
 
@@ -1525,41 +1666,138 @@ impl GlobalTableGate {
         drain: impl FnOnce() -> D,
         bind: impl FnOnce() -> R,
     ) -> R {
-        let stripe = index % self.blocks.len();
-        let gate = &self.blocks[stripe].0;
+        let stripe = index % self.locks.len();
+        let gate = &self.locks[stripe].0;
+        let block_seq = &self.seqs[stripe].0;
+        // Lock-free seqlock fast path first: `block_seq` is strictly odd while
+        // `GLOBAL_TABLE_INSIDE & bit != 0`, so >99% of binds skip TLS lookup.
+        let s1 = block_seq.load(Ordering::Acquire);
+        let mut need_probe = s1 & 1 != 0;
+        if !need_probe && written() {
+            std::sync::atomic::fence(Ordering::Acquire);
+            if block_seq.load(Ordering::Acquire) == s1 {
+                return bind();
+            }
+            need_probe = true;
+        }
         let bit = 1u64 << stripe;
         let inside = GLOBAL_TABLE_INSIDE.get();
         if inside & bit != 0 {
             return bind();
         }
-        // A setter can set the byte before returning. Its write unlock
-        // publishes the table to this read lock. Never cache a positive
-        // result across calls: the same byte is reused every frame.
-        let probe = gate.read().unwrap_or_else(|e| e.into_inner());
-        let ready = written();
-        drop(probe);
-        if ready {
-            return bind();
+        if need_probe {
+            // A writer was active or started concurrently on this stripe:
+            // wait for rewrite to publish before re-checking.
+            let probe = gate.read().unwrap_or_else(|e| e.into_inner());
+            let ready = written();
+            drop(probe);
+            if ready {
+                return bind();
+            }
         }
 
         // Never wait for the writer while holding a stripe: the current
-        // setter may need that stripe recursively. Recheck under the writer
-        // before draining, and release it before a losing caller binds.
-        let writer = (inside == 0).then(|| self.writer.lock().unwrap_or_else(|e| e.into_inner()));
+        // setter may need that stripe recursively. Spin briefly on `try_lock`
+        // with full seqlock verification so concurrent losers exit directly onto
+        // the lock-free fast path without forming a mutex convoy on `self.writer`.
+        struct WriterGuard<'a> {
+            lock: Option<std::sync::MutexGuard<'a, ()>>,
+            held: &'a AtomicBool,
+            marked: bool,
+        }
+        impl Drop for WriterGuard<'_> {
+            fn drop(&mut self) {
+                if self.marked {
+                    // Clear the hint before releasing the mutex so a waiter that
+                    // immediately acquires the mutex cannot have its `true` store
+                    // overwritten by our `false` store.
+                    self.held.store(false, Ordering::Release);
+                }
+                drop(self.lock.take());
+            }
+        }
+        let mut writer = if inside == 0 {
+            let mut acquired = None;
+            // Spin longer only when *our* stripe is actively being rewritten
+            // (`seq` odd) so `written()` is likely to flip soon; when an
+            // unrelated stripe holds `self.writer`, park promptly instead of
+            // burning ~1000 pauses.
+            let our_stripe_busy = block_seq.load(Ordering::Acquire) & 1 != 0;
+            let max_iters = if our_stripe_busy { 64 } else { 16 };
+            let max_backoff = if our_stripe_busy { 8 } else { 2 };
+            let mut backoff = 1u32;
+            for _ in 0..max_iters {
+                let s1 = block_seq.load(Ordering::Acquire);
+                if s1 & 1 == 0 && written() {
+                    std::sync::atomic::fence(Ordering::Acquire);
+                    if block_seq.load(Ordering::Acquire) == s1 {
+                        return bind();
+                    }
+                }
+                if !self.writer_held.0.load(Ordering::Relaxed) {
+                    match self.writer.try_lock() {
+                        Ok(g) => {
+                            acquired = Some(g);
+                            break;
+                        }
+                        Err(std::sync::TryLockError::Poisoned(e)) => {
+                            acquired = Some(e.into_inner());
+                            break;
+                        }
+                        Err(std::sync::TryLockError::WouldBlock) => {}
+                    }
+                }
+                for _ in 0..backoff {
+                    std::hint::spin_loop();
+                }
+                backoff = (backoff << 1).min(max_backoff);
+            }
+            let guard = acquired.unwrap_or_else(|| self.writer.lock().unwrap_or_else(|e| e.into_inner()));
+            Some(WriterGuard { lock: Some(guard), held: &self.writer_held.0, marked: false })
+        } else {
+            None
+        };
         if written() {
             drop(writer);
             return bind();
         }
+        if let Some(w) = &mut writer {
+            w.marked = true;
+            w.held.store(true, Ordering::Release);
+        }
+        struct InsideGuard(u64);
+        impl Drop for InsideGuard {
+            fn drop(&mut self) {
+                GLOBAL_TABLE_INSIDE.set(self.0);
+            }
+        }
+        struct SeqGuard<'a> {
+            seq: &'a std::sync::atomic::AtomicU64,
+            next_even: u64,
+        }
+        impl Drop for SeqGuard<'_> {
+            fn drop(&mut self) {
+                self.seq.store(self.next_even, Ordering::Release);
+            }
+        }
         let exclusive = gate.write().unwrap_or_else(|e| e.into_inner());
+        let seq_even = block_seq.load(Ordering::Relaxed);
+        // AcqRel swap prevents subsequent writes in `drain()` / `bind()` from
+        // hoisting before the odd marker is visible to seqlock readers, and
+        // `SeqGuard` guarantees even parity is restored even on unwind.
+        block_seq.swap(seq_even.wrapping_add(1), Ordering::AcqRel);
+        let _seq = SeqGuard { seq: block_seq, next_even: seq_even.wrapping_add(2) };
         let drained = writer.as_ref().map(|_| drain());
         let (watched, sets) = GLOBAL_TABLE_SETS.get();
         if watched == index {
             GLOBAL_TABLE_SETS.set((watched, sets + 1));
         }
+        let _inside = InsideGuard(inside);
         GLOBAL_TABLE_INSIDE.set(inside | bit);
         let result = bind();
-        GLOBAL_TABLE_INSIDE.set(inside);
+        drop(_inside);
         drop(drained);
+        drop(_seq);
         drop(exclusive);
         drop(writer);
         result
@@ -1581,15 +1819,18 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     let original: extern "system" fn(u64, u64) -> u64 =
         unsafe { std::mem::transmute(GLOBAL_TABLE_BINDS[N].load(Ordering::Acquire)) };
     let index = block as u32 as usize;
+    // Ordered after `global_tables()` stores by the Acquire load of `GLOBAL_TABLE_BINDS[N]` above.
+    let written_base = GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed);
+    let written_blocks = GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed);
     GLOBAL_TABLE_GATE.bind(
         index,
         || {
-            index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Acquire)
-                // SAFETY: this build's byte per block, protected against both
-                // bind functions by the stripe or writer lock.
+            index < written_blocks
+                // SAFETY: this build's byte per block, read atomically to avoid
+                // formal data-race UB against a concurrent bind writer.
                 && unsafe {
-                    let address = GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index;
-                    (address as *const u8).read_volatile()
+                    std::sync::atomic::AtomicU8::from_ptr((written_base + index) as *mut u8)
+                        .load(Ordering::Acquire)
                 } & 1 != 0
         },
         victory_hle::thin_drain,
@@ -1907,7 +2148,7 @@ pub fn wcheap_final(blake3_hex: &str, base: usize) {
         ("tex_unlock", &writes.unlock, tex_unlocking as *const () as usize, &TEX_UNLOCK),
         ("gbuf_ring_fill", &writes.ring_fill, ring_filled as *const () as usize, &RING_FILL),
     ];
-    for (i, (name, f, hook, original)) in detours.into_iter().enumerate() {
+    for (name, f, hook, original) in detours {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet.
         match unsafe { victory_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
@@ -1918,9 +2159,7 @@ pub fn wcheap_final(blake3_hex: &str, base: usize) {
                      (write-combined heap)",
                     f.rva
                 );
-                if i == 2 {
-                    crate::pieces::wcheap_hooked(false);
-                }
+                crate::pieces::wcheap_hooked(false);
                 return;
             }
         }
@@ -2452,14 +2691,15 @@ pub fn reflection_tiles(blake3_hex: &str, base: usize) {
 /// class has fewer levels is capped by the title after this, as before.
 extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f32) -> u32 {
     let x = d2 * scale;
+    let limit = (n as usize).min(3);
     // With none the title reads nothing (the pointer need not be one).
-    let i = if n == 0 {
+    // Indices >= 3 always yield `band == 0`, so only the first 3 thresholds affect the result.
+    let i = if limit == 0 {
         0
     } else {
-        // SAFETY: the title's `n` thresholds, as the function it replaces
-        // reads them.
-        let thresholds = unsafe { std::slice::from_raw_parts(thresholds, n as usize) };
-        thresholds.iter().position(|&t| t > x).unwrap_or(n as usize)
+        // SAFETY: the title's `n` thresholds (`limit <= n`), as the function it replaces reads them.
+        let thresholds = unsafe { std::slice::from_raw_parts(thresholds, limit) };
+        thresholds.iter().position(|&t| t > x).unwrap_or(limit)
     };
     let band = 3u32.saturating_sub(i as u32);
     // The player's texture detail, or the streaming pressure's thinning by
@@ -3356,18 +3596,38 @@ extern "system" fn planes_written_back(player: u64, b: u64, c: u64, d: u64) -> u
         victory_hle::texevents::video_skipped(VideoSkip::SetIndex);
         return result;
     }
-    let mut present = Vec::with_capacity(planes);
-    for plane in 0..planes {
-        // SAFETY: as above: the set's planes, 16 bytes each.
-        let (buffer, allocate) = unsafe {
-            let at = p.add(sets_at + set_stride * set as usize + plane_stride * plane);
-            (at.cast::<u64>().read_unaligned(), at.add(8).cast::<u32>().read_unaligned())
-        };
-        if allocate != 0 && buffer != 0 {
-            present.push((plane as u32, buffer as usize));
+    if planes <= 8 {
+        use std::mem::MaybeUninit;
+        let mut stack = [const { MaybeUninit::<(u32, usize)>::uninit() }; 8];
+        let mut n = 0usize;
+        for plane in 0..planes {
+            // SAFETY: as above: the set's planes, 16 bytes each.
+            let (buffer, allocate) = unsafe {
+                let at = p.add(sets_at + set_stride * set as usize + plane_stride * plane);
+                (at.cast::<u64>().read_unaligned(), at.add(8).cast::<u32>().read_unaligned())
+            };
+            if allocate != 0 && buffer != 0 {
+                stack[n].write((plane as u32, buffer as usize));
+                n += 1;
+            }
         }
+        // SAFETY: exactly `stack[..n]` were initialized above (`n <= planes <= 8`).
+        let present = unsafe { std::slice::from_raw_parts(stack.as_ptr().cast::<(u32, usize)>(), n) };
+        victory_hle::texevents::video_written(pager_windows(), player as usize, set, present);
+    } else {
+        let mut present = Vec::with_capacity(planes);
+        for plane in 0..planes {
+            // SAFETY: as above: the set's planes, 16 bytes each.
+            let (buffer, allocate) = unsafe {
+                let at = p.add(sets_at + set_stride * set as usize + plane_stride * plane);
+                (at.cast::<u64>().read_unaligned(), at.add(8).cast::<u32>().read_unaligned())
+            };
+            if allocate != 0 && buffer != 0 {
+                present.push((plane as u32, buffer as usize));
+            }
+        }
+        victory_hle::texevents::video_written(pager_windows(), player as usize, set, &present);
     }
-    victory_hle::texevents::video_written(pager_windows(), player as usize, set, &present);
     result
 }
 

@@ -187,14 +187,21 @@ pub(crate) fn plan<'a>(candidates: &'a [Candidate], limits: Limits) -> Plan {
     });
     let mut left = limits.budget;
     let mut raw_left = limits.raw_views.min(RAW_VIEWS);
-    let views_all: Vec<&Candidate> = ranked.iter().copied().filter(|c| matches!(c.kind, Kind::View { .. })).collect();
-    // Every view in one table: its DWORD is set aside first.
-    let bundle_all = limits.bundle == Bundle::All && views_all.len() >= 2 && left >= 1;
-    if bundle_all {
-        left -= 1;
-        for c in views_all.iter().take(MOST_BUNDLED) {
-            if let Kind::View { shape, props1 } = c.kind {
-                out.bundled.push((c.place, shape, props1));
+    // Every view in one table: its DWORD is set aside first (only allocate in `Bundle::All`).
+    let mut bundle_all = false;
+    if limits.bundle == Bundle::All && left >= 1 {
+        let views_all: Vec<&Candidate> = ranked
+            .iter()
+            .copied()
+            .filter(|c| matches!(c.kind, Kind::View { .. }))
+            .collect();
+        if views_all.len() >= 2 {
+            bundle_all = true;
+            left -= 1;
+            for c in views_all.into_iter().take(MOST_BUNDLED) {
+                if let Kind::View { shape, props1 } = c.kind {
+                    out.bundled.push((c.place, shape, props1));
+                }
             }
         }
     }
@@ -362,7 +369,7 @@ pub(crate) fn plan<'a>(candidates: &'a [Candidate], limits: Limits) -> Plan {
                 } else if left >= 1 && out.raw_tables.len() + picked_views.len() < MOST_TABLES {
                     left -= 1;
                     picked_views.push(c);
-                } else {
+                } else if limits.bundle != Bundle::Off {
                     spare.push(c);
                 }
             }
@@ -396,7 +403,9 @@ pub(crate) fn plan<'a>(candidates: &'a [Candidate], limits: Limits) -> Plan {
             Kind::Samplers { count } => {
                 // Only promote sampler tables from spare budget without reclaiming
                 // view/raw tables or stealing the DWORD needed by an overflow bundle.
-                let reserve = u32::from(!bundle_reserved && !bundle_raw && spare.len() >= 2);
+                let reserve = u32::from(
+                    limits.bundle == Bundle::Overflow && !bundle_reserved && !bundle_raw && spare.len() >= 2,
+                );
                 if count > 0 && left >= 1 + reserve {
                     left -= 1;
                     out.samplers.push((c.place, count));
@@ -448,10 +457,10 @@ pub(crate) fn plan<'a>(candidates: &'a [Candidate], limits: Limits) -> Plan {
             members.push(last);
         } else if limits.allow_bundle_raw
             && !out.raw_tables.is_empty()
-            && out.raw_tables.len() + spare.len() <= MOST_BUNDLED
+            && out.raw_tables.len() < MOST_BUNDLED
         {
             // Zero free DWORDs and zero individual views, but raw tables exist:
-            // fold raw tables + spare views into ONE 1-DWORD SRV bundle!
+            // fold raw tables + the highest-weight spare views that fit into ONE 1-DWORD SRV bundle!
             out.bundle_raw = true;
             for c in spare.into_iter().take(MOST_BUNDLED.saturating_sub(out.raw_tables.len())) {
                 if let Kind::View { shape, props1 } = c.kind {
@@ -492,42 +501,71 @@ pub(crate) fn loop_depths(blocks: &[Block]) -> Vec<u32> {
         index[b] = i;
     }
     let idom = crate::ir::idoms(blocks, &order, &index);
-    let dominates = |a: usize, mut b: usize| {
-        loop {
-            if a == b {
-                return true;
-            }
-            let d = idom[b];
-            if d == usize::MAX || d == b {
-                return false;
-            }
-            b = d;
+    // Build dominator-tree Euler-tour timestamps once for O(1) dominance queries
+    // using an intrusive child list (zero per-block Vec allocations).
+    let mut first_child = vec![usize::MAX; n];
+    let mut next_sibling = vec![usize::MAX; n];
+    for &b in order.iter().skip(1) {
+        let p = idom[b];
+        if p != usize::MAX && p != b {
+            next_sibling[b] = first_child[p];
+            first_child[p] = b;
         }
-    };
-    // One body per header: loops that share a header are one loop.
-    let mut bodies: std::collections::BTreeMap<usize, Vec<bool>> = std::collections::BTreeMap::new();
-    for &b in &order {
-        for s in blocks[b].exit.successors() {
-            if index[s] == usize::MAX || !dominates(s, b) {
-                continue;
-            }
-            let body = bodies.entry(s).or_insert_with(|| vec![false; n]);
-            body[s] = true;
-            let mut stack = vec![b];
-            while let Some(x) = stack.pop() {
-                if body[x] || index[x] == usize::MAX {
-                    continue;
-                }
-                body[x] = true;
-                stack.extend(blocks[x].preds.iter().copied());
+    }
+    let mut tin = vec![u32::MAX; n];
+    let mut tout = vec![0u32; n];
+    let mut dfs = Vec::with_capacity(n);
+    dfs.push((order[0], false));
+    let mut timer = 0u32;
+    while let Some((u, exit)) = dfs.pop() {
+        if exit {
+            tout[u] = timer;
+        } else {
+            tin[u] = timer;
+            timer += 1;
+            dfs.push((u, true));
+            let mut child = first_child[u];
+            while child != usize::MAX {
+                dfs.push((child, false));
+                child = next_sibling[child];
             }
         }
     }
-    for body in bodies.values() {
-        for (b, inside) in body.iter().enumerate() {
-            if *inside {
-                depth[b] += 1;
+    let dominates = |a: usize, b: usize| {
+        tin[a] != u32::MAX && tin[b] != u32::MAX && tin[a] <= tin[b] && tout[b] <= tout[a]
+    };
+    // Group back-edge sources by header using a flat sorted Vec (zero BTreeMap / per-header Vec allocs),
+    // then stamp-mark each natural loop once.
+    let mut back_edges: Vec<(usize, usize)> = Vec::new();
+    for &b in &order {
+        for s in blocks[b].exit.successors() {
+            if index[s] != usize::MAX && dominates(s, b) {
+                back_edges.push((s, b));
             }
+        }
+    }
+    back_edges.sort_unstable_by_key(|&(h, _)| h);
+    let mut seen = vec![0u32; n];
+    let mut stamp = 0u32;
+    let mut stack = Vec::new();
+    let mut i = 0;
+    while i < back_edges.len() {
+        let h = back_edges[i].0;
+        stamp += 1;
+        seen[h] = stamp;
+        depth[h] += 1;
+        stack.clear();
+        while i < back_edges.len() && back_edges[i].0 == h {
+            stack.push(back_edges[i].1);
+            i += 1;
+        }
+        while let Some(x) = stack.pop() {
+            if index[x] == usize::MAX || seen[x] == stamp {
+                continue;
+            }
+            seen[x] = stamp;
+            depth[x] += 1;
+            stack.extend(blocks[x].preds.iter().copied());
         }
     }
     depth

@@ -345,6 +345,13 @@ fn code_rules_with(
         .filter(|r| r.every_host || super::host_uses_wave32())
 }
 
+/// Whether [`replace_code`] would modify any bytes of `code` on this host.
+pub(crate) fn needs_code_replacement(code: &[u8]) -> bool {
+    code_rules(code).next().is_some()
+        || (rt_shadow_denoise_fix_enabled() && match_rt_shadow_denoise_fix(code).is_some())
+        || (sharp_sun_shadows_enabled() && match_sharp_sun_tile_counts(code))
+}
+
 /// Apply the active rules to the program's GFX10 code as stored.
 pub(crate) fn replace_code(code: &mut [u8]) {
     let rules: Vec<&Code> = code_rules(code).collect();
@@ -1244,6 +1251,18 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     any |= feed_water_fallback(&mut f, h);
     // (tag 7)
     any |= super::sites::feed(h, &mut f);
+    // (tag 19) RT fast-path switches affecting listed ray-query programs
+    if super::sites::listed(h)
+        && let Some((fast, gi_tmax, refl_tmax, gi_opaque, limit)) =
+            crate::emit::lower::rayquery::rt_cache_key_override()
+    {
+        f.u64(19);
+        f.u32(u32::from(fast) | (u32::from(gi_opaque) << 1));
+        f.u32(gi_tmax);
+        f.u32(refl_tmax);
+        f.u32(limit);
+        any = true;
+    }
     // (tag 12) per-shader optimization profile (`PROFILES` / `VICTORY_SHADER_PROFILES`)
     let prof = opt_profile_of(h);
     if prof != OptProfile::Auto {

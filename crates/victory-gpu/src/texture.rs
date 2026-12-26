@@ -113,6 +113,9 @@ fn dxgi_typeless_family(f: DXGI_FORMAT) -> Option<u8> {
         DXGI_FORMAT_BC5_TYPELESS | DXGI_FORMAT_BC5_UNORM | DXGI_FORMAT_BC5_SNORM => Some(17),
         DXGI_FORMAT_BC6H_TYPELESS | DXGI_FORMAT_BC6H_UF16 | DXGI_FORMAT_BC6H_SF16 => Some(18),
         DXGI_FORMAT_BC7_TYPELESS | DXGI_FORMAT_BC7_UNORM | DXGI_FORMAT_BC7_UNORM_SRGB => Some(19),
+        DXGI_FORMAT_B8G8R8X8_TYPELESS
+        | DXGI_FORMAT_B8G8R8X8_UNORM
+        | DXGI_FORMAT_B8G8R8X8_UNORM_SRGB => Some(20),
         _ => None,
     }
 }
@@ -129,13 +132,6 @@ fn direct_copy_compatible(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> b
         && (a.Format == b.Format
             || dxgi_typeless_family(a.Format)
                 .is_some_and(|fa| dxgi_typeless_family(b.Format) == Some(fa)))
-}
-
-enum AliasPlan {
-    /// Direct GPU-to-GPU `CopyResource(to, from)` (same dimensions & typeless family).
-    Direct,
-    /// Staged copy through a device-local buffer for cross-family format casts.
-    Through(Through),
 }
 
 /// The buffer a texture the host writes is copied through into the texture
@@ -159,10 +155,13 @@ unsafe impl Send for Through {}
 // SAFETY: as above.
 unsafe impl Sync for Through {}
 
-/// The copy plans of [`alias`], by the placed view's texture.
-static THROUGH: std::sync::RwLock<Option<crate::host::FastMap<usize, Arc<AliasPlan>>>> =
+/// The staged copy plans of [`alias`] for cross-family format casts only.
+/// Direct same-family copies are stateless and never touch `THROUGH`.
+static THROUGH: std::sync::RwLock<Option<crate::host::FastMap<usize, Arc<Through>>>> =
     std::sync::RwLock::new(None);
 static THROUGH_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static THROUGH_BUILDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static THROUGH_GEN: AtomicU64 = AtomicU64::new(0);
 
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
@@ -184,7 +183,40 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         return false;
     };
     let Some(host) = host() else { return false };
-    let plan = {
+    // Fast stateless path for compatible direct copies: bypasses `THROUGH`
+    // `RwLock` + `Arc` refcount traffic and keeps `THROUGH_LEN == 0` so
+    // `forget()` remains a single atomic load when no staged casts exist.
+    let mut descs: Option<(D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC)> = None;
+    if alias_direct_enabled() {
+        // SAFETY: live textures obtained from `host_resource`.
+        let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
+        if direct_copy_compatible(&of_from, &of_to) {
+            let first = list.first_use(placed as usize);
+            let written = match crate::resource::host_side(source) {
+                Some((copy, _)) => list.uses(source, &copy, COPY_SOURCE),
+                None => {
+                    crate::list::uses(list, source, COPY_SOURCE);
+                    false
+                }
+            };
+            if !first && !written {
+                return true;
+            }
+            crate::list::uses(list, placed, COPY_DEST);
+            ALIAS_DIRECT_HITS.fetch_add(1, Ordering::Relaxed);
+            crate::formatviews::add(crate::formatviews::N::Copies, 1);
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| format!("direct alias copy of {source:?} into {placed:?}"));
+            list.flush_pending_barriers();
+            // SAFETY: an open list and live compatible resources (`from` is in
+            // GENERIC_READ / COPY_SOURCE, `to` is in COMMON / COPY_DEST).
+            unsafe { list.list.CopyResource(to, from) };
+            return true;
+        }
+        descs = Some((of_from, of_to));
+    }
+    let seen_gen = THROUGH_GEN.load(Ordering::SeqCst);
+    let through = {
         let cached = if THROUGH_LEN.load(std::sync::atomic::Ordering::Acquire) != 0 {
             THROUGH
                 .read()
@@ -197,107 +229,113 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         if let Some(plan) = cached {
             plan
         } else {
-            let mut map = THROUGH.write().unwrap_or_else(|e| e.into_inner());
-            let map = map.get_or_insert_with(Default::default);
-            match map.get(&(placed as usize)) {
-                Some(plan) => plan.clone(),
-                None => {
-                    // SAFETY: live textures.
-                    let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
-                    if alias_direct_enabled() && direct_copy_compatible(&of_from, &of_to) {
-                        tracing::debug!(
-                            view = ?placed,
-                            texture = ?source,
-                            width = of_from.Width,
-                            height = of_from.Height,
-                            written_as = of_from.Format.0,
-                            read_as = of_to.Format.0,
-                            "alias copies: using direct CopyResource (VICTORY_ALIAS_DIRECT)"
-                        );
-                        let plan = Arc::new(AliasPlan::Direct);
-                        map.insert(placed as usize, plan.clone());
-                        THROUGH_LEN.store(map.len(), std::sync::atomic::Ordering::Release);
-                        plan
-                    } else {
-                        // Levels times layers (a volume's slices are one part).
-                        let count = |d: &D3D12_RESOURCE_DESC| {
-                            let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
-                                1
-                            } else {
-                                u32::from(d.DepthOrArraySize)
-                            };
-                            u32::from(d.MipLevels) * layers
-                        };
-                        let parts = count(&of_from);
-                        if parts == 0 || parts > ALIAS_PARTS || parts != count(&of_to) {
-                            return false;
-                        }
-                        let mut rows = [(); 2]
-                            .map(|()| vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); parts as usize]);
-                        let mut bytes = [0u64; 2];
-                        // SAFETY: plain queries; the out pointers are ours and
-                        // hold `parts` layouts each.
-                        unsafe {
-                            host.device.GetCopyableFootprints(
-                                &of_from,
-                                0,
-                                parts,
-                                0,
-                                Some(rows[0].as_mut_ptr()),
-                                None,
-                                None,
-                                Some(&mut bytes[0]),
-                            );
-                            host.device.GetCopyableFootprints(
-                                &of_to,
-                                0,
-                                parts,
-                                0,
-                                Some(rows[1].as_mut_ptr()),
-                                None,
-                                None,
-                                Some(&mut bytes[1]),
-                            );
-                        }
-                        let alike = rows[0].iter().zip(&rows[1]).all(|(a, b)| {
-                            let (fa, fb) = (a.Footprint, b.Footprint);
-                            a.Offset == b.Offset
-                                && (fa.Width, fa.Height, fa.Depth, fa.RowPitch)
-                                    == (fb.Width, fb.Height, fb.Depth, fb.RowPitch)
-                        });
-                        if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
-                            return false;
-                        }
-                        let Some(buffer) = host.uav_buffer(crate::hostmem::Pool::Textures, bytes[0]) else {
-                            return false;
-                        };
-                        crate::host::name(&buffer, || {
-                            format!(
-                                "alias copy {}x{} f{} to f{}",
-                                of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0
-                            )
-                        });
-                        tracing::debug!(
-                            view = ?placed,
-                            texture = ?source,
-                            width = of_from.Width,
-                            height = of_from.Height,
-                            parts,
-                            written_as = of_from.Format.0,
-                            read_as = of_to.Format.0,
-                            "alias copies: a view placed in the memory of a texture the host writes, in another format, is read from that texture by a copy on the host"
-                        );
-                        let [of_written, of_read] = rows;
-                        let plan = Arc::new(AliasPlan::Through(Through {
-                            buffer,
-                            parts: of_written.into_iter().zip(of_read).collect(),
-                        }));
-                        map.insert(placed as usize, plan.clone());
-                        THROUGH_LEN.store(map.len(), std::sync::atomic::Ordering::Release);
-                        plan
-                    }
+            struct BuildingGuard;
+            impl Drop for BuildingGuard {
+                fn drop(&mut self) {
+                    THROUGH_BUILDING.fetch_sub(1, Ordering::SeqCst);
                 }
             }
+            THROUGH_BUILDING.fetch_add(1, Ordering::SeqCst);
+            let _building = BuildingGuard;
+            // SAFETY: live textures obtained from `host_resource`.
+            let (of_from, of_to) =
+                descs.unwrap_or_else(|| unsafe { (from.GetDesc(), to.GetDesc()) });
+            // Build the staged `Through` buffer OFF `THROUGH.write()` so
+            // concurrent readers and `forget()` never stall behind a 1-3 ms
+            // D3D12 CreateCommittedResource call.
+            // Levels times layers (a volume's slices are one part).
+            let count = |d: &D3D12_RESOURCE_DESC| {
+                let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+                    1
+                } else {
+                    u32::from(d.DepthOrArraySize)
+                };
+                u32::from(d.MipLevels) * layers
+            };
+            let parts = count(&of_from);
+            if parts == 0 || parts > ALIAS_PARTS || parts != count(&of_to) {
+                return false;
+            }
+            let mut rows = [(); 2]
+                .map(|()| vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); parts as usize]);
+            let mut bytes = [0u64; 2];
+            // SAFETY: plain queries; the out pointers are ours and
+            // hold `parts` layouts each.
+            unsafe {
+                host.device.GetCopyableFootprints(
+                    &of_from,
+                    0,
+                    parts,
+                    0,
+                    Some(rows[0].as_mut_ptr()),
+                    None,
+                    None,
+                    Some(&mut bytes[0]),
+                );
+                host.device.GetCopyableFootprints(
+                    &of_to,
+                    0,
+                    parts,
+                    0,
+                    Some(rows[1].as_mut_ptr()),
+                    None,
+                    None,
+                    Some(&mut bytes[1]),
+                );
+            }
+            let alike = rows[0].iter().zip(&rows[1]).all(|(a, b)| {
+                let (fa, fb) = (a.Footprint, b.Footprint);
+                a.Offset == b.Offset
+                    && (fa.Width, fa.Height, fa.Depth, fa.RowPitch)
+                        == (fb.Width, fb.Height, fb.Depth, fb.RowPitch)
+            });
+            if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
+                return false;
+            }
+            let Some(buffer) = host.uav_buffer(crate::hostmem::Pool::Textures, bytes[0]) else {
+                return false;
+            };
+            crate::host::name(&buffer, || {
+                format!(
+                    "alias copy {}x{} f{} to f{}",
+                    of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0
+                )
+            });
+            tracing::debug!(
+                view = ?placed,
+                texture = ?source,
+                width = of_from.Width,
+                height = of_from.Height,
+                parts,
+                written_as = of_from.Format.0,
+                read_as = of_to.Format.0,
+                "alias copies: a view placed in the memory of a texture the host writes, in another format, is read from that texture by a copy on the host"
+            );
+            let [of_written, of_read] = rows;
+            let built = Arc::new(Through {
+                buffer,
+                parts: of_written.into_iter().zip(of_read).collect(),
+            });
+            let (chosen, loser) = {
+                let mut map = THROUGH.write().unwrap_or_else(|e| e.into_inner());
+                if THROUGH_GEN.load(Ordering::Acquire) != seen_gen {
+                    // A concurrent `forget()` ran while we built off-lock; return
+                    // `built` for this call without caching a potentially stale key.
+                    (built, None)
+                } else {
+                    let map = map.get_or_insert_with(Default::default);
+                    match map.get(&(placed as usize)) {
+                        Some(existing) => (existing.clone(), Some(built)),
+                        None => {
+                            map.insert(placed as usize, built.clone());
+                            THROUGH_LEN.store(map.len(), Ordering::Release);
+                            (built, None)
+                        }
+                    }
+                }
+            };
+            drop(loser);
+            chosen
         }
     };
     let first = list.first_use(placed as usize);
@@ -312,23 +350,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         return true;
     }
     crate::list::uses(list, placed, COPY_DEST);
-    let through = match plan.as_ref() {
-        AliasPlan::Direct => {
-            ALIAS_DIRECT_HITS.fetch_add(1, Ordering::Relaxed);
-            crate::formatviews::add(crate::formatviews::N::Copies, 1);
-            #[cfg(feature = "diagnostics")]
-            list.note_op(|| format!("direct alias copy of {source:?} into {placed:?}"));
-            list.flush_pending_barriers();
-            // SAFETY: an open list and live compatible resources (`from` is in
-            // GENERIC_READ / COPY_SOURCE, `to` is in COMMON / COPY_DEST).
-            unsafe { list.list.CopyResource(to, from) };
-            return true;
-        }
-        AliasPlan::Through(through) => {
-            ALIAS_STAGED_HITS.fetch_add(1, Ordering::Relaxed);
-            through
-        }
-    };
+    ALIAS_STAGED_HITS.fetch_add(1, Ordering::Relaxed);
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
         pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -388,6 +410,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     }
     // SAFETY: an open list and live resources; the buffer is as big as
     // the footprints and rests in the common state between copies.
+    list.flush_pending_barriers();
     unsafe {
         list.list
             .ResourceBarrier(&[crate::host::transition(&through.buffer, common, written)]);
@@ -415,7 +438,10 @@ pub(crate) fn host_written(resource: This) {
     let new = crate::resource::note_host_written(resource);
     // Diagnostics: where its title memory is, for placed views
     // the title reads that memory through ([`placed_in_host_written`]).
+    // Skip populating `HOST_WRITTEN_AT` (and O(N) `retain` on every `forget`)
+    // when DEBUG tracing is disabled.
     if new
+        && tracing::enabled!(tracing::Level::DEBUG)
         && HOST_WRITTEN_SAID.load(std::sync::atomic::Ordering::Relaxed) < 200
         && let Some((at, desc)) = crate::resource::texture_memory(resource)
     {
@@ -504,7 +530,14 @@ pub(crate) fn forget(resource: usize) {
         }
         HOST_WRITTEN_COUNT.store(map.len(), std::sync::atomic::Ordering::Release);
     }
-    if THROUGH_LEN.load(std::sync::atomic::Ordering::Acquire) != 0 {
+    if THROUGH_BUILDING.load(Ordering::SeqCst) != 0 {
+        let mut through = THROUGH.write().unwrap_or_else(|e| e.into_inner());
+        THROUGH_GEN.fetch_add(1, Ordering::Release);
+        if let Some(through) = through.as_mut() {
+            through.remove(&resource);
+            THROUGH_LEN.store(through.len(), Ordering::Release);
+        }
+    } else if THROUGH_LEN.load(Ordering::Acquire) != 0 {
         let present = THROUGH
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -512,9 +545,10 @@ pub(crate) fn forget(resource: usize) {
             .is_some_and(|m| m.contains_key(&resource));
         if present {
             let mut through = THROUGH.write().unwrap_or_else(|e| e.into_inner());
+            THROUGH_GEN.fetch_add(1, Ordering::Release);
             if let Some(through) = through.as_mut() {
                 through.remove(&resource);
-                THROUGH_LEN.store(through.len(), std::sync::atomic::Ordering::Release);
+                THROUGH_LEN.store(through.len(), Ordering::Release);
             }
         }
     }
@@ -620,7 +654,11 @@ pub(crate) fn committed(at: *const u8, len: usize) -> bool {
     if len == 0 {
         return true;
     }
-    let (there, of) = readable(at as usize, len, true);
+    let start = at as usize;
+    if crate::regions::in_committed_heap(start, len) && !crate::regions::meets_wc_heap(start, len) {
+        return true;
+    }
+    let (there, of) = readable(start, len, true);
     there == of
 }
 
@@ -641,21 +679,24 @@ pub(crate) fn committed(at: *const u8, len: usize) -> bool {
 /// A page that is committed and may not be read counts as not there, which
 /// is what the callers ask for: they read or write the memory next.
 fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
+    use std::mem::MaybeUninit;
     use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     const KERNEL_PAGE: usize = 4096;
     let (first, last) = (at / KERNEL_PAGE, at.saturating_add(len - 1) / KERNEL_PAGE);
     let of = last - first + 1;
     let mut there = 0;
-    // SAFETY: plain data.
-    let mut info: [PSAPI_WORKING_SET_EX_INFORMATION; 256] = unsafe { std::mem::zeroed() };
+    let mut info: [MaybeUninit<PSAPI_WORKING_SET_EX_INFORMATION>; 1024] = [const { MaybeUninit::uninit() }; 1024];
     let mut page = first;
     while page <= last {
         let n = (last - page + 1).min(info.len());
-        for (i, entry) in info[..n].iter_mut().enumerate() {
+        for (i, slot) in info[..n].iter_mut().enumerate() {
+            // SAFETY: PSAPI_WORKING_SET_EX_INFORMATION is POD; VirtualAttributes zeroed explicitly.
+            let mut entry: PSAPI_WORKING_SET_EX_INFORMATION = unsafe { std::mem::zeroed() };
             entry.VirtualAddress = ((page + i) * KERNEL_PAGE) as *mut _;
+            slot.write(entry);
         }
-        // SAFETY: `n` entries of the size given; our own process.
+        // SAFETY: `n` initialized entries of the size given; our own process.
         let asked = unsafe {
             K32QueryWorkingSetEx(
                 GetCurrentProcess(),
@@ -663,10 +704,10 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
                 (n * size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32,
             )
         } != 0;
-        for (i, entry) in info[..n].iter().enumerate() {
+        for (i, slot) in info[..n].iter().enumerate() {
             // Bit 0 of the answer: the page is in the working set.
-            // SAFETY: plain data the query filled in.
-            let valid = asked && unsafe { entry.VirtualAttributes.Flags } & 1 != 0;
+            // SAFETY: initialized above and filled in by K32QueryWorkingSetEx.
+            let valid = asked && unsafe { slot.assume_init_ref().VirtualAttributes.Flags } & 1 != 0;
             let mut byte = [0u8];
             if valid || crate::host::read_into(((page + i) * KERNEL_PAGE) as *const u8, &mut byte) {
                 there += 1;
@@ -682,42 +723,68 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
 /// How many bytes of `[at, at + len)` are committed memory: all of a
 /// texture that is there, some of one streaming in (its smaller mips lie
 /// at the start of its memory, and their pages are mapped first), none of
-/// one not there. With neither the first nor the last page committed the
-/// answer is none without a look at the pages between (two queries).
+/// one not there. For large textures (>=1 MiB, 16 blocks), neither the first
+/// nor the last page committed short-circuits in a single 2-entry query;
+/// smaller textures fit directly in one `K32QueryWorkingSetEx` call.
 /// (Every build: `VICTORY_FILLED_LEVELS`, `crate::texevents`.)
 pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
+    use std::mem::MaybeUninit;
     use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     if len == 0 {
         return 0;
     }
     let start = at as usize;
+    if crate::regions::in_committed_heap(start, len) && !crate::regions::meets_wc_heap(start, len) {
+        return len as u64;
+    }
+    const BLOCK: usize = 64 << 10;
+    const KERNEL_PAGE: usize = 4096;
     let end = start.saturating_add(len);
-    if !committed(at, 1) && !committed((end - 1) as *const u8, 1) {
-        return 0;
+    let last_byte = start.saturating_add(len - 1);
+    let (first, last) = (start / BLOCK, last_byte / BLOCK);
+    if last - first + 1 >= 16 {
+        // SAFETY: PSAPI_WORKING_SET_EX_INFORMATION is plain data.
+        let mut ends: [PSAPI_WORKING_SET_EX_INFORMATION; 2] = unsafe { std::mem::zeroed() };
+        let p0 = start & !(KERNEL_PAGE - 1);
+        let p1 = last_byte & !(KERNEL_PAGE - 1);
+        ends[0].VirtualAddress = p0 as *mut _;
+        ends[1].VirtualAddress = p1 as *mut _;
+        // SAFETY: 2 entries; our own process.
+        let ok = unsafe {
+            K32QueryWorkingSetEx(
+                GetCurrentProcess(),
+                ends.as_mut_ptr().cast(),
+                (2 * size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32,
+            )
+        } != 0;
+        let end_ok = |e: &PSAPI_WORKING_SET_EX_INFORMATION, addr: usize| {
+            // SAFETY: filled in by K32QueryWorkingSetEx.
+            let valid = ok && unsafe { e.VirtualAttributes.Flags } & 1 != 0;
+            let mut byte = [0u8];
+            valid || crate::host::read_into(addr as *const u8, &mut byte)
+        };
+        if !end_ok(&ends[0], p0) && !end_ok(&ends[1], p1) {
+            return 0;
+        }
     }
     // By 64 KiB block, one page asked of each: the title's memory is
     // mapped in blocks of that size (the console's page), and the
     // answer is a measure of how much of a texture has arrived, not a
-    // promise that every byte can be read. By page, a texture half there
-    // cost a failed kernel read for each of its missing pages at each
-    // asking: 1,663 textures "uploaded in part", asked every frame, took
-    // 90-160 ms a frame.
-    const BLOCK: usize = 64 << 10;
-    const KERNEL_PAGE: usize = 4096;
-    let last_byte = start.saturating_add(len - 1);
-    let (first, last) = (start / BLOCK, last_byte / BLOCK);
-    // SAFETY: plain data.
-    let mut info: [PSAPI_WORKING_SET_EX_INFORMATION; 256] = unsafe { std::mem::zeroed() };
+    // promise that every byte can be read.
+    let mut info: [MaybeUninit<PSAPI_WORKING_SET_EX_INFORMATION>; 1024] = [const { MaybeUninit::uninit() }; 1024];
     let mut there = 0u64;
     let mut block = first;
-    while block <= last {
+    'outer: while block <= last {
         let n = (last - block + 1).min(info.len());
-        for (i, entry) in info[..n].iter_mut().enumerate() {
+        for (i, slot) in info[..n].iter_mut().enumerate() {
             let lo = ((block + i) * BLOCK).max(start);
+            // SAFETY: PSAPI_WORKING_SET_EX_INFORMATION is POD; VirtualAttributes zeroed explicitly.
+            let mut entry: PSAPI_WORKING_SET_EX_INFORMATION = unsafe { std::mem::zeroed() };
             entry.VirtualAddress = (lo & !(KERNEL_PAGE - 1)) as *mut _;
+            slot.write(entry);
         }
-        // SAFETY: `n` entries of the size given; our own process.
+        // SAFETY: `n` initialized entries of the size given; our own process.
         let asked = unsafe {
             K32QueryWorkingSetEx(
                 GetCurrentProcess(),
@@ -725,16 +792,57 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
                 (n * size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32,
             )
         } != 0;
-        for (i, entry) in info[..n].iter().enumerate() {
+        let mut i = 0usize;
+        while i < n {
             let base = (block + i) * BLOCK;
             let lo = base.max(start);
             let hi = base.saturating_add(BLOCK).min(end);
             let probe = (lo & !(KERNEL_PAGE - 1)) as *const u8;
-            // SAFETY: plain data the query filled in.
-            let valid = asked && unsafe { entry.VirtualAttributes.Flags } & 1 != 0;
+            // SAFETY: initialized above and filled in by K32QueryWorkingSetEx.
+            let valid = asked && unsafe { info[i].assume_init_ref().VirtualAttributes.Flags } & 1 != 0;
             let mut byte = [0u8];
             if valid || crate::host::read_into(probe, &mut byte) {
                 there += (hi - lo) as u64;
+                i += 1;
+            } else {
+                // Only pay the ~8.8 ms VirtualQuery page-table walk when a large
+                // tail of unmapped blocks remains and the next block is also not
+                // resident in the working set.
+                let remaining = last - (block + i);
+                let next_invalid = i + 1 < n
+                    // SAFETY: `info[i + 1]` was initialized above and filled by K32QueryWorkingSetEx.
+                    && !(asked && unsafe { info[i + 1].assume_init_ref().VirtualAttributes.Flags } & 1 != 0);
+                if remaining >= 64 && next_invalid {
+                    use windows_sys::Win32::System::Memory::{
+                        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+                    };
+                    let mut mbi = MaybeUninit::<MEMORY_BASIC_INFORMATION>::uninit();
+                    // SAFETY: querying our own process address space into a validly sized out-struct.
+                    let queried = unsafe {
+                        VirtualQuery(probe.cast(), mbi.as_mut_ptr(), size_of::<MEMORY_BASIC_INFORMATION>())
+                    };
+                    if queried != 0 {
+                        // SAFETY: VirtualQuery succeeded and initialized `mbi`.
+                        let mbi = unsafe { mbi.assume_init() };
+                        let inaccessible = mbi.State != MEM_COMMIT
+                            || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0;
+                        if inaccessible && mbi.RegionSize > 0 {
+                            let region_end = (mbi.BaseAddress as usize)
+                                .saturating_add(mbi.RegionSize)
+                                .min(end);
+                            let skip_to_block = region_end / BLOCK;
+                            if skip_to_block > block + i {
+                                if skip_to_block < block + n {
+                                    i = skip_to_block - block;
+                                    continue;
+                                }
+                                block = skip_to_block;
+                                continue 'outer;
+                            }
+                        }
+                    }
+                }
+                i += 1;
             }
         }
         block += n;

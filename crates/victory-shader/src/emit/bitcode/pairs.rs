@@ -206,12 +206,13 @@ impl Module {
         if !one_wave && self.holds_group_memory_besides(own) {
             return Err(MEMORY);
         }
-        let (rpo, preds, _) = self.analyze();
+        let cfg = self.analyze();
+        let rpo = &cfg.rpo;
         let n = self.blocks.len();
         let count = self.insts.len();
         // post-dominators: the reversed graph from an exit node behind every return
         let mut back: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
-        for &b in &rpo {
+        for &b in rpo {
             let s = successors(self.blocks[b].term);
             if s.is_empty() {
                 back[n].push(b);
@@ -233,7 +234,7 @@ impl Module {
             loop {
                 let mut more = false;
                 let joins: HashSet<usize> = join.values().copied().collect();
-                for &b in &rpo {
+                for &b in rpo {
                     let regional = head[b].is_some();
                     let joined = joins.contains(&b);
                     for (k, &i) in self.blocks[b].phis.iter().chain(&self.blocks[b].body).enumerate() {
@@ -271,7 +272,7 @@ impl Module {
             let was = join.clone();
             head.fill(None);
             join.clear();
-            for &h in &rpo {
+            for &h in rpo {
                 if head[h].is_some() {
                     continue;
                 }
@@ -300,10 +301,10 @@ impl Module {
                     stack.extend(successors(self.blocks[x].term).iter().copied());
                 }
                 let inside = |p: usize| p == h || head[p] == Some(h);
-                if region.iter().any(|&x| !preds[x].iter().all(|&p| inside(p))) {
+                if region.iter().any(|&x| !cfg.preds(x).iter().all(|&p| inside(p))) {
                     return Err(ENTERED);
                 }
-                if !preds[j].iter().all(|&p| inside(p)) {
+                if !cfg.preds(j).iter().all(|&p| inside(p)) {
                     return Err(JOINED);
                 }
                 join.insert(h, j);
@@ -327,7 +328,7 @@ impl Module {
                 }
             });
         }
-        for &b in &rpo {
+        for &b in rpo {
             for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
                 let inst = &self.insts[i as usize];
                 if let Some((ptr, reads, writes)) = access(&inst.op) {
@@ -408,7 +409,7 @@ impl Module {
         {
             return Err(ORDER_IN_REGION);
         }
-        for &b in &rpo {
+        for &b in rpo {
             for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
                 let inst = &self.insts[i as usize];
                 let mut bad = false;
@@ -479,7 +480,7 @@ impl Module {
             flat: [flat_a, flat_b],
         };
         // (every lane's own number and thread index, wherever they are asked for)
-        for &b in &rpo {
+        for &b in rpo {
             for &i in &p.m.blocks[b].body {
                 match p.m.dx_code(i) {
                     Some(WAVE_LANE_INDEX) => {
@@ -492,7 +493,7 @@ impl Module {
                 }
             }
         }
-        for &b in &rpo {
+        for &b in rpo {
             if p.head[b].is_some() {
                 continue; // with its region
             }
@@ -569,9 +570,11 @@ impl Module {
     /// instruction stands in one block. The rewrite's own check: a module that fails it is
     /// not written.
     fn well_formed(&self) -> Result<(), Why> {
-        let (rpo, preds, idom) = self.analyze();
+        let cfg = self.analyze();
+        let rpo = &cfg.rpo;
+        let idom = &cfg.idom;
         let mut place: Vec<Option<(usize, usize)>> = vec![None; self.insts.len()];
-        for &b in &rpo {
+        for &b in rpo {
             let blk = &self.blocks[b];
             for (k, &i) in blk.phis.iter().chain(&blk.body).enumerate() {
                 if place[i as usize].replace((b, k)).is_some() {
@@ -593,7 +596,7 @@ impl Module {
             V::Inst(x) => place[x as usize].is_some_and(|(d, _)| dominates(d, b)),
             _ => true,
         };
-        for &b in &rpo {
+        for &b in rpo {
             let blk = &self.blocks[b];
             for (k, &i) in blk.phis.iter().chain(&blk.body).enumerate() {
                 let inst = &self.insts[i as usize];
@@ -602,7 +605,7 @@ impl Module {
                         return Err(MALFORMED);
                     }
                     let mut from: Vec<usize> = inc.iter().map(|x| x.1).collect();
-                    let mut want = preds[b].clone();
+                    let mut want = cfg.preds(b).to_vec();
                     from.sort_unstable();
                     want.sort_unstable();
                     want.dedup();

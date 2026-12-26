@@ -639,10 +639,24 @@ struct Open {
     openers: u32,
 }
 
-static OPEN: Mutex<BTreeMap<usize, Open>> = Mutex::new(BTreeMap::new());
+#[cfg(feature = "diagnostics")]
+type OpenMap = BTreeMap<usize, Open>;
+#[cfg(not(feature = "diagnostics"))]
+type OpenMap = crate::host::FastMap<usize, Open>;
 
-fn open() -> std::sync::MutexGuard<'static, BTreeMap<usize, Open>> {
+#[cfg(feature = "diagnostics")]
+static OPEN: Mutex<OpenMap> = Mutex::new(BTreeMap::new());
+#[cfg(not(feature = "diagnostics"))]
+static OPEN: std::sync::LazyLock<Mutex<OpenMap>> =
+    std::sync::LazyLock::new(|| Mutex::new(Default::default()));
+
+fn open() -> std::sync::MutexGuard<'static, OpenMap> {
     OPEN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[inline]
+fn in_tracked_heap(addr: usize) -> bool {
+    crate::regions::in_wc_heap(addr, 0) || crate::regions::in_coherent(addr, 0)
 }
 
 /// `tex_lock` returned true for `lock`: a lock that may write (any mode
@@ -654,7 +668,11 @@ pub fn locked(lock: Lock) {
     }
     // A readback object: a read lock finds the newest copy landed, counted
     // by what that is (`crate::copyback::readbacks`).
-    if let Some(rb) = lock.resource.and_then(|r| crate::copyback::readbacks::at(r.memory)) {
+    if let Some(r) = lock.resource
+        && !r.texture()
+        && in_tracked_heap(r.memory)
+        && let Some(rb) = crate::copyback::readbacks::at(r.memory)
+    {
         crate::copyback::readbacks::locked(&rb, lock.mode == 1);
         return;
     }
@@ -673,6 +691,7 @@ pub fn locked(lock: Lock) {
     // there, which title memory does not hold (must be 0).
     if lock.mode == 1 {
         if let Some(resource) = lock.resource
+            && !resource.texture()
             && is_taken(&resource)
         {
             if READ_LOCKS_TAKEN.fetch_add(1, Relaxed) == 0 {
@@ -717,10 +736,20 @@ pub fn locked(lock: Lock) {
 /// object at the lock's resource's memory, else the one holding its
 /// pointer.
 fn lock_object(lock: &Lock) -> Option<std::sync::Arc<crate::bufobj::Object>> {
-    let object = lock
-        .resource
-        .and_then(|resource| crate::bufobj::at(resource.memory))
-        .or_else(|| crate::bufobj::holding(lock.ptr))?;
+    if let Some(resource) = lock.resource {
+        if resource.texture() {
+            return None;
+        }
+        if in_tracked_heap(resource.memory)
+            && let Some(object) = crate::bufobj::at(resource.memory)
+        {
+            return object.in_class().then_some(object);
+        }
+    }
+    if !in_tracked_heap(lock.ptr) {
+        return None;
+    }
+    let object = crate::bufobj::holding(lock.ptr)?;
     object.in_class().then_some(object)
 }
 
@@ -752,7 +781,11 @@ pub fn unlocking(lock: Lock) {
         return;
     }
     // A readback object: a CPU write found at the close goes up whole.
-    if let Some(rb) = lock.resource.and_then(|r| crate::copyback::readbacks::at(r.memory)) {
+    if let Some(r) = lock.resource
+        && !r.texture()
+        && in_tracked_heap(r.memory)
+        && let Some(rb) = crate::copyback::readbacks::at(r.memory)
+    {
         crate::copyback::readbacks::closing(&rb);
         return;
     }

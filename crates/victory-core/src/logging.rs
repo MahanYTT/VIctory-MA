@@ -48,7 +48,7 @@ use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -250,11 +250,40 @@ pub fn worker_thread_id() -> Option<u32> {
     Some(unsafe { GetThreadId(worker.as_raw_handle()) })
 }
 
+const POOL_CAP: usize = 128;
+const MAX_RECYCLED_CAP: usize = 4096;
+
+struct UrgentError {
+    state: Mutex<(Option<Vec<u8>>, bool)>,
+    done: Condvar,
+}
+
 enum LogMsg {
     Line(Vec<u8>),
-    // The caller can reclaim an error still waiting in the queue on timeout.
-    Error(Arc<Mutex<Option<Vec<u8>>>>),
+    // The caller can reclaim an error still waiting in the queue on timeout,
+    // and wakes immediately on `done` as soon as the worker persists it.
+    Error(Arc<UrgentError>),
     Flush(SyncSender<()>),
+}
+
+fn take_buf(pool: &Mutex<Vec<Vec<u8>>>) -> Vec<u8> {
+    if let Ok(mut free) = pool.try_lock()
+        && let Some(mut buf) = free.pop()
+    {
+        buf.clear();
+        return buf;
+    }
+    Vec::with_capacity(256)
+}
+
+fn recycle_buf(pool: &Mutex<Vec<Vec<u8>>>, mut buf: Vec<u8>) {
+    if buf.capacity() <= MAX_RECYCLED_CAP
+        && let Ok(mut free) = pool.try_lock()
+        && free.len() < POOL_CAP
+    {
+        buf.clear();
+        free.push(buf);
+    }
 }
 
 // Close admission in the same atomic operation that snapshots the count.
@@ -270,6 +299,7 @@ thread_local! {
 struct Queue {
     // Fields drop in order: close the channel before joining its reader.
     tx: SyncSender<LogMsg>,
+    pool: Arc<Mutex<Vec<Vec<u8>>>>,
     dropped: Arc<AtomicU64>,
     submitted: AtomicU64,
     written: Arc<AtomicU64>,
@@ -289,6 +319,8 @@ impl Drop for ShutdownGuard {
 impl Queue {
     fn start(stderr: impl Write + Send + 'static, file: Option<Arc<File>>) -> io::Result<Self> {
         let (tx, rx) = mpsc::sync_channel(QUEUE_CAP);
+        let pool = Arc::new(Mutex::new(Vec::with_capacity(32)));
+        let worker_pool = pool.clone();
         let dropped = Arc::new(AtomicU64::new(0));
         let count = dropped.clone();
         let written = Arc::new(AtomicU64::new(0));
@@ -296,10 +328,11 @@ impl Queue {
         let worker = thread::Builder::new()
             .name("victory-log".into())
             .spawn(move || {
-                drain(rx, &count, &completed, stderr, file.as_deref());
+                drain(rx, &worker_pool, &count, &completed, stderr, file.as_deref());
             })?;
         Ok(Self {
             tx,
+            pool,
             dropped,
             submitted: AtomicU64::new(0),
             written,
@@ -318,9 +351,12 @@ impl Queue {
     }
 
     fn enqueue_line(&self, buf: Vec<u8>) {
-        if self.tx.try_send(LogMsg::Line(buf)).is_err() {
+        if let Err(TrySendError::Full(LogMsg::Line(buf)) | TrySendError::Disconnected(LogMsg::Line(buf))) =
+            self.tx.try_send(LogMsg::Line(buf))
+        {
             self.submitted.fetch_sub(1, Ordering::Relaxed);
             self.dropped.fetch_add(1, Ordering::Relaxed);
+            recycle_buf(&self.pool, buf);
         }
     }
 
@@ -419,27 +455,41 @@ impl AsyncMakeWriter {
             return self.direct(&buf);
         };
         if !queue.reserve() {
-            return if DIRECT_STDERR.get() {
-                self.direct(&buf)
+            if DIRECT_STDERR.get() {
+                self.direct(&buf);
             } else {
-                self.write_file(&buf)
-            };
+                self.write_file(&buf);
+            }
+            recycle_buf(&queue.pool, buf);
+            return;
         }
         if !urgent {
             queue.enqueue_line(buf);
             return;
         }
 
-        let pending = Arc::new(Mutex::new(Some(buf)));
-        let queued = queue.tx.try_send(LogMsg::Error(pending.clone())).is_ok();
-        if !queued || !queue.flush(ERROR_TIMEOUT) {
-            let buf = pending.lock().unwrap().take();
-            if let Some(buf) = buf {
+        let pending = Arc::new(UrgentError {
+            state: Mutex::new((Some(buf), false)),
+            done: Condvar::new(),
+        });
+        if queue.tx.try_send(LogMsg::Error(pending.clone())).is_ok() {
+            let guard = pending.state.lock().unwrap_or_else(|e| e.into_inner());
+            let (mut guard, _) = pending
+                .done
+                .wait_timeout_while(guard, ERROR_TIMEOUT, |s| !s.1)
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(buf) = guard.0.take() {
+                drop(guard);
                 // The worker skips reclaimed errors. Keep the reservation
                 // until the fallback write finishes, even on a full queue.
                 self.write_file(&buf);
                 queue.submitted.fetch_sub(1, Ordering::Relaxed);
+                recycle_buf(&queue.pool, buf);
             }
+        } else if let Some(buf) = pending.state.lock().unwrap_or_else(|e| e.into_inner()).0.take() {
+            self.write_file(&buf);
+            queue.submitted.fetch_sub(1, Ordering::Relaxed);
+            recycle_buf(&queue.pool, buf);
         }
     }
 }
@@ -448,9 +498,13 @@ impl<'a> MakeWriter<'a> for AsyncMakeWriter {
     type Writer = LineWriter<'a>;
 
     fn make_writer(&'a self) -> Self::Writer {
+        let buf = match &self.queue {
+            Some(queue) => take_buf(&queue.pool),
+            None => Vec::with_capacity(256),
+        };
         LineWriter {
             output: self,
-            buf: Vec::with_capacity(256),
+            buf,
             urgent: false,
         }
     }
@@ -513,6 +567,7 @@ fn plain_text<'a>(mut line: &'a [u8], scratch: &'a mut Vec<u8>) -> &'a [u8] {
 
 fn drain(
     rx: Receiver<LogMsg>,
+    pool: &Mutex<Vec<Vec<u8>>>,
     dropped: &AtomicU64,
     written: &AtomicU64,
     stderr: impl Write,
@@ -520,7 +575,21 @@ fn drain(
 ) {
     let mut stderr = BufWriter::new(stderr);
     let mut file = file.map(BufWriter::new);
+    let mut play_log: Option<BufWriter<&'static File>> = None;
     let mut scratch = Vec::new();
+    let write_plain = |plain: &[u8],
+                       file: &mut Option<BufWriter<&File>>,
+                       play_log: &mut Option<BufWriter<&'static File>>| {
+        if let Some(file) = file {
+            let _ = file.write_all(plain);
+        }
+        if play_log.is_none() {
+            *play_log = PLAY_LOG.get().map(|(_, f)| BufWriter::new(f.as_ref()));
+        }
+        if let Some(p) = play_log {
+            let _ = p.write_all(plain);
+        }
+    };
     loop {
         let first = rx.recv().ok();
         let closed = first.is_none();
@@ -533,21 +602,28 @@ fn drain(
                     buf
                 }
                 LogMsg::Error(pending) => {
-                    let Some(buf) = pending.lock().unwrap().take() else {
+                    let Some(buf) = pending.state.lock().unwrap_or_else(|e| e.into_inner()).0.take() else {
                         continue;
                     };
                     events += 1;
                     // Persist the error before a potentially blocked stderr write.
                     {
                         let plain = plain_text(&buf, &mut scratch);
+                        write_plain(plain, &mut file, &mut play_log);
                         if let Some(file) = &mut file {
-                            let _ = file.write_all(plain);
                             let _ = file.flush();
                         }
-                        write_play_log(plain);
-                        flush_play_log();
+                        if let Some(p) = &mut play_log {
+                            let _ = p.flush();
+                        }
+                    }
+                    {
+                        let mut st = pending.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.1 = true;
+                        pending.done.notify_one();
                     }
                     let _ = stderr.write_all(&buf);
+                    recycle_buf(pool, buf);
                     // Keep draining: a Flush queued behind this error must
                     // still get its ack in this pass, and the dropped-count
                     // notice below must not run mid-batch.
@@ -560,26 +636,23 @@ fn drain(
             };
             {
                 let plain = plain_text(&line, &mut scratch);
-                if let Some(file) = &mut file {
-                    let _ = file.write_all(plain);
-                }
-                write_play_log(plain);
+                write_plain(plain, &mut file, &mut play_log);
             }
             let _ = stderr.write_all(&line);
+            recycle_buf(pool, line);
         }
         let count = dropped.swap(0, Ordering::Relaxed);
         if count != 0 {
             let notice = format!("[logging: dropped {count} events while output was slow]\n");
-            if let Some(file) = &mut file {
-                let _ = file.write_all(notice.as_bytes());
-            }
-            write_play_log(notice.as_bytes());
+            write_plain(notice.as_bytes(), &mut file, &mut play_log);
             let _ = stderr.write_all(notice.as_bytes());
         }
         if let Some(file) = &mut file {
             let _ = file.flush();
         }
-        flush_play_log();
+        if let Some(p) = &mut play_log {
+            let _ = p.flush();
+        }
         let _ = stderr.flush();
         written.fetch_add(events, Ordering::Relaxed);
         if let Some(done) = ack {

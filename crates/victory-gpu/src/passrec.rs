@@ -637,12 +637,19 @@ pub(crate) fn before(
     };
     let id = NEXT.fetch_add(1, Relaxed);
     let list_id = list.id();
-    let program = p.stages.iter().map(|s| format!("{}:{}", s.shader.stage, s.shader.hash)).collect::<Vec<_>>().join(",");
+    let mut program = String::with_capacity(p.stages.len() * 20);
+    for (i, s) in p.stages.iter().enumerate() {
+        use std::fmt::Write;
+        if i != 0 {
+            program.push(',');
+        }
+        let _ = write!(program, "{}:{}", s.shader.stage, s.shader.hash);
+    }
     let toggle = TOGGLE.load(Relaxed);
     let mut exec = Exec {
         id,
         program,
-        what: what(),
+        what: if full { what() } else { String::new() },
         list: list_id,
         pos: 0,
         record_frame,
@@ -712,12 +719,23 @@ pub(crate) fn before(
         add(at::COUNTED, 1);
     }
     let mut pending = lock(&PENDING);
-    let execs = pending.get_or_insert_with(HashMap::new).entry(list_id).or_default();
+    let map = pending.get_or_insert_with(HashMap::new);
+    let execs = match map.entry(list_id) {
+        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+        std::collections::hash_map::Entry::Vacant(e) => {
+            PENDING_LISTS.fetch_add(1, std::sync::atomic::Ordering::Release);
+            e.insert(Vec::new())
+        }
+    };
     exec.pos = execs.len() as u32;
     execs.push(exec);
     drop(pending);
     Some(Token { list: list_id, id, record_frame, outputs })
 }
+
+/// Number of lists currently in `PENDING` so `submitted()` skips locking
+/// `PENDING` when no watched executions were recorded.
+static PENDING_LISTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// The title's clear of `resource` on `list` (`what`: its value and
 /// rectangles), a line among the list's recorded executions with no copy
@@ -745,7 +763,14 @@ pub(crate) fn clear(list: &HostList, resource: usize, what: impl FnOnce() -> Str
         consts: Vec::new(),
     };
     let mut pending = lock(&PENDING);
-    let execs = pending.get_or_insert_with(HashMap::new).entry(list_id).or_default();
+    let map = pending.get_or_insert_with(HashMap::new);
+    let execs = match map.entry(list_id) {
+        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+        std::collections::hash_map::Entry::Vacant(e) => {
+            PENDING_LISTS.fetch_add(1, std::sync::atomic::Ordering::Release);
+            e.insert(Vec::new())
+        }
+    };
     exec.pos = execs.len() as u32;
     execs.push(exec);
 }
@@ -1044,7 +1069,14 @@ pub(crate) fn submitted(list: &HostList) {
         s.1 += 1;
         s.1 - 1
     };
-    let Some(mut execs) = lock(&PENDING).as_mut().and_then(|p| p.remove(&list.id())) else {
+    if PENDING_LISTS.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
+    let Some(mut execs) = lock(&PENDING).as_mut().and_then(|p| {
+        let removed = p.remove(&list.id())?;
+        PENDING_LISTS.store(p.len(), std::sync::atomic::Ordering::Release);
+        Some(removed)
+    }) else {
         return;
     };
     let frame = crate::queue::presented() + 1;
@@ -1064,8 +1096,10 @@ pub(crate) fn submitted(list: &HostList) {
         with_alloc(|a| {
             let mut set = |dest: &Dest| {
                 if let Dest::Pool { chunk, offset, .. } = *dest
-                    && let Some(entry) = a.chunks.get_mut(chunk).and_then(|ch| ch.entries.iter_mut().find(|e| e.offset == offset))
+                    && let Some(ch) = a.chunks.get_mut(chunk)
+                    && let Ok(idx) = ch.entries.binary_search_by_key(&offset, |e| e.offset)
                 {
+                    let entry = &mut ch.entries[idx];
                     entry.ordinal = Some(ordinal);
                     entry.path = Some(folder.join(format!("f{frame}-{}", entry.tail)));
                 }
@@ -1176,6 +1210,7 @@ pub(crate) fn presented(frame: u64) {
                 lost += if old { v.len() as u64 } else { 0 };
                 !old
             });
+            PENDING_LISTS.store(p.len(), std::sync::atomic::Ordering::Release);
             add(at::PENDING_LOST, lost);
         }
     }
@@ -1266,10 +1301,12 @@ fn write_file(path: &Path, head: Option<[u32; 5]>, bytes: &[u8]) -> u64 {
     use std::io::Write;
     let made = std::fs::File::create(path).and_then(|mut f| {
         if let Some(h) = head {
-            f.write_all(b"PRB1")?;
-            for w in h {
-                f.write_all(&w.to_le_bytes())?;
+            let mut buf = [0u8; 24];
+            buf[0..4].copy_from_slice(b"PRB1");
+            for (i, w) in h.into_iter().enumerate() {
+                buf[4 + i * 4..8 + i * 4].copy_from_slice(&w.to_le_bytes());
             }
+            f.write_all(&buf)?;
         }
         f.write_all(bytes)
     });

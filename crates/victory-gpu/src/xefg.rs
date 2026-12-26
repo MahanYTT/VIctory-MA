@@ -349,6 +349,9 @@ struct Running {
     tagged: bool,
     /// The frame id last given to `xellSleep`.
     slept: Option<u32>,
+    /// Exponential backoff (frames) after consecutive FG generation failures.
+    fg_cooldown: u32,
+    fg_streak: u32,
     meter: Meter,
 }
 
@@ -554,7 +557,7 @@ fn build(
     );
     let running = Running {
         fg: generation.transfer(), xell: latency.transfer(), id: 0, flags, enabled: false,
-        tagged: false, slept: None, meter: Meter::new(),
+        tagged: false, slept: None, fg_cooldown: 0, fg_streak: 0, meter: Meter::new(),
     };
     Ok((swap_chain, running, interpolated + 1))
 }
@@ -585,11 +588,25 @@ pub(crate) fn tag(
     hudless_state: D3D12_RESOURCE_STATES,
     size: [u32; 2],
 ) -> Option<[ID3D12Resource; 2]> {
+    let api = api()?;
+    // Claim and run any blocking `xellSleep` outside `RUNNING` so other
+    // threads querying FG state never stall behind XeLL's frame pacing wait.
+    let pending_sleep = {
+        let mut running = held();
+        let r = running.as_mut()?;
+        claim_sleep(&mut r.slept, r.id).then_some((r.xell as usize, r.id))
+    };
+    if let Some((xell_raw, sleep_id)) = pending_sleep {
+        let ms = run_sleep(api, xell_raw as Handle, sleep_id);
+        let mut running = held();
+        if let Some(r) = running.as_mut() {
+            r.meter.sleep_ms += f64::from(ms);
+            r.meter.sleep_longest_ms = r.meter.sleep_longest_ms.max(ms);
+        }
+    }
     let mut running = held();
     let r = running.as_mut()?;
-    let api = api()?;
     let id = r.id;
-    sleep(api, r);
     // SAFETY: a live XeLL context; markers of the frame's id.
     unsafe {
         for marker in [XELL_SIMULATION_START, XELL_SIMULATION_END, XELL_RENDERSUBMIT_START] {
@@ -597,6 +614,11 @@ pub(crate) fn tag(
         }
     }
     r.tagged = false;
+    if r.fg_cooldown > 0 {
+        r.fg_cooldown -= 1;
+        set_enabled(api, r, false);
+        return None;
+    }
     let Some(input) = crate::dlssfg::take_for_xefg() else {
         r.meter.untagged += 1;
         set_enabled(api, r, false);
@@ -665,19 +687,15 @@ fn claim_sleep(slept: &mut Option<u32>, id: u32) -> bool {
     slept.replace(id) != Some(id)
 }
 
-/// XeLL's wait before the frame of `r.id`, once per id: the first XeLL call with a new id while latency reduction is on.
-fn sleep(api: &Api, r: &mut Running) {
-    if claim_sleep(&mut r.slept, r.id) {
-        let started = std::time::Instant::now();
-        // SAFETY: a live XeLL context.
-        let code = unsafe { (api.xell_sleep)(r.xell, r.id) };
-        if code != SUCCESS {
-            tracing::warn!(code, id = r.id, "XeLL sleep failed");
-        }
-        let ms = started.elapsed().as_secs_f32() * 1000.0;
-        r.meter.sleep_ms += f64::from(ms);
-        r.meter.sleep_longest_ms = r.meter.sleep_longest_ms.max(ms);
+/// Runs XeLL's wait for `id` without holding `RUNNING`.
+fn run_sleep(api: &Api, xell: Handle, id: u32) -> f32 {
+    let started = std::time::Instant::now();
+    // SAFETY: `Running` lives for the process once created; `xell` is a live XeLL context.
+    let code = unsafe { (api.xell_sleep)(xell, id) };
+    if code != SUCCESS {
+        tracing::warn!(code, id, "XeLL sleep failed");
     }
+    started.elapsed().as_secs_f32() * 1000.0
 }
 
 fn set_enabled(api: &Api, r: &mut Running, on: bool) {
@@ -708,34 +726,52 @@ pub(crate) fn before_present() {
 
 /// Right after the present call: what the present showed.
 pub(crate) fn after_present() {
-    let mut running = held();
-    let Some(r) = running.as_mut() else { return };
     let Some(api) = api() else { return };
-    let mut status = PresentStatus::default();
-    // SAFETY: live contexts and room for the answer.
-    unsafe {
-        (api.xell_marker)(r.xell, r.id, XELL_PRESENT_END);
-        (api.last_status)(r.fg, &mut status);
-    }
-    r.id = r.id.wrapping_add(1);
-    r.meter.presented(status.frames_presented);
-    // The next frame starts here on the presenting thread: XeLL's wait for it.
-    sleep(api, r);
-    if r.enabled && status.frame_gen_result < 0 {
-        // Said for the first few: generation is enabled again at the next tagged frame, so a lasting failure would
-        // otherwise say it every other frame.
-        static SAID: AtomicU32 = AtomicU32::new(0);
-        if SAID.fetch_add(1, Relaxed) < 20 {
-            tracing::warn!(result = status.frame_gen_result, "XeSS frame generation: generating failed; paused for this frame");
+    let pending_sleep = {
+        let mut running = held();
+        let Some(r) = running.as_mut() else { return };
+        let mut status = PresentStatus::default();
+        // SAFETY: live contexts and room for the answer.
+        unsafe {
+            (api.xell_marker)(r.xell, r.id, XELL_PRESENT_END);
+            (api.last_status)(r.fg, &mut status);
         }
-        set_enabled(api, r, false);
-        return;
-    }
-    if status.frames_presented > 1 {
-        if GENERATED.fetch_add(u64::from(status.frames_presented - 1), Relaxed) == 0 {
-            tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
+        r.id = r.id.wrapping_add(1);
+        r.meter.presented(status.frames_presented);
+        if r.enabled && status.frame_gen_result < 0 {
+            // Back off exponentially so a persistent FG failure does not
+            // thrash `SetEnabled(true/false)` every other frame.
+            static SAID: AtomicU32 = AtomicU32::new(0);
+            if SAID.fetch_add(1, Relaxed) < 20 {
+                tracing::warn!(
+                    result = status.frame_gen_result,
+                    "XeSS frame generation: generating failed; paused with backoff"
+                );
+            }
+            set_enabled(api, r, false);
+            r.fg_streak = r.fg_streak.saturating_add(1);
+            r.fg_cooldown = (1u32 << r.fg_streak.min(6)).clamp(2, 120);
+            return;
         }
-        SHOWN_EACH.store(status.frames_presented, Relaxed);
+        if status.frames_presented > 1 {
+            r.fg_streak = 0;
+            r.fg_cooldown = 0;
+            if GENERATED.fetch_add(u64::from(status.frames_presented - 1), Relaxed) == 0 {
+                tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
+            }
+            SHOWN_EACH.store(status.frames_presented, Relaxed);
+        }
+        // The next frame starts here on the presenting thread: claim XeLL's wait
+        // and execute it after releasing `RUNNING`.
+        claim_sleep(&mut r.slept, r.id).then_some((r.xell as usize, r.id))
+    };
+    if let Some((xell_raw, sleep_id)) = pending_sleep {
+        let ms = run_sleep(api, xell_raw as Handle, sleep_id);
+        let mut running = held();
+        if let Some(r) = running.as_mut() {
+            r.meter.sleep_ms += f64::from(ms);
+            r.meter.sleep_longest_ms = r.meter.sleep_longest_ms.max(ms);
+        }
     }
 }
 

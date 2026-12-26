@@ -130,10 +130,25 @@ std::arch::global_asm!(
     ".seh_endprologue",
     "mov rdi, rcx",
     "mov rsi, rdx",
-    "mov rcx, r8",
-    "shr rcx, 7",
     ".globl victory_read_in_place_avx2_at",
     "victory_read_in_place_avx2_at:",
+    // Peel an unaligned 32-byte head to align `rdi` for the 128-byte store loop
+    // whenever `r8 >= 128` (eliminates 64-byte cache-line splits on stores).
+    "cmp r8, 128",
+    "jb 2f",
+    "mov rax, rdi",
+    "and eax, 31",
+    "jz 2f",
+    "mov r9d, 32",
+    "sub r9d, eax",
+    "vmovdqu ymm0, ymmword ptr [rsi]",
+    "vmovdqu ymmword ptr [rdi], ymm0",
+    "add rsi, r9",
+    "add rdi, r9",
+    "sub r8, r9",
+    "2:",
+    "mov rcx, r8",
+    "shr rcx, 7",
     "jz 3f",
     "4:",
     "vmovdqu ymm0, ymmword ptr [rsi]",
@@ -428,6 +443,9 @@ pub(crate) fn steps_line(frames: f64) {
 /// written): the caller then reads through the kernel or gives up. `dst`
 /// is mapped writable memory of ours of `len` bytes.
 pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
     #[cfg(target_arch = "x86_64")]
     {
         install();
@@ -467,6 +485,9 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
 /// faults, the vectored handler sends it to the failure return, and the
 /// kernel reads the range (counted as "the copy faulted").
 pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
     #[cfg(target_arch = "x86_64")]
     {
         install();

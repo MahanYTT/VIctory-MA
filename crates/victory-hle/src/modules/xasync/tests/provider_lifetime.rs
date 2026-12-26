@@ -1,6 +1,7 @@
 //! Provider overlap reported by pLexiiCoGrapher in VIctory-MA #1391.
 use super::*;
 use std::ptr::null;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
 
 // Keep every borrowed block and context on the worker even if a regression
@@ -337,7 +338,7 @@ fn termination_during_begin(early_success: bool) {
         let block = context.cast::<AsyncBlock>();
         let (probe, handle) = unsafe { (&*(*block).context.cast::<Probe>(), (*block).queue) };
         let q = queue(handle).unwrap();
-        let outstanding = lock(&q.accounting.term).outstanding;
+        let outstanding = q.accounting.outstanding() as usize;
         let _ = probe.drained.send((canceled, outstanding));
     }
     extern "system" fn completed(block: *mut AsyncBlock) {

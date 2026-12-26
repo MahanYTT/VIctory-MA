@@ -253,6 +253,33 @@ struct OwnedSnapshot {
     taken_count: usize,
     taken_min: usize,
     taken_max: usize,
+    taken_mask: u64,
+    taken_shift: u32,
+}
+
+impl OwnedSnapshot {
+    /// Conservative lock-free overlap test over the 64-bin occupancy mask
+    /// spanning `[taken_min, taken_max)`. Returning `false` proves zero
+    /// overlap with any `Owner::Taken` entry without touching `OWNED.table`.
+    #[inline]
+    fn taken_may_overlap(&self, at: usize, end: usize) -> bool {
+        if self.taken_count == 0 || !(self.taken_min < end && at < self.taken_max) {
+            return false;
+        }
+        if self.taken_count == 1 || self.taken_mask == u64::MAX {
+            return true;
+        }
+        let lo = at.max(self.taken_min) - self.taken_min;
+        let hi = end.min(self.taken_max).saturating_sub(1) - self.taken_min;
+        let b0 = (lo >> self.taken_shift).min(63) as u32;
+        let b1 = (hi >> self.taken_shift).min(63) as u32;
+        let query_mask = if b1 - b0 >= 63 {
+            u64::MAX
+        } else {
+            ((1u64 << (b1 - b0 + 1)) - 1) << b0
+        };
+        (self.taken_mask & query_mask) != 0
+    }
 }
 
 /// Cache-line-isolated seqlock summary of [`OwnedTable`].
@@ -260,9 +287,9 @@ struct OwnedSnapshot {
 /// Writers hold `OwnedIndex::table.write()`, so publishers are strictly
 /// serialized. Readers take zero locks and zero atomic RMWs for the common
 /// cases (single alias pool, zero/single taken buffer, or any query outside
-/// the live pool/taken bounding boxes). An address inside a multi-entry
-/// span, an overlapping table, or a concurrent publish can require the
-/// exact `table.read()` lookup.
+/// the live pool/taken bounding boxes or 64-bin occupancy mask). An address
+/// inside an occupied multi-entry bin, an overlapping table, or a concurrent
+/// publish can require the exact `table.read()` lookup.
 #[repr(align(64))]
 struct OwnedFast {
     seq: AtomicU64,
@@ -273,6 +300,8 @@ struct OwnedFast {
     taken_count: AtomicUsize,
     taken_min: AtomicUsize,
     taken_max: AtomicUsize,
+    taken_mask: AtomicU64,
+    taken_shift: std::sync::atomic::AtomicU32,
 }
 
 impl OwnedFast {
@@ -286,10 +315,39 @@ impl OwnedFast {
             taken_count: AtomicUsize::new(0),
             taken_min: AtomicUsize::new(usize::MAX),
             taken_max: AtomicUsize::new(0),
+            taken_mask: AtomicU64::new(0),
+            taken_shift: std::sync::atomic::AtomicU32::new(0),
         }
     }
 
     fn publish(&self, table: &OwnedTable) {
+        let (taken_mask, taken_shift) = if table.disjoint && table.taken_count > 1 {
+            let span = table.taken_max.saturating_sub(table.taken_min).max(1);
+            let shift = if span <= 64 {
+                0u32
+            } else {
+                let bits = usize::BITS - (span - 1).leading_zeros();
+                bits.saturating_sub(6)
+            };
+            let mut mask = 0u64;
+            for (&s, &(e, owner)) in &table.map {
+                if owner != Owner::Taken || e <= s {
+                    continue;
+                }
+                let b0 = ((s - table.taken_min) >> shift).min(63) as u32;
+                let b1 = ((e - 1 - table.taken_min) >> shift).min(63) as u32;
+                if b1 - b0 >= 63 {
+                    mask = u64::MAX;
+                    break;
+                }
+                mask |= ((1u64 << (b1 - b0 + 1)) - 1) << b0;
+            }
+            (mask, shift)
+        } else if table.taken_count == 1 {
+            (u64::MAX, 0)
+        } else {
+            (0, 0)
+        };
         let s = self.seq.load(Relaxed);
         debug_assert_eq!(s & 1, 0);
         self.seq.store(s.wrapping_add(1), Relaxed);
@@ -301,6 +359,8 @@ impl OwnedFast {
         self.taken_count.store(table.taken_count, Relaxed);
         self.taken_min.store(table.taken_min, Relaxed);
         self.taken_max.store(table.taken_max, Relaxed);
+        self.taken_mask.store(taken_mask, Relaxed);
+        self.taken_shift.store(taken_shift, Relaxed);
         self.seq.store(s.wrapping_add(2), Release);
     }
 
@@ -320,6 +380,8 @@ impl OwnedFast {
             taken_count: self.taken_count.load(Relaxed),
             taken_min: self.taken_min.load(Relaxed),
             taken_max: self.taken_max.load(Relaxed),
+            taken_mask: self.taken_mask.load(Relaxed),
+            taken_shift: self.taken_shift.load(Relaxed),
         };
         // Boehm (2012) §4: `fence(Acquire)` pairs with the writer's `fence(Release)`
         // after the odd `seq` store so relaxed payload loads cannot sink past the
@@ -356,7 +418,7 @@ impl OwnedIndex {
     #[inline]
     fn owned(&self, at: usize, len: usize) -> bool {
         let end = at.saturating_add(len.max(1));
-        if let Some(snap) = self.fast.snapshot() {
+        if at < end && let Some(snap) = self.fast.snapshot() {
             if snap.pool_count == 1 && snap.pool_min <= at && end <= snap.pool_max {
                 return true;
             }
@@ -364,7 +426,10 @@ impl OwnedIndex {
                 return true;
             }
             let maybe_pool = snap.pool_count > 1 && snap.pool_min <= at && end <= snap.pool_max;
-            let maybe_taken = snap.taken_count > 1 && snap.taken_min <= at && end <= snap.taken_max;
+            let maybe_taken = snap.taken_count > 1
+                && snap.taken_min <= at
+                && end <= snap.taken_max
+                && snap.taken_may_overlap(at, end);
             if !maybe_pool && !maybe_taken {
                 return false;
             }
@@ -375,7 +440,7 @@ impl OwnedIndex {
     #[inline]
     fn touches_owned(&self, at: usize, len: usize) -> bool {
         let end = at.saturating_add(len.max(1));
-        if let Some(snap) = self.fast.snapshot() {
+        if at < end && let Some(snap) = self.fast.snapshot() {
             if snap.pool_count == 1 && snap.pool_min < end && at < snap.pool_max {
                 return true;
             }
@@ -383,7 +448,7 @@ impl OwnedIndex {
                 return true;
             }
             let maybe_pool = snap.pool_count > 1 && snap.pool_min < end && at < snap.pool_max;
-            let maybe_taken = snap.taken_count > 1 && snap.taken_min < end && at < snap.taken_max;
+            let maybe_taken = snap.taken_count > 1 && snap.taken_may_overlap(at, end);
             if !maybe_pool && !maybe_taken {
                 return false;
             }
@@ -394,8 +459,8 @@ impl OwnedIndex {
     #[inline]
     fn touches_taken(&self, at: usize, len: usize) -> bool {
         let end = at.saturating_add(len.max(1));
-        if let Some(snap) = self.fast.snapshot() {
-            if snap.taken_count == 0 || !(snap.taken_min < end && at < snap.taken_max) {
+        if at < end && let Some(snap) = self.fast.snapshot() {
+            if !snap.taken_may_overlap(at, end) {
                 return false;
             }
             if snap.taken_count == 1 {
@@ -408,8 +473,11 @@ impl OwnedIndex {
     #[inline]
     fn in_taken(&self, at: usize, len: usize) -> bool {
         let end = at.saturating_add(len.max(1));
-        if let Some(snap) = self.fast.snapshot() {
-            if snap.taken_count == 0 || !(snap.taken_min <= at && end <= snap.taken_max) {
+        if at < end && let Some(snap) = self.fast.snapshot() {
+            if snap.taken_count == 0
+                || !(snap.taken_min <= at && end <= snap.taken_max)
+                || !snap.taken_may_overlap(at, end)
+            {
                 return false;
             }
             if snap.taken_count == 1 {
@@ -425,8 +493,8 @@ impl OwnedIndex {
 
     fn taken_meeting(&self, at: usize, len: usize) -> Vec<usize> {
         let end = at.saturating_add(len.max(1));
-        if let Some(snap) = self.fast.snapshot() {
-            if snap.taken_count == 0 || !(snap.taken_min < end && at < snap.taken_max) {
+        if at < end && let Some(snap) = self.fast.snapshot() {
+            if !snap.taken_may_overlap(at, end) {
                 return Vec::new();
             }
             if snap.taken_count == 1 {
@@ -444,8 +512,8 @@ impl OwnedIndex {
     /// (issue #266: windows over them show title memory's stale bytes).
     fn taken_ranges(&self, at: usize, len: usize) -> Vec<(usize, usize)> {
         let end = at.saturating_add(len.max(1));
-        if let Some(snap) = self.fast.snapshot() {
-            if snap.taken_count == 0 || !(snap.taken_min < end && at < snap.taken_max) {
+        if at < end && let Some(snap) = self.fast.snapshot() {
+            if !snap.taken_may_overlap(at, end) {
                 return Vec::new();
             }
             if snap.taken_count == 1 {
@@ -456,7 +524,8 @@ impl OwnedIndex {
             .filter(|r| r.2 == Owner::Taken)
             .map(|r| (r.0, r.1))
             .collect();
-        out.sort_unstable();
+        // `meeting()` iterates `.rev()`, so `out` is strictly descending.
+        out.reverse();
         out
     }
 
@@ -467,21 +536,48 @@ impl OwnedIndex {
     /// window of title memory covers it (issue #266).
     fn taken_gap(&self, address: usize, len: usize) -> Option<(usize, usize)> {
         let end = address.saturating_add(len.max(1));
-        let map = &self.read().map;
-        if meeting(map, address, end).any(|r| r.2 == Owner::Taken) {
-            return None;
+        if let Some(snap) = self.fast.snapshot() {
+            if snap.taken_count == 0 {
+                return Some((0, usize::MAX));
+            }
+            if snap.taken_count == 1 {
+                if snap.taken_min < end && address < snap.taken_max {
+                    return None;
+                }
+                return Some(if end <= snap.taken_min {
+                    (0, snap.taken_min)
+                } else {
+                    (snap.taken_max, usize::MAX)
+                });
+            }
+            if end <= snap.taken_min {
+                return Some((0, snap.taken_min));
+            }
+            if address >= snap.taken_max {
+                return Some((snap.taken_max, usize::MAX));
+            }
         }
-        let lo = map
-            .range(..address)
-            .rev()
-            .find(|(_, v)| v.1 == Owner::Taken)
-            .map(|(_, v)| v.0)
-            .unwrap_or(0);
+        let map = &self.read().map;
+        // Single reverse descent over `..end` both detects overlaps and finds `lo`
+        // (Taken ranges never overlap each other, so the first Taken with `e <= address`
+        // is the exact lower bound).
+        let mut lo = 0usize;
+        for (&s, &(e, owner)) in map.range(..end).rev() {
+            if owner != Owner::Taken {
+                continue;
+            }
+            if e > address {
+                return None;
+            }
+            if s < address {
+                lo = e;
+                break;
+            }
+        }
         let hi = map
-            .range(address..)
+            .range(end..)
             .find(|(_, v)| v.1 == Owner::Taken)
-            .map(|(&s, _)| s)
-            .unwrap_or(usize::MAX);
+            .map_or(usize::MAX, |(&s, _)| s);
         Some((lo, hi))
     }
 

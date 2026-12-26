@@ -109,22 +109,33 @@ impl Noted {
         held: &mut Vec<crate::resource::Held>,
         strict_readable: bool,
     ) -> Result<ID3D12Resource, String> {
-        let texture = prepared_texture(list, self.resource, name, held, [1, 1])?;
-        let copy = self
-            .copy
-            .upgrade()
-            .filter(|copy| copy.texture == texture)
-            .ok_or_else(|| format!("{name}: another texture now"))?;
+        // Verify handle identity and layout readability BEFORE calling
+        // `dlss::input_resource` (which records `list::uses` barrier tracking)
+        // and `list.keep`, avoiding spurious transitions on fallback frames.
+        let Some(copy) = self.copy.upgrade() else {
+            return Err(format!("{name}: another texture now"));
+        };
+        let Some(pinned) = crate::resource::held_texture(self.resource) else {
+            return Err(format!("{name}: texture released"));
+        };
+        let this = pinned.get();
+        if crate::resource::host_resource(this).is_none_or(|t| *t != copy.texture) {
+            return Err(format!("{name}: another texture now"));
+        }
         let layout = list.layout_of_now(&copy, 0);
         let readable = |layout| crate::barriers::holds(layout, crate::barriers::ACCESS_SHADER_RESOURCE);
-        if copy.rest().is_some()
+        if !(copy.rest().is_some()
             || (!strict_readable && layout == copy.layout_of(0))
-            || layout.is_some_and(readable)
+            || layout.is_some_and(readable))
         {
-            Ok(texture)
-        } else {
-            Err(format!("{name}: in layout {layout:?}, not readable"))
+            return Err(format!("{name}: in layout {layout:?}, not readable"));
         }
+        held.push(pinned);
+        let Some(tex) = crate::dlss::input_resource(list, this) else {
+            return Err(format!("{name}: no host copy"));
+        };
+        list.keep(tex);
+        Ok(tex.clone())
     }
 }
 
@@ -621,10 +632,12 @@ fn prepared_texture(
     let Some(tex) = crate::dlss::input_resource(list, this) else {
         return Err(format!("{name}: no host copy"));
     };
-    // SAFETY: live D3D12 resource.
-    let desc = unsafe { tex.GetDesc() };
-    if desc.Width < u64::from(least[0]) || desc.Height < least[1] {
-        return Err(format!("{name} is {}x{}, smaller than render {}x{}", desc.Width, desc.Height, least[0], least[1]));
+    if least[0] > 1 || least[1] > 1 {
+        // SAFETY: live D3D12 resource.
+        let desc = unsafe { tex.GetDesc() };
+        if desc.Width < u64::from(least[0]) || desc.Height < least[1] {
+            return Err(format!("{name} is {}x{}, smaller than render {}x{}", desc.Width, desc.Height, least[0], least[1]));
+        }
     }
     list.keep(tex);
     Ok(tex.clone())

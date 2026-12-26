@@ -21,7 +21,7 @@
 //!
 //! Controlled by `VICTORY_SPIN_FIXES` (default ON; set `0` to disable).
 
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::patch_util::{
     absolute_jump, env_enabled_by_default, holds, is_retail_1021, jump_near_stub_blake3,
@@ -29,7 +29,8 @@ use crate::patch_util::{
 };
 
 /// Maximum spin iterations before falling through to the title's slow wait (`+0x4BAB`).
-pub const CRITICAL_SPIN_CAP: u32 = 1024;
+/// Tuned for modern 65–140 cycle `PAUSE` latency (Intel 12th+ / AMD Zen 4/5).
+pub const CRITICAL_SPIN_CAP: u32 = 128;
 
 /// Owner word representing an unlocked critical section.
 const CS_FREE: u64 = 0xFFFF_FFFF_0000_0000;
@@ -60,17 +61,21 @@ fn critical_spin_stub(base: usize) -> Vec<u8> {
     code.extend(CS_FREE.to_le_bytes());
     let spin = code.len();
     code.extend([0x48, 0x8B, 0x06]); // mov rax, [rsi]
-    code.extend([0x4C, 0x39, 0xF0, 0x75, 0x07]); // cmp rax, r14; jne pause
+    code.extend([0x4C, 0x39, 0xF0, 0x75, 0x07]); // cmp rax, r14; jne check_retry
     code.extend([0xF0, 0x4C, 0x0F, 0xB1, 0x3E]); // lock cmpxchg [rsi], r15
     code.extend([0x74, 0x00]); // je acquired
     let to_acquired = code.len() - 1;
-    code.extend([0xF3, 0x90, 0xFF, 0xCD, 0x75]); // pause; dec ebp; jnz spin
+    // check_retry: skip redundant trailing pause once ebp reaches 0
+    code.extend([0xFF, 0xCD, 0x74, 0x00]); // dec ebp; jz exhausted
+    let to_exhausted_loop = code.len() - 1;
+    code.extend([0xF3, 0x90, 0xEB]); // pause; jmp spin
     code.push((spin as isize - (code.len() + 1) as isize) as i8 as u8);
     let exhausted = code.len();
     code.extend(absolute_jump(base + CRITICAL_SLOW));
     let acquired = code.len();
     code.extend(absolute_jump(base + CRITICAL_ACQUIRED));
     code[to_exhausted] = (exhausted - (to_exhausted + 1)) as u8;
+    code[to_exhausted_loop] = (exhausted - (to_exhausted_loop + 1)) as u8;
     code[to_acquired] = (acquired - (to_acquired + 1)) as u8;
     code
 }
@@ -236,38 +241,98 @@ unsafe fn mpmc_pop(base: usize, size: usize) -> Outcome {
 
 mod frameheap {
     use super::*;
-    use std::cell::Cell;
+
+    #[repr(align(64))]
+    struct AlignedEpoch(AtomicU64);
 
     static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
     /// Absolute addresses resolved from `FRAMEHEAP_LEAS`: alignments, bias, base, buffers, states.
     static TABLES: [AtomicUsize; 5] = [const { AtomicUsize::new(0) }; 5];
     static STANDALONE_TURN: AtomicUsize = AtomicUsize::new(0);
-    static EPOCH: AtomicU32 = AtomicU32::new(0);
+    /// Kept on its own cache line so frame flips never invalidate `TABLES` on worker cores;
+    /// 64-bit monotonic counter updated atomically via `fetch_add` (zero lost flips or ABA).
+    static EPOCH: AlignedEpoch = AlignedEpoch(AtomicU64::new(0));
 
     type Alloc = extern "system" fn(u64, u64, u64, u64, u64) -> u64;
 
-    pub(super) const PIECE: u32 = 8192;
+    pub(super) const PIECE: u32 = 8 * 1024;
     pub(super) const SMALL: u32 = 1024;
-    const HEAPS: usize = 6;
 
     #[derive(Clone, Copy)]
+    struct Span {
+        start: u32,
+        end: u32,
+    }
+
+    #[repr(align(64))]
+    struct ThreadPieces {
+        epoch: u64,
+        /// Compacted slots for heaps `[0, 4, 5]` x `[forward, reverse]`:
+        /// 8 + 3 * 2 * 8 = 56 bytes (fits inside one 64-byte cache line).
+        slots: [[Span; 2]; 3],
+    }
+
+    #[inline(always)]
+    fn piece_slot(heap: usize) -> Option<usize> {
+        match heap {
+            0 => Some(0),
+            4 => Some(1),
+            5 => Some(2),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    fn take_span(
+        span: &mut Span,
+        size: u32,
+        reverse: bool,
+        delta: u64,
+        align: u64,
+    ) -> Option<u32> {
+        if reverse {
+            let top = span.end.checked_sub(size)? & 0xFFFF_FF80;
+            let placed = u32::try_from(align_down(u64::from(top), delta, align)).ok()?;
+            if placed > top || placed < span.start {
+                return None;
+            }
+            span.end = placed;
+            Some(placed)
+        } else {
+            let placed = u32::try_from(align_up(u64::from(span.start), delta, align)).ok()?;
+            let end = placed.checked_add(size)?;
+            if placed < span.start || end > span.end {
+                return None;
+            }
+            span.start = end;
+            Some(placed)
+        }
+    }
+
+    #[cfg(test)]
+    #[derive(Clone, Copy)]
     pub(super) struct Piece {
-        pub(super) epoch: u32,
+        #[allow(dead_code)]
+        pub(super) epoch: u64,
         pub(super) start: u32,
         pub(super) end: u32,
     }
 
     thread_local! {
-        static PIECES: [[Cell<Piece>; 2]; HEAPS] = const {
-            [const { [const { Cell::new(Piece { epoch: 0, start: 0, end: 0 }) }; 2] }; HEAPS]
+        static PIECES: std::cell::UnsafeCell<ThreadPieces> = const {
+            std::cell::UnsafeCell::new(ThreadPieces {
+                epoch: 0,
+                slots: [[Span { start: 0, end: 0 }; 2]; 3],
+            })
         };
     }
 
     #[inline]
     pub(super) fn advance_epoch() {
-        EPOCH.store(EPOCH.load(Ordering::Relaxed).wrapping_add(1).max(1), Ordering::Release);
+        EPOCH.0.fetch_add(1, Ordering::AcqRel);
     }
 
+    #[cfg(test)]
     impl Piece {
         #[inline(always)]
         pub(super) fn take(
@@ -277,23 +342,11 @@ mod frameheap {
             delta: u64,
             align: u64,
         ) -> Option<u32> {
-            if reverse {
-                let top = self.end.checked_sub(size)? & 0xFFFF_FF80;
-                let placed = u32::try_from(align_down(u64::from(top), delta, align)).ok()?;
-                if placed > top || placed < self.start {
-                    return None;
-                }
-                self.end = placed;
-                Some(placed)
-            } else {
-                let placed = u32::try_from(align_up(u64::from(self.start), delta, align)).ok()?;
-                let end = placed.checked_add(size)?;
-                if placed < self.start || end > self.end {
-                    return None;
-                }
-                self.start = end;
-                Some(placed)
-            }
+            let mut span = Span { start: self.start, end: self.end };
+            let placed = take_span(&mut span, size, reverse, delta, align)?;
+            self.start = span.start;
+            self.end = span.end;
+            Some(placed)
         }
     }
 
@@ -303,9 +356,10 @@ mod frameheap {
     /// of CPU writes, causing `flip_ranges` to miss post-writeback small allocations.
     /// Bypass the piece cache on heaps `1..=3` (they still use fast binary-GCD/LCM CAS
     /// `bump()`).
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline(always)]
     pub(super) fn uses_piece_cache(heap: usize) -> bool {
-        heap < HEAPS && !matches!(heap, 1..=3)
+        piece_slot(heap).is_some()
     }
 
     #[inline(always)]
@@ -317,35 +371,44 @@ mod frameheap {
         delta: u64,
         align: u64,
     ) -> Option<u32> {
-        if size == 0 || size > SMALL || align > u64::from(SMALL) || !uses_piece_cache(heap) {
+        let idx = piece_slot(heap)?;
+        if size == 0 || size > SMALL || align > u64::from(SMALL) {
             return None;
         }
-        let epoch = EPOCH.load(Ordering::Acquire);
+        let epoch = EPOCH.0.load(Ordering::Acquire);
         if epoch == 0 {
             return None;
         }
-        PIECES
-            .try_with(|pieces| {
-                let slot = &pieces[heap][usize::from(reverse)];
-                let mut piece = slot.get();
-                if piece.epoch == epoch
-                    && let Some(placed) = piece.take(size, reverse, delta, align)
-                {
-                    slot.set(piece);
-                    return Some(placed);
-                }
-                let start = bump(state, PIECE, reverse, delta, 128)?;
-                piece = Piece {
-                    epoch,
-                    start,
-                    end: start + PIECE,
-                };
-                let placed = piece.take(size, reverse, delta, align);
-                slot.set(piece);
-                placed
-            })
-            .ok()
-            .flatten()
+        const KEEP_REMAINING: u32 = PIECE / 2;
+        PIECES.try_with(|cell| {
+            // SAFETY: `PIECES` is thread-local and `small()` is non-reentrant
+            // (`take_span` and `bump` never re-enter `PIECES`).
+            let cache = unsafe { &mut *cell.get() };
+            if cache.epoch != epoch {
+                cache.epoch = epoch;
+                cache.slots = [[Span { start: 0, end: 0 }; 2]; 3];
+            }
+            let slot = &mut cache.slots[idx][usize::from(reverse)];
+            if let Some(placed) = take_span(slot, size, reverse, delta, align) {
+                return Some(placed);
+            }
+            // Preserve a piece that still holds at least half a piece on a
+            // strict-alignment miss; roll a fresh piece once remaining drops
+            // below `KEEP_REMAINING` so aligned small requests stop bouncing
+            // on the shared global CAS cache line.
+            if slot.end.saturating_sub(slot.start) >= KEEP_REMAINING {
+                return bump(state, size, reverse, delta, align);
+            }
+            let piece_align = lcm(align, 128)
+                .filter(|&a| a <= u64::from(SMALL))
+                .unwrap_or_else(|| align.max(128));
+            let start = bump(state, PIECE, reverse, delta, piece_align)?;
+            *slot = Span {
+                start,
+                end: start + PIECE,
+            };
+            take_span(slot, size, reverse, delta, align)
+        }).ok().flatten()
     }
 
     extern "system" fn standalone_turn() -> u64 {
@@ -375,39 +438,48 @@ mod frameheap {
         }
     }
 
-    /// `table * caller / gcd`, avoiding 64-bit `div` for the title's power-of-two and `0x30`
-    /// alignments; `None` when either alignment is zero.
+    /// `table * caller / gcd`, avoiding 64-bit `div` for equal/identity and all
+    /// `{2^a, 3 * 2^b}` alignments; `None` when either alignment is zero.
     #[inline(always)]
     pub(super) fn lcm(table: u64, caller: u64) -> Option<u64> {
         if table == 0 || caller == 0 {
             return None;
         }
-        if table.is_power_of_two()
-            && caller.is_power_of_two()
-            && table.trailing_zeros() + caller.trailing_zeros() < 64
-        {
+        // Fast path: both alignments are powers of two (`lcm(2^a, 2^b) == max`).
+        if ((table & (table - 1)) | (caller & (caller - 1))) == 0 {
             return Some(table.max(caller));
         }
-        if table == 0x30 && caller.is_power_of_two() && caller <= 1 << 57 {
-            return Some(if caller <= 16 { 0x30 } else { caller * 3 });
+        if table == caller {
+            return Some(table);
         }
-        let lcm = table.wrapping_mul(caller) / gcd(table, caller);
-        (lcm != 0).then_some(lcm)
+        let t_tz = table.trailing_zeros();
+        let c_tz = caller.trailing_zeros();
+        let t_odd = table >> t_tz;
+        let c_odd = caller >> c_tz;
+        if matches!(t_odd, 1 | 3) && matches!(c_odd, 1 | 3) {
+            let odd = if t_odd == 3 || c_odd == 3 { 3u64 } else { 1u64 };
+            let shift = t_tz.max(c_tz);
+            return 1u64.checked_shl(shift)?.checked_mul(odd);
+        }
+        (table / gcd(table, caller)).checked_mul(caller).filter(|&v| v != 0)
     }
 
     #[inline(always)]
     fn rem(x: u64, align: u64) -> u64 {
         if align.is_power_of_two() {
-            x & (align - 1)
-        } else if align == 0x30 {
-            // 0x30 = 48 = 16 * 3; `y = x >> 4 < 2^60`, so `(y * ceil(2^65 / 3)) >> 65`
-            // computes exact `y / 3` without a 64-bit hardware `div`.
-            let y = x >> 4;
-            let q = ((u128::from(y) * 0xAAAA_AAAA_AAAA_AAABu128) >> 65) as u64;
-            ((y - q * 3) << 4) | (x & 15)
-        } else {
-            x % align
+            return x & (align - 1);
         }
+        // Covers `0x30` (48) and every `3 * 2^shift` (`0x60`, `0xC0`, `0x180`, ...)
+        // produced by `lcm()`. `3 * 0xAAAA_AAAA_AAAA_AAAB == 2^65 + 1`, so
+        // `(u128::from(y) * M) >> 65 == y / 3` exactly for all `y in 0..=u64::MAX`.
+        let shift = align.trailing_zeros();
+        if shift <= 61 && align == (3u64 << shift) {
+            let y = x >> shift;
+            let q = ((u128::from(y) * 0xAAAA_AAAA_AAAA_AAABu128) >> 65) as u64;
+            let low = x & ((1u64 << shift) - 1);
+            return ((y - q * 3) << shift) | low;
+        }
+        x % align
     }
 
     /// First offset `>= off` whose address (`delta + off`) is aligned to `align`.
@@ -439,7 +511,13 @@ mod frameheap {
         if size > MAX_OFFSET || align == 0 || align > u64::from(MAX_OFFSET) {
             return None;
         }
+        let pow2_mask = align.is_power_of_two().then_some(align - 1);
+        let align_rem = |x: u64| match pow2_mask {
+            Some(mask) => x & mask,
+            None => rem(x, align),
+        };
         let mut seen = state.load(Ordering::Relaxed);
+        let mut backoff = 0u32;
         loop {
             let fwd = seen as u32;
             let rev = (seen >> 32) as u32;
@@ -448,8 +526,9 @@ mod frameheap {
             }
             let (placed, next) = if reverse {
                 let top = rev.checked_sub(size)? & 0xFFFF_FF80;
-                let aligned = align_down(u64::from(top), delta, align);
-                if aligned > u64::from(top) {
+                let top64 = u64::from(top);
+                let aligned = top64.wrapping_sub(align_rem(delta.wrapping_add(top64)));
+                if aligned > top64 {
                     return None;
                 }
                 let placed = u32::try_from(aligned).ok()?;
@@ -458,8 +537,10 @@ mod frameheap {
                 }
                 (placed, u64::from(fwd) | (u64::from(placed) << 32))
             } else {
-                let aligned = align_up(u64::from(fwd), delta, align);
-                if aligned < u64::from(fwd) {
+                let fwd64 = u64::from(fwd);
+                let r = align_rem(delta.wrapping_add(fwd64));
+                let aligned = if r == 0 { fwd64 } else { fwd64.wrapping_add(align - r) };
+                if aligned < fwd64 {
                     return None;
                 }
                 let placed = u32::try_from(aligned).ok()?;
@@ -472,8 +553,17 @@ mod frameheap {
             match state.compare_exchange_weak(seen, next, Ordering::AcqRel, Ordering::Relaxed) {
                 Ok(_) => return Some(placed),
                 Err(now) => {
-                    std::hint::spin_loop();
-                    seen = now;
+                    if backoff == 0 {
+                        std::hint::spin_loop();
+                        backoff = 2;
+                        seen = now;
+                    } else {
+                        for _ in 0..backoff {
+                            std::hint::spin_loop();
+                        }
+                        backoff = (backoff << 1).min(64);
+                        seen = state.load(Ordering::Relaxed);
+                    }
                 }
             }
         }

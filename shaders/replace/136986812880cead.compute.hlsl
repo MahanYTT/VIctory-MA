@@ -155,11 +155,21 @@ float fmax_t(float a, float b) { uint o = asuint(a) | asuint(b); return ((o & 0x
 float sat(float x) { return saturate(x); }
 uint to_u8(float x) { return uint(min(max(round(x), 0.0f), 255.0f)); }
 
-// The march's one meeting a pass: set p % 3 holds, for pass p, the OR of the lanes' first and second
-// mask words (0 from a lane outside the grid) and whether any lane is still marching. Each host wave ORs
-// its own into it; thread 0 zeroes the set of pass p + 1 during pass p, after every reader of its pass
-// p - 2 has passed the barrier of pass p - 1.
-groupshared uint meet[3][3];
+// The march's one meeting a pass: double-buffered per-wave messages avoid LDS atomics and
+// modulo-3 arithmetic; on Wave64 the 64-lane group is a single wave so LDS and barriers are skipped.
+groupshared uint3 wave_msg[2][4];
+
+// Preloaded layer parameters for the 4 noise layers (bases 0xba0, 0xc10, 0xc80, 0xcf0):
+// loaded once per threadgroup by lanes 0..3 instead of 32 CBV loads per march step.
+struct LayerK
+{
+    float4 lo;
+    float4 dhi;   // hi - lo
+    float4 dhm;   // (dscale, unused, hadd, hmul)
+    float4 wxb;   // (wx.xyz, blo)
+    float4 wyb;   // (wy.xyz, bhi - blo)
+};
+groupshared LayerK gs_lk[4];
 
 // The constants of table 0 +0xca0 the program reads (the console's s_buffer_loads of s[64:67]).
 struct Consts
@@ -206,29 +216,22 @@ Consts load_consts(Cbv b)
 // One of the four layers (0x848-0x8f4 and 0x1670-0x1750, base 0xba0 and 0xbe0; 0x900-0x9d0 and 0x1760-0x1840,
 // 0xc10 and 0xc50; 0x9e0-0xa98 and 0x1850-0x1930, 0xc80 and 0xcc0; 0xaa8-0xb50 and 0x1940-0x1a20, 0xcf0 and
 // 0xd30): `d` its density, `hn` the height in the layer's range, n1-n3 the three noise pairs.
-float layer(Cbv b, uint base, uint wyb, float4 r950, float d, float hn, float2 n1, float2 n2, float2 n3)
+float layer(LayerK lk, float4 r950, float d, float hn, float2 n1, float2 n2, float2 n3)
 {
-    float4 lo = cbv_f4(b, base), hi = cbv_f4(b, base + 16u);
-    float dscale = cbv_f(b, base + 32u);
-    float hadd = cbv_f(b, base + 40u), hmul = cbv_f(b, base + 44u);
-    float3 wx = cbv_f3(b, base + 48u);
-    float blo = cbv_f(b, base + 60u);
-    float3 wy = cbv_f3(b, wyb);
-    float bhi = cbv_f(b, wyb + 12u);
-    float hk = sat(mad(hn, hmul, hadd));
-    float lw_ = mad(hi.w - lo.w, hk, lo.w);
-    float sd = sat(mul_legacy(dscale, d));
-    float ny = mad(wy.y, n2.y, mul_legacy(wx.y, n2.x));
-    float ly = mad(hi.y - lo.y, hk, lo.y);
+    float hk = sat(mad(hn, lk.dhm.w, lk.dhm.z));
+    float lw_ = mad(lk.dhi.w, hk, lk.lo.w);
+    float sd = sat(mul_legacy(lk.dhm.x, d));
+    float ny = mad(lk.wyb.y, n2.y, mul_legacy(lk.wxb.y, n2.x));
+    float ly = mad(lk.dhi.y, hk, lk.lo.y);
     float p = mul_legacy(lw_, sd);
-    float nx = mad(wy.x, n1.y, mul_legacy(wx.x, n1.x));
+    float nx = mad(lk.wyb.x, n1.y, mul_legacy(lk.wxb.x, n1.x));
     float sum = mul_legacy(ny, ly);
-    float lx = mad(hi.x - lo.x, hk, lo.x);
-    float lz = mad(hi.z - lo.z, hk, lo.z);
+    float lx = mad(lk.dhi.x, hk, lk.lo.x);
+    float lz = mad(lk.dhi.z, hk, lk.lo.z);
     sum = mad(nx, lx, sum);
-    float nz = mad(wy.z, n3.y, mul_legacy(wx.z, n3.x));
+    float nz = mad(lk.wyb.z, n3.y, mul_legacy(lk.wxb.z, n3.x));
     sum = mad(nz, lz, sum);
-    float bias = mad(bhi - blo, d, blo);
+    float bias = mad(lk.wyb.w, d, lk.wxb.w);
     float w = fmax_t(0.0f, mul_legacy(p, bias + sum));
     float k = sat(mad(abs(d - w), r950.y, r950.x));
     k = mad(r950.w - r950.z, k, r950.z);
@@ -237,52 +240,72 @@ float layer(Cbv b, uint base, uint wyb, float4 r950, float d, float hn, float2 n
 
 // One light (0xe90-0x10a8, 0x1140-0x1360): light i of table 0 +0xc80's array (nine rows from row 0x5a3 + 9 i)
 // and of table 0 +0xa0's colours (element 2 i + 1), at q, into the extinction s.
-void light(Cbv e, Buffer<float4> colours, uint i, float3 q, inout float3 s)
+// Called with wave-uniform light index `i` so all constant/colour loads scalarize and non-hitting
+// lanes skip downstream divisions and the ellipsoid sqrt.
+void light_fast(Cbv e, Buffer<float4> colours, uint i, bool in1, float3 q, inout float3 s)
 {
-    uint r = 9u * i;
-    float3 col = colours.Load((i << 1u) | 1u).xyz;   // i < 64: at most element 127
-    float3 lpos = cbv_f3(e, (r + 0x5a3u) << 4u);
-    uint fl = cbv_u(e, ((r + 0x5a4u) << 4u) | 12u);
+    uint ui = WaveReadLaneFirst(i);
+    uint r = 9u * ui;
+    float3 lpos = WaveReadLaneFirst(cbv_f3(e, (r + 0x5a3u) << 4u));
+    uint fl = WaveReadLaneFirst(cbv_u(e, ((r + 0x5a4u) << 4u) | 12u));
     uint mb = (r + 0x5a8u) << 4u;
-    float3 m0 = cbv_f3(e, mb), m1 = cbv_f3(e, mb + 16u), m2 = cbv_f3(e, mb + 32u);
-    float4 m3 = cbv_f4(e, mb + 48u);
-    float dx = q.x - lpos.x, dy = q.y - lpos.y, dz = q.z - lpos.z;
-    float c2 = mad(m2.z, dz, mad(m1.z, dy, mul_legacy(m0.z, dx)));
-    float c1 = mad(m2.y, dz, mad(m1.y, dy, mul_legacy(m0.y, dx)));
-    float c0 = mad(m2.x, dz, mad(m1.x, dy, mul_legacy(m0.x, dx)));
+    float3 m0 = WaveReadLaneFirst(cbv_f3(e, mb));
+    float3 m1 = WaveReadLaneFirst(cbv_f3(e, mb + 16u));
+    float3 m2 = WaveReadLaneFirst(cbv_f3(e, mb + 32u));
+    float4 m3 = WaveReadLaneFirst(cbv_f4(e, mb + 48u));
     float z = (m3.z < 0.0f || m3.z > 0.0f) ? m3.z : asfloat(0x38d1b717u);
-    float bq = mad(-m3.z, c1, mad(m3.y, c2, 1.0f));
-    float disc = mad(4.0f * c1, z, bq * bq);
-    float sv = mul_legacy(sqrt(disc) - bq, 1.0f / (z + z));
-    float u2 = mul_legacy(c2, 1.0f / mad(sv, m3.z, 1.0f));
-    float wv = mad(m3.x, u2, mad(sv, m3.w, 1.0f));
-    float u0 = mul_legacy(c0, 1.0f / wv);
-    float fa, fb, fc;
-    if (((fl >> 2u) & 1u) == 1u) {
-        fa = abs(u0) < 1.0f ? 1.0f : 0.0f;
-        fb = abs(sv) < 1.0f ? 1.0f : 0.0f;
-        fc = abs(u2) < 1.0f ? 1.0f : 0.0f;
-    } else {
-        float rr = sqrt(mad(u0, u0, mad(u2, u2, sv * sv)));
-        fa = 1.0f > rr ? 1.0f : 0.0f;
-        fb = fa; fc = fa;
+    float inv2z = 1.0f / (z + z);
+    bool is_box = ((fl >> 2u) & 1u) != 0u;
+
+    bool hit = false;
+    if (in1) {
+        float dx = q.x - lpos.x, dy = q.y - lpos.y, dz = q.z - lpos.z;
+        float c2 = mad(m2.z, dz, mad(m1.z, dy, mul_legacy(m0.z, dx)));
+        float c1 = mad(m2.y, dz, mad(m1.y, dy, mul_legacy(m0.y, dx)));
+        float bq = mad(-m3.z, c1, mad(m3.y, c2, 1.0f));
+        float disc = mad(4.0f * c1, z, bq * bq);
+        float sv = mul_legacy(sqrt(disc) - bq, inv2z);
+        if (is_box) {
+            if (abs(sv) < 1.0f) {
+                float u2 = mul_legacy(c2, 1.0f / mad(sv, m3.z, 1.0f));
+                if (abs(u2) < 1.0f) {
+                    float c0 = mad(m2.x, dz, mad(m1.x, dy, mul_legacy(m0.x, dx)));
+                    float wv = mad(m3.x, u2, mad(sv, m3.w, 1.0f));
+                    float u0 = mul_legacy(c0, 1.0f / wv);
+                    hit = abs(u0) < 1.0f;
+                }
+            }
+        } else {
+            float sv2 = sv * sv;
+            if (sv2 < 1.0f) {
+                float u2 = mul_legacy(c2, 1.0f / mad(sv, m3.z, 1.0f));
+                float r2 = mad(u2, u2, sv2);
+                if (r2 < 1.0f) {
+                    float c0 = mad(m2.x, dz, mad(m1.x, dy, mul_legacy(m0.x, dx)));
+                    float wv = mad(m3.x, u2, mad(sv, m3.w, 1.0f));
+                    float u0 = mul_legacy(c0, 1.0f / wv);
+                    hit = mad(u0, u0, r2) < 1.0f;
+                }
+            }
+        }
     }
-    float f = asfloat(0x3b808081u) * fa * fb * fc;
-    f = f * float(cbv_u(e, ((r + 0x5a7u) << 4u) | 12u) & 0xffu);
-    float lx = mul_legacy(f, col.x), ly = mul_legacy(f, col.y), lz = mul_legacy(f, col.z);
-    if ((fl & 3u) != 0u) {
-        lx = mul_legacy(lx - s.x, f);
-        ly = mul_legacy(ly - s.y, f);
-        lz = mul_legacy(lz - s.z, f);
+    if (!WaveActiveAnyTrue(hit)) return;
+    float f = WaveReadLaneFirst(asfloat(0x3b808081u) * float(cbv_u(e, ((r + 0x5a7u) << 4u) | 12u) & 0xffu));
+    float3 col = WaveReadLaneFirst(colours.Load((ui << 1u) | 1u).xyz);   // ui < 64: at most element 127
+    if (hit) {
+        float lx = mul_legacy(f, col.x), ly = mul_legacy(f, col.y), lz = mul_legacy(f, col.z);
+        if ((fl & 3u) != 0u) {
+            lx = mul_legacy(lx - s.x, f);
+            ly = mul_legacy(ly - s.y, f);
+            lz = mul_legacy(lz - s.z, f);
+        }
+        s = float3(s.x + lx, s.y + ly, s.z + lz);
     }
-    float3 ns = float3(s.x + lx, s.y + ly, s.z + lz);
-    s = ns;
 }
 
 [numthreads(64, 1, 1)]
 void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
 {
-    if (lane == 0u) { meet[0][0] = 0u; meet[0][1] = 0u; meet[0][2] = 0u; }
 
     uint table0 = ud[1].x, table1 = ud[1].y;
     Cbv b = cbv_of(table_entry(table0, 0xca0u));
@@ -293,6 +316,22 @@ void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
     View vt1 = view_of(table_entry(table1, 0x0u));
     View vf = view_of(table_entry(table0, 0x120u));
     Consts k = load_consts(b);
+    if (lane < 4u) {
+        uint base = 0xba0u + lane * 0x70u;
+        float4 lo = cbv_f4(b, base);
+        float4 hi = cbv_f4(b, base + 16u);
+        float4 dhm = cbv_f4(b, base + 32u);
+        float4 wxb = cbv_f4(b, base + 48u);
+        float4 wyb = cbv_f4(b, base + 64u);
+        LayerK lk;
+        lk.lo = lo;
+        lk.dhi = hi - lo;
+        lk.dhm = dhm;
+        lk.wxb = wxb;
+        lk.wyb = float4(wyb.xyz, wyb.w - wxb.w);
+        gs_lk[lane] = lk;
+    }
+    GroupMemoryBarrierWithGroupSync();
     Texture3D<float4> tex340 = ResourceDescriptorHeap[table_slot(table0, 0x340u)];
     Texture3D<float4> tex300 = ResourceDescriptorHeap[table_slot(table0, 0x300u)];
     Texture2D<float4> tex320 = ResourceDescriptorHeap[table_slot(table0, 0x320u)];
@@ -370,12 +409,13 @@ void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
 
     float tx = 1.0f, ty = 1.0f, tz = 1.0f;   // 0x328: the transmittance (v11, v12, v13)
     bool enter = k.thr < 1.0f && 0.1f <= far;   // 0x33c-0x350
+    float r_s40 = 1.0f / k.s40;                                  // s73
+    float r_a7c = 1.0f / (asfloat(0x33d6bf95u) + k.a7c);         // s90
+    float s91 = asfloat(0xbd4ccccdu) + k.b83c;                   // s91
+    float abs_s72 = abs(k.s72);
 
     {
         // 0x358-0x5d8: the march's constants.
-        float r_s40 = 1.0f / k.s40;                                  // s73
-        float r_a7c = 1.0f / (asfloat(0x33d6bf95u) + k.a7c);         // s90
-        float s91 = asfloat(0xbd4ccccdu) + k.b83c;                   // s91
         float2 egrid = float2(cbv_f(e, 0x5a20u), cbv_f(e, 0x5a24u)); // s82, s83
         float s83 = 1.0f / mul_legacy(egrid.y, 0.5f);
         float s92 = egrid.x + -1.0f;
@@ -387,7 +427,6 @@ void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
         float t = asfloat(0x3dcccccdu);
         bool active = enter;
         int count = 0;       // s63
-        GroupMemoryBarrierWithGroupSync();   // the zeroed set 0 before the first pass's ORs
 
         [loop] for (uint pass = 0u;; pass++) {
             float3 sg = float3(0.0f, 0.0f, 0.0f);   // v19, v18, v17: the extinction
@@ -403,6 +442,7 @@ void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
                 float hy = qy - ay, hx = qx - ax, hz = k.s43 + qz;
                 float h = sqrt(mad(hz, hz, mad(hx, hx, hy * hy))) - k.s43;   // v24
                 float hn = sat(mul_legacy(h - k.s40, k.s42));                          // v23
+                float rx = cx + qx, ry = cy + qy, rz = cz + qz;
                 if (0.0f < hn && hn < 1.0f) {
                     // 0x670-0xb84: the four layers' density.
                     float4 cl = tex340.SampleLevel(samp0, float3(mad(k.s47, qx, 0.5f), mad(k.s47, qy, 0.5f), hn), 0.0f);
@@ -412,24 +452,23 @@ void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
                         float3 w2 = float3(mad(k.k964, qx, k.w2s.x), mad(k.k964, qy, k.w2s.y), mad(k.k964, qz, k.w2s.z));
                         float4 s1 = tex300.SampleLevel(samp1, w1, 0.0f);
                         float4 s2 = tex300.SampleLevel(samp1, w2, 0.0f);
-                        float ry = cy + qy, rx = cx + qx, rz = cz + qz;
                         float hk32 = sat(mul_legacy(32.0f, hn));
                         float4 dn = float4(mul_legacy(hk32, cl.x), mul_legacy(hk32, cl.y), mul_legacy(hk32, cl.z), mul_legacy(hk32, cl.w));
                         float cd = sqrt(mad(rz, rz, mad(rx, rx, ry * ry)));
                         float2 s3 = float2(0.5f, 0.5f);
-                        if (cd < abs(k.s72)) {
+                        if (cd < abs_s72) {
                             float3 w3 = float3(mad(k.k968, qx, k.w3s.x), mad(k.k968, qy, k.w3s.y), mad(k.k968, qz, k.w3s.z));
                             s3 = tex300.SampleLevel(samp1, w3, 0.0f).xy;
                         }
                         float2 n3 = float2(mad(s3.x, 2.0f, -1.0f), mad(s3.y, 2.0f, -1.0f));
                         float2 n1 = float2(mad(s1.x, 2.0f, -1.0f), mad(s1.y, 2.0f, -1.0f));
                         float2 n2 = float2(mad(s2.x, 2.0f, -1.0f), mad(s2.y, 2.0f, -1.0f));
-                        if (0.0f < dn.x) acc = fmax_t(acc, layer(b, 0xba0u, 0xbe0u, k.r950, dn.x, hn, n1, n2, n3));
-                        if (0.0f < dn.y) acc = fmax_t(acc, layer(b, 0xc10u, 0xc50u, k.r950, dn.y, hn, n1, n2, n3));
-                        if (0.0f < dn.z) acc = fmax_t(acc, layer(b, 0xc80u, 0xcc0u, k.r950, dn.z, hn, n1, n2, n3));
-                        if (0.0f < dn.w) acc = fmax_t(acc, layer(b, 0xcf0u, 0xd30u, k.r950, dn.w, hn, n1, n2, n3));
+                        if (0.0f < dn.x) acc = fmax_t(acc, layer(gs_lk[0], k.r950, dn.x, hn, n1, n2, n3));
+                        if (0.0f < dn.y) acc = fmax_t(acc, layer(gs_lk[1], k.r950, dn.y, hn, n1, n2, n3));
+                        if (0.0f < dn.z) acc = fmax_t(acc, layer(gs_lk[2], k.r950, dn.z, hn, n1, n2, n3));
+                        if (0.0f < dn.w) acc = fmax_t(acc, layer(gs_lk[3], k.r950, dn.w, hn, n1, n2, n3));
                     }
-                    float a = sat(fmax_t(acc, acc));
+                    float a = sat(acc);
                     sg = float3(mul_legacy(k.c3b0.x, a), mul_legacy(k.c3b0.y, a), mul_legacy(k.c3b0.z, a));
                 }
                 // 0xb8c-0xc34: below table 0 +0x120's height, the 2-D map of table 0 +0x320.
@@ -452,10 +491,9 @@ void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
                     float kk = sat(mad_legacy(20.0f, -(hn - s91), 1.0f));
                     gw = mul_legacy(k.a9c, mul_legacy(kk, g));
                 }
-                float rx2 = cx + qx, ry2 = cy + qy, rz2 = cz + qz;
-                gxn = sat(mad(mul_legacy(s83, rx2), 0.5f, 0.5f));
-                gyn = sat(mad(mul_legacy(s83, ry2), 0.5f, 0.5f));
-                gzn = sat(mad(mul_legacy(s83, rz2), 0.5f, 0.5f));
+                gxn = sat(mad(mul_legacy(s83, rx), 0.5f, 0.5f));
+                gyn = sat(mad(mul_legacy(s83, ry), 0.5f, 0.5f));
+                gzn = sat(mad(mul_legacy(s83, rz), 0.5f, 0.5f));
                 sg = float3(mad(k.c3a0.x, gw, sg.x), mad(k.c3a0.y, gw, sg.y), mad(k.c3a0.z, gw, sg.z));
             }
 
@@ -473,34 +511,53 @@ void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
 
             // The meeting: the ORs of 0xe20-0xe68 and 0x10d4-0x111c, and the march's own test over the wave
             // (0x354 on the first pass, 0x13e4 of the pass before on the others).
-            uint set = pass % 3u;
             bool any_active = WaveActiveAnyTrue(active);
             uint w0 = WaveActiveBitOr(m0), w1 = WaveActiveBitOr(m1);
-            if (WaveIsFirstLane()) {
-                if (w0 != 0u) InterlockedOr(meet[set][0], w0);
-                if (w1 != 0u) InterlockedOr(meet[set][1], w1);
-                if (any_active) InterlockedOr(meet[set][2], 1u);
+            uint o0, o1;
+            bool keep_going;
+            if (WaveGetLaneCount() >= 64u) {
+                o0 = w0;
+                o1 = w1;
+                keep_going = any_active;
+            } else {
+                uint slot = pass & 1u;
+                uint n_waves = 64u / WaveGetLaneCount();
+                uint wid = lane / WaveGetLaneCount();
+                if (WaveIsFirstLane()) {
+                    wave_msg[slot][wid] = uint3(w0, w1, any_active ? 1u : 0u);
+                }
+                GroupMemoryBarrierWithGroupSync();
+                uint3 acc_m = wave_msg[slot][0];
+                if (n_waves == 2u) {
+                    acc_m |= wave_msg[slot][1];
+                } else {
+                    for (uint wi = 1u; wi < n_waves; wi++) acc_m |= wave_msg[slot][wi];
+                }
+                o0 = acc_m.x;
+                o1 = acc_m.y;
+                keep_going = acc_m.z != 0u;
             }
-            if (lane == 0u) { uint z = (pass + 1u) % 3u; meet[z][0] = 0u; meet[z][1] = 0u; meet[z][2] = 0u; }
-            GroupMemoryBarrierWithGroupSync();
-            uint o0 = meet[set][0], o1 = meet[set][1];
-            if (meet[set][2] == 0u) break;
+            if (!keep_going) break;
 
             // The bits of each word, lowest first, each the light it names; a pass clears one bit and the
-            // last bit ends the loop (0x1064, 0x10ac; 0x131c, 0x1364).
-            if (in1) {
-                for (uint m = o0; m != 0u; m &= m - 1u) light(e, colours, firstbitlow(m), float3(qx, qy, qz), sg);
-                for (uint m = o1; m != 0u; m &= m - 1u) light(e, colours, firstbitlow(m) + 32u, float3(qx, qy, qz), sg);
+            // last bit ends the loop (0x1064, 0x10ac; 0x131c, 0x1364). Run wave-uniformly so light loads
+            // scalarize and WaveActiveAnyTrue(hit) skips colour loads when no lane in the wave hits.
+            if ((o0 | o1) != 0u && WaveActiveAnyTrue(in1)) {
+                float3 qv = float3(qx, qy, qz);
+                for (uint m = o0; m != 0u; m &= m - 1u) light_fast(e, colours, firstbitlow(m), in1, qv, sg);
+                for (uint m = o1; m != 0u; m &= m - 1u) light_fast(e, colours, firstbitlow(m) + 32u, in1, qv, sg);
             }
 
             // 0x1370-0x13e4: the step's transmittance, the next step, the stop.
             if (active) {
-                float kx = asfloat(0xbfb8aa3bu) * step;
+                if (any(sg != 0.0f)) {
+                    float kx = asfloat(0xbfb8aa3bu) * step;
+                    ty = mul_legacy(exp2(kx * sg.y), ty);
+                    tx = mul_legacy(exp2(kx * sg.x), tx);
+                    tz = mul_legacy(exp2(kx * sg.z), tz);
+                }
                 t = step + t;
                 count = count + 1;
-                ty = mul_legacy(exp2(kx * sg.y), ty);
-                tx = mul_legacy(exp2(kx * sg.x), tx);
-                tz = mul_legacy(exp2(kx * sg.z), tz);
                 bool stop = t > far || (k.thr >= ty && k.thr >= tx && k.thr >= tz) || count > 9999;
                 active = !stop;
             }
@@ -530,7 +587,7 @@ void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
         float4 dn = float4(mul_legacy(hk32, cl0.x), mul_legacy(hk32, cl0.y), mul_legacy(hk32, cl0.z), mul_legacy(hk32, cl0.w));
         float cd = sqrt(mad(rz, rz, mad(rx, rx, ry * ry)));
         float2 n3 = float2(0.0f, 0.0f);
-        if (cd < abs(k.s72)) {
+        if (cd < abs_s72) {
             float3 w3 = float3(mad(k.k968, px, k.w3s.x), mad(k.k968, py, k.w3s.y), mad(k.k968, pz, k.w3s.z));
             float4 s3 = tex300.SampleLevel(samp1, w3, 0.0f);
             float n3x = s3.x * 2.0f + -1.0f;   // v_mad_f32
@@ -539,40 +596,39 @@ void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
         }
         float2 n1 = float2(mad(s1.x, 2.0f, -1.0f), mad(s1.y, 2.0f, -1.0f));
         float2 n2 = float2(mad(s2.x, 2.0f, -1.0f), mad(s2.y, 2.0f, -1.0f));
-        if (0.0f < dn.x) r1 = layer(b, 0xba0u, 0xbe0u, k.r950, dn.x, hn0, n1, n2, n3);
-        if (0.0f < dn.y) r2 = layer(b, 0xc10u, 0xc50u, k.r950, dn.y, hn0, n1, n2, n3);
-        if (0.0f < dn.z) r3 = layer(b, 0xc80u, 0xcc0u, k.r950, dn.z, hn0, n1, n2, n3);
-        if (0.0f < dn.w) r4 = layer(b, 0xcf0u, 0xd30u, k.r950, dn.w, hn0, n1, n2, n3);
+        if (0.0f < dn.x) r1 = layer(gs_lk[0], k.r950, dn.x, hn0, n1, n2, n3);
+        if (0.0f < dn.y) r2 = layer(gs_lk[1], k.r950, dn.y, hn0, n1, n2, n3);
+        if (0.0f < dn.z) r3 = layer(gs_lk[2], k.r950, dn.z, hn0, n1, n2, n3);
+        if (0.0f < dn.w) r4 = layer(gs_lk[3], k.r950, dn.w, hn0, n1, n2, n3);
     }
 
     // 0x1a28-0x1bbc: the height fog terms at the cell.
-    float u0 = sat(mad_legacy(-h0, 1.0f / k.s40, 1.0f));
+    float u0 = sat(mad_legacy(-h0, r_s40, 1.0f));
     float2 f6e0 = float2(raw_f(vf, 0x6e0u), raw_f(vf, 0x6e4u));
     float2 f6ec = float2(raw_f(vf, 0x6ecu), raw_f(vf, 0x6f0u));
     float4 hs0 = tex320.SampleLevel(samp2, float2(mad(f6e0.x, px, f6ec.x), mad(f6e0.y, py, f6ec.y)), 0.0f);
     float g0 = tex400.SampleLevel(samp3, float2(mad(mad(k.ofs848.x, u0, px), k.s47, 0.5f), mad(mad(k.ofs848.y, u0, py), k.s47, 0.5f)), 0.0f).x;
-    float r7 = 1.0f / (k.a7c + asfloat(0x33d6bf95u));
     float e1 = sat(mad_legacy(-(pz - k.e420.x), k.e420.y, 1.0f));
     float e2 = sat(mad_legacy(-(pz - k.e430.x), k.e430.y, 1.0f));
     float e1c = mul_legacy(e1 * e1, e1);
     float e2c = mul_legacy(e2 * e2, e2);
-    float fogb = sat(mul_legacy(hs0.x - pz, r7));
+    float fogb = sat(mul_legacy(hs0.x - pz, r_a7c));
     float dmax = sat(fmax_t(fmax_t(fmax_t(r1, r2), r3), r4));
     float fog = mul_legacy(fogb, hs0.z);
     fog = mad(k.e420.z, e1c, fog);
     fog = sat(mad(e2c, k.e430.z, fog));
     float gw0 = 0.0f;
     if (g0 < 0.0f || g0 > 0.0f) {
-        float kk = sat(mad_legacy(20.0f, -(hn0 - (asfloat(0xbd4ccccdu) + k.b83c)), 1.0f));
+        float kk = sat(mad_legacy(20.0f, -(hn0 - s91), 1.0f));
         gw0 = mul_legacy(k.a9c, mul_legacy(kk, g0));
     }
 
     // 0x1bc0-0x1c8c: two words of four bytes at cell (gx, gy, gz) of table 1 +0x20's buffer (8 bytes a cell).
     float tr = sat(fmax_t(fmax_t(ox_, oy_), oz_));
     float4 b0 = float4(mul_legacy(255.0f, tr), mul_legacy(255.0f, fog),
-                               mul_legacy(255.0f, sat(fmax_t(gw0, gw0))), mul_legacy(255.0f, dmax));
-    float4 b1 = float4(mul_legacy(255.0f, sat(fmax_t(r1, r1))), mul_legacy(255.0f, sat(fmax_t(r2, r2))),
-                               mul_legacy(255.0f, sat(fmax_t(r3, r3))), mul_legacy(255.0f, sat(fmax_t(r4, r4))));
+                               mul_legacy(255.0f, sat(gw0)), mul_legacy(255.0f, dmax));
+    float4 b1 = float4(mul_legacy(255.0f, sat(r1)), mul_legacy(255.0f, sat(r2)),
+                               mul_legacy(255.0f, sat(r3)), mul_legacy(255.0f, sat(r4)));
     uint w0 = to_u8(b0.x) | (to_u8(b0.y) << 8u) | (to_u8(b0.z) << 16u) | (to_u8(b0.w) << 24u);
     uint w1 = to_u8(b1.x) | (to_u8(b1.y) << 8u) | (to_u8(b1.z) << 16u) | (to_u8(b1.w) << 24u);
     View vo = view_of(table_entry(table1, 0x20u));

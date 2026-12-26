@@ -6,8 +6,9 @@
 //! with a range is its own.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+#[cfg(not(target_arch = "x86_64"))]
+use std::sync::atomic::fence;
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 
 use victory_game::hooks::{Function, HeapEvents, ViewItems};
@@ -111,17 +112,35 @@ const WALK_GUARD: usize = 1 << 16;
 struct Pool {
     base: usize,
     page: usize,
+    /// Non-zero when `page` is a power of two (the normal case), avoiding
+    /// hardware division on every transient page lookup.
+    page_shift: u32,
     marks: Box<[AtomicUsize]>,
 }
 
 impl Pool {
-    /// The mark of the page at `memory`, if it is a page of the pool.
-    fn mark(&self, memory: usize) -> Option<&AtomicUsize> {
+    /// The page index of `memory` within the transient pool, if any.
+    #[inline]
+    fn index(&self, memory: usize) -> Option<usize> {
         let offset = memory.wrapping_sub(self.base);
-        if offset % self.page != 0 {
-            return None;
-        }
-        self.marks.get(offset / self.page)
+        let idx = if self.page_shift != 0 {
+            if offset & (self.page - 1) != 0 {
+                return None;
+            }
+            offset >> self.page_shift
+        } else {
+            if offset % self.page != 0 {
+                return None;
+            }
+            offset / self.page
+        };
+        (idx < self.marks.len()).then_some(idx)
+    }
+
+    /// The mark of the page at `memory`, if it is a page of the pool.
+    #[inline]
+    fn mark(&self, memory: usize) -> Option<&AtomicUsize> {
+        self.marks.get(self.index(memory)?)
     }
 }
 
@@ -172,7 +191,12 @@ impl Marks {
             return None;
         }
         let marks = (0..count).map(|_| AtomicUsize::new(0)).collect();
-        let _ = self.pool.set(Pool { base, page, marks });
+        let page_shift = if page.is_power_of_two() {
+            page.trailing_zeros()
+        } else {
+            0
+        };
+        let _ = self.pool.set(Pool { base, page, page_shift, marks });
         self.pool.get()
     }
 }
@@ -473,8 +497,57 @@ struct Held {
 
 /// Per context (its page state's address): the page it kept at its last
 /// keep-enqueue of the graphics queue and its cursor there, which is that
-/// page's mark until the page is released.
-static LAST_KEPT: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::new());
+/// page's mark until the page is released. Sharded into 32 cache-line-padded
+/// flat vectors to eliminate global BTreeMap mutex contention across worker
+/// threads.
+#[repr(align(64))]
+struct LastKeptShard(Mutex<Vec<(usize, (usize, usize))>>);
+
+const LAST_KEPT_SHARDS: usize = 32;
+
+static LAST_KEPT: [LastKeptShard; LAST_KEPT_SHARDS] =
+    [const { LastKeptShard(Mutex::new(Vec::new())) }; LAST_KEPT_SHARDS];
+
+#[inline]
+fn last_kept_shard(cmdbuf: usize) -> &'static Mutex<Vec<(usize, (usize, usize))>> {
+    let h = (cmdbuf >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    &LAST_KEPT[(h >> 59) as usize].0
+}
+
+struct FreedScratch {
+    stamps: Vec<u32>,
+    stamp: u32,
+    overflow: Vec<usize>,
+}
+
+impl FreedScratch {
+    const fn new() -> Self {
+        Self {
+            stamps: Vec::new(),
+            stamp: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    fn begin(&mut self) -> u32 {
+        self.overflow.clear();
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.stamps.fill(0);
+            self.stamp = 1;
+        }
+        self.stamp
+    }
+}
+
+thread_local! {
+    /// Reused generation-stamped membership table for freed transient pages in
+    /// [`enqueue_pages`], eliminating per-enqueue heap allocations and O(F*T)
+    /// linear scans.
+    static FREED_SCRATCH: RefCell<FreedScratch> = const { RefCell::new(FreedScratch::new()) };
+    /// Reused entry compaction buffer for [`without_unheld`].
+    static KEPT_SCRATCH: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+}
 
 /// The pages a batch of the graphics queue names, at its enqueue. Its freed
 /// pages are final ([`release_freed`]). So are the pages its context
@@ -502,19 +575,41 @@ static LAST_KEPT: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::
 /// As [`walk_freed`].
 unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) {
     let tp = &t.transient;
-    let mut freed = Vec::new();
-    // SAFETY: by the contract.
-    unsafe {
-        walk_freed(t, image, batch, |pool, memory, page| {
-            freed.push(memory);
-            release_page(pool, memory, page);
-        });
-        walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, |_, memory, page| {
-            if memory != 0 && memory != held.kept && !freed.contains(&memory) {
-                heapfeed::written(memory, page, Event::TransientRetired);
-            }
-        });
-    }
+    FREED_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let stamp = scratch.begin();
+        // SAFETY: by the contract.
+        unsafe {
+            walk_freed(t, image, batch, |pool, memory, page| {
+                if let Some(p) = pool
+                    && let Some(idx) = p.index(memory)
+                {
+                    if scratch.stamps.len() <= idx {
+                        scratch.stamps.resize(p.marks.len(), 0);
+                    }
+                    scratch.stamps[idx] = stamp;
+                } else {
+                    scratch.overflow.push(memory);
+                }
+                release_page(pool, memory, page);
+            });
+            walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, |pool, memory, page| {
+                if memory == 0 || memory == held.kept {
+                    return;
+                }
+                let is_freed = if let Some(p) = pool
+                    && let Some(idx) = p.index(memory)
+                {
+                    scratch.stamps.get(idx).copied() == Some(stamp)
+                } else {
+                    !scratch.overflow.is_empty() && scratch.overflow.contains(&memory)
+                };
+                if !is_freed {
+                    heapfeed::written(memory, page, Event::TransientRetired);
+                }
+            });
+        }
+    });
     // The page kept at the keep-enqueue before, left since and not released
     // with this batch (its mark is still that cursor).
     if let Some((memory, cursor)) = held.left
@@ -534,7 +629,13 @@ fn release_page(pool: Option<&Pool>, memory: usize, page: usize) {
     }
     let end = memory + page;
     let mark = match pool.and_then(|p| p.mark(memory)) {
-        Some(mark) => mark.swap(0, Ordering::AcqRel),
+        Some(mark) => {
+            if mark.load(Ordering::Acquire) == 0 {
+                0
+            } else {
+                mark.swap(0, Ordering::AcqRel)
+            }
+        }
         None => {
             seen(OUTSIDE, 1);
             0
@@ -607,7 +708,13 @@ unsafe fn kept(t: &HeapEvents, image: usize, cmdbuf: usize) -> Option<PageState>
     // A page outside the pool has no mark: its kicks and its release each
     // tell it whole.
     let previous = match pool.mark(state.memory) {
-        Some(mark) => mark.swap(state.cursor, Ordering::AcqRel),
+        Some(mark) => {
+            if mark.load(Ordering::Relaxed) == state.cursor {
+                state.cursor
+            } else {
+                mark.swap(state.cursor, Ordering::AcqRel)
+            }
+        }
         None => {
             seen(OUTSIDE, 1);
             0
@@ -679,12 +786,21 @@ unsafe fn keep_note(t: &HeapEvents, cmdbuf: usize, below_trim: usize) -> KeepNot
 unsafe fn kept_at_enqueue(t: &HeapEvents, image: usize, keeping: Keeping) -> Held {
     // SAFETY: by the contract.
     let now = unsafe { kept(t, image, keeping.cmdbuf) };
-    let mut last = LAST_KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut last = last_kept_shard(keeping.cmdbuf)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     let Some(now) = now else {
-        last.remove(&keeping.cmdbuf);
+        if let Some(i) = last.iter().position(|&(k, _)| k == keeping.cmdbuf) {
+            last.swap_remove(i);
+        }
         return Held::default();
     };
-    let before = last.insert(keeping.cmdbuf, (now.memory, now.cursor));
+    let before = if let Some((_, entry)) = last.iter_mut().find(|(k, _)| *k == keeping.cmdbuf) {
+        Some(std::mem::replace(entry, (now.memory, now.cursor)))
+    } else {
+        last.push((keeping.cmdbuf, (now.memory, now.cursor)));
+        None
+    };
     drop(last);
     if now.record == keeping.entry.record {
         let expected = trimmed(t, keeping.entry);
@@ -744,7 +860,9 @@ extern "system" fn discarding(queue: usize, batch: usize) -> u64 {
         // SAFETY: the batch the title passed, alive for this call.
         unsafe {
             walk_freed(t, *image, batch, |pool, memory, _| {
-                if let Some(mark) = pool.and_then(|p| p.mark(memory)) {
+                if let Some(mark) = pool.and_then(|p| p.mark(memory))
+                    && mark.load(Ordering::Relaxed) != 0
+                {
                     mark.store(0, Ordering::Release);
                 }
             })
@@ -938,29 +1056,62 @@ unsafe fn table_written(t: &HeapEvents, of: &Instances) {
 /// (`gbuf_material_copy_param_q`, which takes texture slot references
 /// before it runs the texture-index setter, itself counted) passes a
 /// material placed, cloned or made in the same call.
-struct Setters {
-    materials: Mutex<Vec<usize>>,
+struct SetterShardState {
+    materials: Vec<usize>,
+    waiters: usize,
+}
+
+#[repr(align(64))]
+struct SetterLock {
+    state: Mutex<SetterShardState>,
     done: Condvar,
 }
 
-static SETTERS: Setters = Setters { materials: Mutex::new(Vec::new()), done: Condvar::new() };
+#[repr(C, align(64))]
+struct SetterShard {
+    /// How many entries this shard holds: read by binds of materials in this
+    /// shard with no lock, isolated on its own 64-byte cache line so mutex /
+    /// condvar writes on `lock` never invalidate draw threads' `in_flight` reads.
+    in_flight: AtomicUsize,
+    lock: SetterLock,
+}
 
-/// How many entries [`SETTERS`] holds: read by every bind with no lock, so
-/// that binds take the lock only while some setter is in flight.
-static SETTING: AtomicUsize = AtomicUsize::new(0);
+const _: () = assert!(std::mem::offset_of!(SetterShard, lock) >= 64);
+
+const SETTER_SHARDS: usize = 64;
+
+static SETTERS: [SetterShard; SETTER_SHARDS] = [const {
+    SetterShard {
+        in_flight: AtomicUsize::new(0),
+        lock: SetterLock {
+            state: Mutex::new(SetterShardState {
+                materials: Vec::new(),
+                waiters: 0,
+            }),
+            done: Condvar::new(),
+        },
+    }
+}; SETTER_SHARDS];
+
+#[inline]
+fn setter_shard_idx(material: usize) -> usize {
+    let h = (material >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (h >> 58) as usize
+}
 
 /// A setter of the material's instances in flight on this thread, from
 /// before its function to after its announcement.
 struct Setting(usize);
 
 impl Setting {
-    /// Entered before the title's function: the count's increment is a
+    /// Entered before the title's function: the shard count's increment is a
     /// locked instruction, so it is visible before any store or load of
     /// the function (the handle's store, the stamp's test).
     fn new(material: usize) -> Self {
-        let mut materials = SETTERS.materials.lock().unwrap_or_else(PoisonError::into_inner);
-        materials.push(material);
-        SETTING.fetch_add(1, Ordering::SeqCst);
+        let shard = &SETTERS[setter_shard_idx(material)];
+        let mut state = shard.lock.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.materials.push(material);
+        shard.in_flight.fetch_add(1, Ordering::SeqCst);
         Setting(material)
     }
 }
@@ -968,28 +1119,36 @@ impl Setting {
 impl Drop for Setting {
     /// Left after the setter's announcement is queued.
     fn drop(&mut self) {
-        let mut materials = SETTERS.materials.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(i) = materials.iter().position(|&m| m == self.0) {
-            materials.swap_remove(i);
+        let shard = &SETTERS[setter_shard_idx(self.0)];
+        let wake = {
+            let mut state = shard.lock.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(i) = state.materials.iter().position(|&m| m == self.0) {
+                state.materials.swap_remove(i);
+            }
+            shard.in_flight.fetch_sub(1, Ordering::SeqCst);
+            state.waiters > 0
+        };
+        if wake {
+            shard.lock.done.notify_all();
         }
-        SETTING.fetch_sub(1, Ordering::SeqCst);
-        drop(materials);
-        SETTERS.done.notify_all();
     }
 }
 
-/// At the end of a bind of `material`, with a setter in flight somewhere:
+/// At the end of a bind of `material`, with a setter in flight in its shard:
 /// waits until no setter of `material` is (its announcement is queued).
-fn setters_done(material: usize) {
+#[cold]
+fn setters_done(shard: &'static SetterShard, material: usize) {
     seen(BIND_WHILE_SETTING, 1);
-    let mut materials = SETTERS.materials.lock().unwrap_or_else(PoisonError::into_inner);
-    if !materials.contains(&material) {
+    let mut state = shard.lock.state.lock().unwrap_or_else(PoisonError::into_inner);
+    if !state.materials.contains(&material) {
         return;
     }
     seen(BIND_WAITED, 1);
-    while materials.contains(&material) {
-        materials = SETTERS.done.wait(materials).unwrap_or_else(PoisonError::into_inner);
+    state.waiters += 1;
+    while state.materials.contains(&material) {
+        state = shard.lock.done.wait(state).unwrap_or_else(PoisonError::into_inner);
     }
+    state.waiters -= 1;
 }
 
 /// The instances of the material at `material`, as its writer left them.
@@ -1141,12 +1300,33 @@ extern "system" fn material_textures_rebuilt(material: usize) -> u64 {
 /// (the title's stores and loads keep their order on x86-64, and the entry
 /// is a locked instruction). Once per draw: a load per named handle when
 /// there is nothing to copy, the fence, and a load of the count.
+#[inline(always)]
+fn full_store_load_barrier() {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut dummy: u32 = 0;
+        // SAFETY: `dummy` is a valid aligned local stack slot (no red zone);
+        // `lock or` provides a full x86-64 hardware store-load fence without
+        // `mfence` microcode serialization, and omitting `nomem` acts as a
+        // full compiler memory barrier.
+        unsafe {
+            std::arch::asm!(
+                "lock or dword ptr [{}], 0",
+                in(reg) &mut dummy,
+            );
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    fence(Ordering::SeqCst);
+}
+
 extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { original(MATERIAL_BIND) };
     if !heapfeed::on() || descriptor == 0 {
         return original(material, ctx, descriptor);
     }
+    let mut bound_any = false;
     if let Some((t, _)) = TABLE.get() {
         let m = &t.materials;
         // SAFETY: the material and the descriptor the title passed, alive
@@ -1157,6 +1337,7 @@ extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usi
                 let root: u8 = load(descriptor + m.bind_root_at);
                 let view: u8 = load(descriptor + m.bind_view_at);
                 if (root != m.no_root_constant || view != 0) && of.slots != 0 {
+                    bound_any = true;
                     #[cfg(feature = "diagnostics")]
                     table_looked(victory_hle::tableslots::BIND, material, &of);
                     if stamp(t, &of, of.blocks) == 0 {
@@ -1166,19 +1347,33 @@ extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usi
                 let textures = usize::from(load::<u8>(descriptor + m.bind_textures_at));
                 let blocks_at = descriptor + m.bind_textures_at + 1 + textures;
                 let named = usize::from(load::<u8>(blocks_at));
+                let mut sizes: Option<usize> = None;
                 for j in 0..named {
                     let k = usize::from(load::<u8>(blocks_at + 1 + j));
-                    if k < of.blocks && stamp(t, &of, k) == 0 {
-                        block_written(t, &of, k);
+                    if k < of.blocks {
+                        bound_any = true;
+                        if stamp(t, &of, k) == 0 {
+                            let sizes_ptr = *sizes.get_or_insert_with(|| load(of.shader + m.block_sizes_at));
+                            if sizes_ptr != 0 {
+                                let size = usize::from(load::<u16>(sizes_ptr + size_of::<u16>() * k));
+                                let ptr: usize = load(handle(t, &of, k));
+                                if ptr != 0 && size != 0 {
+                                    heapfeed::written(ptr, size, Event::Material);
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
     }
     let result = original(material, ctx, descriptor);
-    fence(Ordering::SeqCst);
-    if SETTING.load(Ordering::Relaxed) != 0 {
-        setters_done(material);
+    if bound_any {
+        full_store_load_barrier();
+        let shard = &SETTERS[setter_shard_idx(material)];
+        if shard.in_flight.load(Ordering::Relaxed) != 0 {
+            setters_done(shard, material);
+        }
     }
     result
 }
@@ -1323,60 +1518,144 @@ unsafe fn view_item(t: &HeapEvents, entity: usize, view: u32) -> usize {
     0
 }
 
-/// The key of `object` in the frame's instance map as the finish job forms
-/// it, with the pool index `pool` (the object's own, or another for the
-/// test below); `None` when the pool has no descriptor (the job would fault
-/// there, it does not turn).
-///
-/// # Safety
-/// `object` is 0 or an object the view's list names, laid out as `v` says,
-/// in an image at `image`.
-unsafe fn instance_key(v: &ViewItems, image: usize, object: usize, pool: usize) -> Option<u32> {
-    if object == 0 {
-        return Some(0x1FFFF);
-    }
-    // SAFETY: by the contract: the pools' table is the title's, each
-    // descriptor's fields read only when it is not 0.
-    unsafe {
-        let descriptor: usize = global(image + v.pools + size_of::<u64>() * (pool & 0x1F));
-        if descriptor == 0 {
-            return None;
+/// Per-pool cached descriptor fields for [`without_unheld`], replacing
+/// repeated global loads and hardware integer divisions with shift or exact
+/// 64-bit reciprocal multiplication.
+#[derive(Clone, Copy)]
+struct PoolCache {
+    /// 0 = uncached, 1 = valid, 2 = missing/invalid descriptor.
+    state: u8,
+    shift: u8,
+    base: usize,
+    stride: usize,
+    /// `u64::MAX / stride + 1` for non-power-of-two `stride >= 2` (exact
+    /// Lemire fastdiv for all `diff <= u32::MAX`).
+    recip: u64,
+    generations: usize,
+}
+
+impl PoolCache {
+    const EMPTY: Self = Self {
+        state: 0,
+        shift: 0,
+        base: 0,
+        stride: 0,
+        recip: 0,
+        generations: 0,
+    };
+
+    #[inline(always)]
+    fn div_stride(&self, diff: usize) -> usize {
+        if self.shift != u8::MAX {
+            diff >> self.shift
+        } else if diff <= u32::MAX as usize {
+            ((diff as u128 * u128::from(self.recip)) >> 64) as usize
+        } else {
+            diff / self.stride
         }
-        let base: usize = load(descriptor);
-        let stride = load::<u32>(descriptor + v.pool_stride_at) as usize;
-        let generations: usize = load(descriptor + v.pool_generations_at);
-        if stride == 0 || generations == 0 || object < base {
-            return None;
-        }
-        let index = ((object - base) / stride) as u32 & 0x1FFFF;
-        let generation: u32 = load(generations + size_of::<u32>() * index as usize);
-        Some(index | (pool as u32 & 0x1F) << 17 | (generation << 5) & 0xFFC0_0000)
     }
 }
 
-/// Whether the frame's instance map holds `key`, probed as its inserter
+#[inline(always)]
+unsafe fn instance_key_cached(
+    v: &ViewItems,
+    image: usize,
+    pools: &mut [PoolCache; 32],
+    object: usize,
+    pool: usize,
+) -> Option<u32> {
+    if object == 0 {
+        return Some(0x1FFFF);
+    }
+    let idx = pool & 0x1F;
+    let entry = &mut pools[idx];
+    if entry.state == 0 {
+        // SAFETY: by the contract: the pools' table is the title's, each
+        // descriptor's fields read only when it is not 0.
+        unsafe {
+            let descriptor: usize = global(image + v.pools + size_of::<u64>() * idx);
+            if descriptor == 0 {
+                entry.state = 2;
+                return None;
+            }
+            let base: usize = load(descriptor);
+            let stride = load::<u32>(descriptor + v.pool_stride_at) as usize;
+            let generations: usize = load(descriptor + v.pool_generations_at);
+            if stride == 0 || generations == 0 {
+                entry.state = 2;
+                return None;
+            }
+            entry.base = base;
+            entry.stride = stride;
+            entry.generations = generations;
+            if stride.is_power_of_two() {
+                entry.shift = stride.trailing_zeros() as u8;
+                entry.recip = 0;
+            } else {
+                entry.shift = u8::MAX;
+                entry.recip = (u64::MAX / stride as u64).wrapping_add(1);
+            }
+            entry.state = 1;
+        }
+    } else if entry.state == 2 {
+        return None;
+    }
+    if object < entry.base {
+        return None;
+    }
+    let index = entry.div_stride(object - entry.base) as u32 & 0x1FFFF;
+    // SAFETY: `generations` is a valid pool generation table.
+    let generation: u32 = unsafe { load(entry.generations + size_of::<u32>() * index as usize) };
+    Some(index | (idx as u32) << 17 | (generation << 5) & 0xFFC0_0000)
+}
+
+/// Whether the hoisted frame instance map holds `key`, probed as its inserter
 /// probes it (a group with an empty control byte ends the search).
 ///
 /// # Safety
-/// The map's globals are the title's, as `v` says, in an image at `image`.
-unsafe fn map_holds(v: &ViewItems, image: usize, key: u32) -> bool {
-    // SAFETY: by the contract: the map's count and groups, each group read
-    // only inside the count.
-    unsafe {
-        let groups_n = global::<u32>(image + v.map);
-        let groups: usize = global(image + v.map + size_of::<u64>());
-        if groups_n == 0 || groups == 0 || !groups_n.is_power_of_two() {
+/// `groups` points to `groups_n` (power of two) SwissTable groups of stride
+/// `map_group` bytes each.
+#[inline]
+unsafe fn map_holds_hoisted(groups: usize, groups_n: u32, map_group: usize, key: u32) -> bool {
+    let mut h = key ^ key >> 16;
+    h = h.wrapping_mul(0x85EB_CA6B);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0xC2B2_AE35);
+    h ^= h >> 16;
+    let tag = (h & 0x7F) as u8;
+    let mask = groups_n - 1;
+    let mut group = (h >> 7) & mask;
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{_mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8};
+        // SAFETY: SSE2 is baseline on x86_64; each group starts with 16 control bytes.
+        unsafe {
+            let tag_vec = _mm_set1_epi8(tag as i8);
+            let empty_vec = _mm_set1_epi8(0x80u8 as i8);
+            for _ in 0..groups_n {
+                let at = groups + map_group * group as usize;
+                let ctrl = _mm_loadu_si128(at as *const _);
+                let mut matches = _mm_movemask_epi8(_mm_cmpeq_epi8(ctrl, tag_vec)) as u32;
+                while matches != 0 {
+                    let i = matches.trailing_zeros() as usize;
+                    if load::<u32>(at + 16 + 8 * i) == key {
+                        return true;
+                    }
+                    matches &= matches - 1;
+                }
+                if _mm_movemask_epi8(_mm_cmpeq_epi8(ctrl, empty_vec)) != 0 {
+                    return false;
+                }
+                group = (group + 1) & mask;
+            }
             return false;
         }
-        let mut h = key ^ key >> 16;
-        h = h.wrapping_mul(0x85EB_CA6B);
-        h ^= h >> 13;
-        h = h.wrapping_mul(0xC2B2_AE35);
-        h ^= h >> 16;
-        let tag = (h & 0x7F) as u8;
-        let mut group = (h >> 7) & (groups_n - 1);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    // SAFETY: by the contract: each group read only inside `groups_n`.
+    unsafe {
         for _ in 0..groups_n {
-            let at = groups + v.map_group * group as usize;
+            let at = groups + map_group * group as usize;
             let mut empty = false;
             for i in 0..16 {
                 let control: u8 = load(at + i);
@@ -1388,7 +1667,7 @@ unsafe fn map_holds(v: &ViewItems, image: usize, key: u32) -> bool {
             if empty {
                 return false;
             }
-            group = (group + 1) & (groups_n - 1);
+            group = (group + 1) & mask;
         }
         false
     }
@@ -1431,61 +1710,127 @@ unsafe fn without_unheld(vis: usize, original: extern "system" fn(usize) -> u64)
         if entries == 0 || count == 0 || count > WALK_GUARD {
             return original(vis);
         }
-        let unheld = |i: usize| -> Option<(usize, u32, usize)> {
+        let groups_n = global::<u32>(image + v.map);
+        let groups: usize = global(image + v.map + size_of::<u64>());
+        let map_valid = groups_n != 0 && groups != 0 && groups_n.is_power_of_two();
+        let mut pools = [PoolCache::EMPTY; 32];
+        let mut null_held: Option<bool> = None;
+        let mut last_entity: usize = 0;
+        let mut last_entity_skip = false;
+        let mut last_object: usize = 0;
+        let mut last_object_hit: Option<(usize, u32, usize)> = None;
+        let mut check_unheld = |pools: &mut [PoolCache; 32], i: usize| -> Option<(usize, u32, usize)> {
             let entry = entries + v.entry * i;
+            #[cfg(target_arch = "x86_64")]
+            if i + 4 < count {
+                let next_entry = entries + v.entry * (i + 4);
+                let next_entity: usize = load(next_entry + v.entry_entity_at);
+                let next_object: usize = load(next_entry + v.entry_object_at);
+                if next_entity != 0 {
+                    std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+                        (next_entity + v.skip_at) as *const i8,
+                    );
+                }
+                if next_object != 0 {
+                    std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+                        (next_object + v.pool_at) as *const i8,
+                    );
+                }
+            }
             let entity: usize = load(entry + v.entry_entity_at);
-            if entity != 0 && load::<u8>(entity + v.skip_at) & v.skip_bit != 0 {
-                return None;
+            if entity != 0 {
+                let skip = if entity == last_entity {
+                    last_entity_skip
+                } else {
+                    let s = load::<u8>(entity + v.skip_at) & v.skip_bit != 0;
+                    last_entity = entity;
+                    last_entity_skip = s;
+                    s
+                };
+                if skip {
+                    return None;
+                }
             }
             let object: usize = load(entry + v.entry_object_at);
-            let pool = if object == 0 { 0 } else { load::<u8>(object + v.pool_at) as usize };
-            let key = instance_key(v, image, object, pool)?;
-            (!map_holds(v, image, key)).then_some((object, key, pool))
+            if object == 0 {
+                let held = *null_held.get_or_insert_with(|| {
+                    map_valid && map_holds_hoisted(groups, groups_n, v.map_group, 0x1FFFF)
+                });
+                return (!held).then_some((0, 0x1FFFF, 0));
+            }
+            if object == last_object {
+                return last_object_hit;
+            }
+            let pool = load::<u8>(object + v.pool_at) as usize;
+            let hit = instance_key_cached(v, image, pools, object, pool).and_then(|key| {
+                let held = map_valid && map_holds_hoisted(groups, groups_n, v.map_group, key);
+                (!held).then_some((object, key, pool))
+            });
+            last_object = object;
+            last_object_hit = hit;
+            hit
         };
-        let Some(first) = (0..count).find(|&i| unheld(i).is_some()) else {
+        let mut first_hit: Option<(usize, (usize, u32, usize))> = None;
+        for i in 0..count {
+            if let Some(hit) = check_unheld(&mut pools, i) {
+                first_hit = Some((i, hit));
+                break;
+            }
+        }
+        let Some((first, first_info)) = first_hit else {
             return original(vis);
         };
         // Eight-byte words, as aligned as the title's entries.
         let words = v.entry / size_of::<u64>();
-        let mut kept: Vec<u64> = Vec::with_capacity(count * words);
-        let mut left = 0;
-        for i in 0..count {
-            let entry = entries + v.entry * i;
-            if i >= first
-                && let Some((object, key, pool)) = unheld(i)
-            {
-                left += 1;
-                let n = UNHELD.fetch_add(1, Ordering::Relaxed);
-                if n < 32 || n.is_power_of_two() {
-                    let entity: usize = load(entry + v.entry_entity_at);
-                    // The test of the bulk inserter, which takes the pool's
-                    // index from a 4-bit field: does the map hold the object
-                    // under the index's low four bits?
-                    let low = instance_key(v, image, object, pool & 0xF).is_some_and(|k| map_holds(v, image, k));
-                    tracing::warn!(
-                        "view finish: the frame's instance map does not hold the object of entry {i} of view \
-                         {view}'s {count} (object {object:#x}, pool {pool}, key {key:#010x}, entity \
-                         {entity:#x}, has an item: {}); held under pool {}: {low}; map {} groups, {} entries; \
-                         left out so the finish job does not turn for ever (case {})",
-                        view_item(t, entity, view as u32) != 0,
-                        pool & 0xF,
-                        global::<u32>(image + v.map),
-                        global::<u32>(image + v.map + 4),
-                        n + 1,
-                    );
-                }
-                continue;
+        KEPT_SCRATCH.with(|cell| {
+            let mut kept = cell.borrow_mut();
+            kept.clear();
+            let needed = count * words;
+            if kept.capacity() < needed {
+                kept.reserve(needed);
             }
-            kept.extend_from_slice(std::slice::from_raw_parts(entry as *const u64, words));
-        }
-        let entries_at = (list + v.entries_at) as *mut usize;
-        let count_at = (list + v.count_at) as *mut u32;
-        entries_at.write_volatile(kept.as_ptr() as usize);
-        count_at.write_volatile((count - left) as u32);
-        let result = original(vis);
-        entries_at.write_volatile(entries);
-        count_at.write_volatile(count as u32);
-        result
+            if first > 0 {
+                kept.extend_from_slice(std::slice::from_raw_parts(entries as *const u64, first * words));
+            }
+            let mut left = 0usize;
+            for i in first..count {
+                let entry = entries + v.entry * i;
+                let hit = if i == first { Some(first_info) } else { check_unheld(&mut pools, i) };
+                if let Some((object, key, pool)) = hit {
+                    left += 1;
+                    let n = UNHELD.fetch_add(1, Ordering::Relaxed);
+                    if n < 32 || n.is_power_of_two() {
+                        let entity: usize = load(entry + v.entry_entity_at);
+                        // The test of the bulk inserter, which takes the pool's
+                        // index from a 4-bit field: does the map hold the object
+                        // under the index's low four bits?
+                        let low = instance_key_cached(v, image, &mut pools, object, pool & 0xF)
+                            .is_some_and(|k| map_valid && map_holds_hoisted(groups, groups_n, v.map_group, k));
+                        tracing::warn!(
+                            "view finish: the frame's instance map does not hold the object of entry {i} of view \
+                             {view}'s {count} (object {object:#x}, pool {pool}, key {key:#010x}, entity \
+                             {entity:#x}, has an item: {}); held under pool {}: {low}; map {} groups, {} entries; \
+                             left out so the finish job does not turn for ever (case {})",
+                            view_item(t, entity, view as u32) != 0,
+                            pool & 0xF,
+                            groups_n,
+                            global::<u32>(image + v.map + 4),
+                            n + 1,
+                        );
+                    }
+                    continue;
+                }
+                kept.extend_from_slice(std::slice::from_raw_parts(entry as *const u64, words));
+            }
+            let entries_at = (list + v.entries_at) as *mut usize;
+            let count_at = (list + v.count_at) as *mut u32;
+            entries_at.write_volatile(kept.as_ptr() as usize);
+            count_at.write_volatile((count - left) as u32);
+            let result = original(vis);
+            entries_at.write_volatile(entries);
+            count_at.write_volatile(count as u32);
+            result
+        })
     }
 }
 

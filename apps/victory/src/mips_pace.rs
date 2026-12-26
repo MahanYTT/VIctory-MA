@@ -146,23 +146,27 @@ static TRAVELLING_UNTIL_NS: AtomicU64 = AtomicU64::new(0);
 const STALLED_NS: u64 = 100_000_000;
 const SPARE_NS: u64 = 1_000_000;
 
+#[repr(align(64))]
+struct AlignedAtomic<T>(T);
+
 /// Tracks render-thread recording intervals to estimate per-frame idle headroom.
 struct RenderWindow {
     drawing_since: AtomicU64,
-    drew_from: AtomicU64,
     drew_until: AtomicU64,
     rested_ns: AtomicU64,
     frame_ns: AtomicU64,
+    // Render-thread private; isolated from fields polled by `room_at`.
+    drew_from: AlignedAtomic<AtomicU64>,
 }
 
 impl RenderWindow {
     const fn new() -> Self {
         Self {
             drawing_since: AtomicU64::new(0),
-            drew_from: AtomicU64::new(0),
             drew_until: AtomicU64::new(0),
             rested_ns: AtomicU64::new(0),
             frame_ns: AtomicU64::new(0),
+            drew_from: AlignedAtomic(AtomicU64::new(0)),
         }
     }
 
@@ -174,7 +178,8 @@ impl RenderWindow {
             self.rested_ns
                 .store(now.saturating_sub(prev_until), Ordering::Relaxed);
         }
-        let prev_from = self.drew_from.swap(now, Ordering::Relaxed);
+        let prev_from = self.drew_from.0.load(Ordering::Relaxed);
+        self.drew_from.0.store(now, Ordering::Relaxed);
         if prev_from != 0 {
             let took = now.saturating_sub(prev_from);
             if took > 0 && took < STALLED_NS {
@@ -187,24 +192,24 @@ impl RenderWindow {
                 self.frame_ns.store(next, Ordering::Relaxed);
             }
         }
-        self.drawing_since.store(now, Ordering::SeqCst);
+        self.drawing_since.store(now, Ordering::Release);
     }
 
     /// Marks the end of a render-thread recording span at monotonic timestamp `now`.
     fn drawing_ended(&self, now: u64) {
         let now = now.max(1);
         self.drew_until.store(now, Ordering::Relaxed);
-        self.drawing_since.store(0, Ordering::SeqCst);
+        self.drawing_since.store(0, Ordering::Release);
     }
 
     /// Returns the mip-streaming budget available for the current frame, or `None` when
     /// the renderer is idle, uninitialised, or stalled (e.g. loading screens).
     fn room_at(&self, now: u64, spent: Duration) -> Option<Duration> {
-        let since = self.drawing_since.load(Ordering::SeqCst);
+        let since = self.drawing_since.load(Ordering::Acquire);
         let last = if since != 0 {
             since
         } else {
-            self.drew_until.load(Ordering::Relaxed)
+            self.drew_until.load(Ordering::Acquire)
         };
         let rested = self.rested_ns.load(Ordering::Relaxed);
         let frame = self.frame_ns.load(Ordering::Relaxed);
@@ -233,25 +238,30 @@ const COST_WINDOW: u64 = 4096;
 /// Scales time measured inside our Rust hooks by 3/2 to account for surrounding title pass cost.
 const PASS_TO_OURS: (u64, u64) = (3, 2);
 
+const CHANGES_BITS: u32 = 16;
+const CHANGES_MASK: u64 = (1 << CHANGES_BITS) - 1;
+const MAX_COST_NS: u64 = (1 << (64 - CHANGES_BITS)) - 1;
+
 /// Adaptive per-frame mip-change nanosecond pacer.
 struct Pace {
-    quota: AtomicU32,
+    // Hot read-mostly fields read on every mip entry append (`full` / `fits`).
+    quota: AlignedAtomic<AtomicU32>,
     room: AtomicU64,
-    tick: AtomicU32,
+    // Write-heavy accounting fields isolated on separate cache lines.
+    tick: AlignedAtomic<AtomicU32>,
     in_tick: AtomicU64,
-    cost: AtomicU64,
-    changes: AtomicU64,
+    // Packed EWMA: high 48 bits = cost_ns, low 16 bits = changes.
+    ewma: AlignedAtomic<AtomicU64>,
 }
 
 impl Pace {
     const fn new() -> Self {
         Self {
-            quota: AtomicU32::new(u32::MAX),
+            quota: AlignedAtomic(AtomicU32::new(u32::MAX)),
             room: AtomicU64::new(u64::MAX),
-            tick: AtomicU32::new(0),
+            tick: AlignedAtomic(AtomicU32::new(0)),
             in_tick: AtomicU64::new(0),
-            cost: AtomicU64::new(0),
-            changes: AtomicU64::new(0),
+            ewma: AlignedAtomic(AtomicU64::new(0)),
         }
     }
 
@@ -261,35 +271,36 @@ impl Pace {
             .unwrap_or(u64::MAX)
             .saturating_mul(PASS_TO_OURS.0)
             / PASS_TO_OURS.1;
-        if self.tick.swap(tick, Ordering::Relaxed) != tick {
+        if self.tick.0.load(Ordering::Relaxed) != tick
+            && self.tick.0.swap(tick, Ordering::Relaxed) != tick
+        {
             self.in_tick.store(0, Ordering::Relaxed);
         }
         self.in_tick.fetch_add(took_ns, Ordering::Relaxed);
-        let cost = self
-            .cost
-            .fetch_add(took_ns, Ordering::Relaxed)
-            .saturating_add(took_ns);
-        let counted = self
-            .changes
-            .fetch_add(u64::from(changes), Ordering::Relaxed)
-            .saturating_add(u64::from(changes));
-        if counted > COST_WINDOW {
-            self.cost.store(cost / 2, Ordering::Relaxed);
-            self.changes.store(counted / 2, Ordering::Relaxed);
-        }
+        let delta_changes = u64::from(changes);
+        let _ = self.ewma.0.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |packed| {
+            let mut next_cost = (packed >> CHANGES_BITS).saturating_add(took_ns);
+            let mut next_changes = (packed & CHANGES_MASK).saturating_add(delta_changes);
+            while next_changes > COST_WINDOW {
+                next_cost /= 2;
+                next_changes /= 2;
+            }
+            Some((next_cost.min(MAX_COST_NS) << CHANGES_BITS) | next_changes.min(CHANGES_MASK))
+        });
     }
 
     /// Current estimated nanoseconds per mip change.
     fn each(&self) -> u64 {
-        match self.changes.load(Ordering::Relaxed) {
+        let packed = self.ewma.0.load(Ordering::Relaxed);
+        match packed & CHANGES_MASK {
             0 => FIRST_COST_NS,
-            changes => (self.cost.load(Ordering::Relaxed) / changes).max(LEAST_COST_NS),
+            changes => ((packed >> CHANGES_BITS) / changes).max(LEAST_COST_NS),
         }
     }
 
     /// Computes this job's change quota from the frame headroom callback `room`.
     fn open(&self, tick: u32, room: impl FnOnce(Duration) -> Option<Duration>) {
-        let recent = tick.wrapping_sub(self.tick.load(Ordering::Relaxed)) <= 1;
+        let recent = tick.wrapping_sub(self.tick.0.load(Ordering::Relaxed)) <= 1;
         let last = if recent {
             self.in_tick.load(Ordering::Relaxed)
         } else {
@@ -305,12 +316,12 @@ impl Pace {
             None => (u64::MAX, u32::MAX),
         };
         self.room.store(room_ns, Ordering::Relaxed);
-        self.quota.store(quota, Ordering::Relaxed);
+        self.quota.0.store(quota, Ordering::Relaxed);
     }
 
     /// Returns `true` when `changes` has reached this job's paced entry quota.
     fn full(&self, changes: u32) -> bool {
-        changes >= self.quota.load(Ordering::Relaxed)
+        changes >= self.quota.0.load(Ordering::Relaxed)
     }
 
     /// Returns `true` if `changes` additional entries still fit in the current tick's room.

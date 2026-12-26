@@ -29,7 +29,7 @@ struct Gpu {
     event: Owned<HANDLE>,
     serial: u64,
     pass: Pass,
-    pipelines: Vec<ID3D12PipelineState>,
+    pipelines: Vec<(ID3D12PipelineState, u32)>,
     params: Params,
     src: ID3D12Resource,
     poison: ID3D12Resource,
@@ -44,12 +44,12 @@ impl Engine {
     pub(super) fn new(
         device: &ID3D12Device,
         capture: &Capture,
-        codes: &[&[u8]],
+        codes: &[(&[u8], u32)],
     ) -> Result<Self, String> {
         Self::create(device, capture, codes).map_err(|e| format!("replay setup: {e:#}"))
     }
 
-    fn create(device: &ID3D12Device, capture: &Capture, codes: &[&[u8]]) -> Result<Self> {
+    fn create(device: &ID3D12Device, capture: &Capture, codes: &[(&[u8], u32)]) -> Result<Self> {
         let (width, height) = (capture.width, capture.height);
         let size = super::image_len(width, height, capture.strength).map_err(anyhow::Error::msg)?;
         let row = width as usize * 8;
@@ -66,8 +66,9 @@ impl Engine {
         let pipelines = codes
             .iter()
             .enumerate()
-            .map(|(i, code)| {
+            .map(|(i, &(code, dim))| {
                 Pass::pipeline_from_code(&pass.root, device, code)
+                    .map(|pso| (pso, dim))
                     .with_context(|| format!("shader {i} PSO"))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -248,7 +249,7 @@ impl Engine {
 
     fn sample(&mut self, variant: usize, verify: bool) -> Result<(u64, Vec<u8>)> {
         let gpu = self.gpu.as_ref().context("queue unavailable")?;
-        let pipeline = gpu.pipelines.get(variant).context("unknown shader")?;
+        let &(ref pipeline, group_dim) = gpu.pipelines.get(variant).context("unknown shader")?;
         gpu.reopen()?;
         let list = &gpu.list;
         let dst = &gpu.output;
@@ -271,6 +272,7 @@ impl Engine {
                 0,
                 &gpu.params,
                 None,
+                group_dim,
                 Some(&gpu.queries),
             );
             list.ResolveQueryData(

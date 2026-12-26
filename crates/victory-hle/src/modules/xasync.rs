@@ -11,9 +11,10 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::cell::{RefCell, UnsafeCell};
-use std::collections::{HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -120,11 +121,15 @@ impl TermCallback {
     }
 }
 
+const TERMINATED_BIT: u64 = 1 << 63;
+const COUNT_MASK: u64 = !TERMINATED_BIT;
+
 /// Per-queue termination and outstanding-work state owned independently of
 /// [`Queue`] and [`Port`] so queued [`ScheduledTask`]s never form a strong
 /// reference cycle back to their `Queue`.
 struct QueueAccounting {
-    terminated: AtomicBool,
+    /// Bit 63: terminated. Bits 0..62: outstanding work count.
+    state: AtomicU64,
     term: Mutex<TermState>,
     term_cv: Condvar,
 }
@@ -132,51 +137,64 @@ struct QueueAccounting {
 impl QueueAccounting {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            terminated: AtomicBool::new(false),
+            state: AtomicU64::new(0),
             term: Mutex::default(),
             term_cv: Condvar::new(),
         })
     }
 
+    #[inline]
     fn is_terminated(&self) -> bool {
-        self.terminated.load(Ordering::Acquire)
+        (self.state.load(Ordering::Acquire) & TERMINATED_BIT) != 0
+    }
+
+    #[inline]
+    fn outstanding(&self) -> u64 {
+        self.state.load(Ordering::Acquire) & COUNT_MASK
+    }
+
+    #[inline]
+    fn try_increment(&self) -> bool {
+        let mut cur = self.state.load(Ordering::Acquire);
+        loop {
+            if (cur & TERMINATED_BIT) != 0 || (cur & COUNT_MASK) == COUNT_MASK {
+                return false;
+            }
+            match self.state.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(next) => cur = next,
+            }
+        }
     }
 
     fn try_acquire_work(self: &Arc<Self>) -> Option<WorkGuard> {
-        let mut term = lock(&self.term);
-        if term.terminated {
-            return None;
-        }
-        term.outstanding += 1;
-        Some(WorkGuard(Some(Arc::clone(self))))
+        self.try_increment().then(|| WorkGuard(Some(Arc::clone(self))))
     }
 
-    fn wait_delay(&self, deadline: Instant) -> bool {
-        let mut term = lock(&self.term);
-        while !term.terminated {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return false;
-            };
-            if remaining.is_zero() {
-                return false;
-            }
-            let (guard, result) = self
-                .term_cv
-                .wait_timeout(term, remaining)
-                .unwrap_or_else(|e| e.into_inner());
-            term = guard;
-            if result.timed_out() {
-                return term.terminated;
-            }
+    fn try_acquire_borrowed(self: &Arc<Self>) -> Option<BorrowedWorkGuard<'_>> {
+        self.try_increment().then_some(BorrowedWorkGuard(self))
+    }
+
+    fn release_one(self: &Arc<Self>) -> Option<Background> {
+        let prev = self.state.fetch_sub(1, Ordering::AcqRel);
+        if (prev & TERMINATED_BIT) == 0 || (prev & COUNT_MASK) != 1 {
+            return None;
         }
-        true
+        let mut term = lock(&self.term);
+        self.term_cv.notify_all();
+        self.take_ready_termination_callbacks(&mut term)
     }
 
     fn take_ready_termination_callbacks(
         self: &Arc<Self>,
         term: &mut TermState,
     ) -> Option<Background> {
-        if !term.terminated || term.outstanding != 0 || term.pending_callbacks.is_empty() {
+        if !term.terminated || self.outstanding() != 0 || term.pending_callbacks.is_empty() {
             return None;
         }
         let callbacks = std::mem::take(&mut term.pending_callbacks);
@@ -200,6 +218,16 @@ impl QueueAccounting {
     }
 }
 
+struct BorrowedWorkGuard<'a>(&'a Arc<QueueAccounting>);
+
+impl Drop for BorrowedWorkGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(dispatch) = self.0.release_one() {
+            background_or_inline(dispatch);
+        }
+    }
+}
+
 /// Tracks one outstanding piece of work belonging to a [`Queue`].
 ///
 /// Created atomically while checking `!terminated`, and dropped only after
@@ -215,14 +243,7 @@ impl WorkGuard {
     // title code, even when it makes termination callbacks runnable.
     fn release(&mut self) -> Option<Background> {
         let accounting = self.0.take()?;
-        let mut term = lock(&accounting.term);
-        term.outstanding -= 1;
-        if term.outstanding == 0 {
-            accounting.term_cv.notify_all();
-            accounting.take_ready_termination_callbacks(&mut term)
-        } else {
-            None
-        }
+        accounting.release_one()
     }
 }
 
@@ -388,56 +409,193 @@ impl Port {
 
 /// The thread pool behind thread-pool ports: idle workers are reused, and a
 /// new one starts whenever more tasks wait than workers idle, so a callback
-/// that blocks on another never starves it. Workers stay for reuse.
+/// that blocks on another never starves it. Excess workers above `WARM_WORKERS`
+/// retire after `IDLE_RETIRE_AFTER` of inactivity so burst spikes do not leave
+/// permanent OS threads behind.
+struct PoolState {
+    queue: VecDeque<ScheduledTask>,
+    idle: usize,
+    workers: usize,
+    spawning: usize,
+    watchdog: bool,
+}
+
 struct Pool {
-    /// Queued tasks and the number of idle workers.
-    state: Mutex<(VecDeque<ScheduledTask>, usize)>,
+    state: Mutex<PoolState>,
     ready: Condvar,
+    watchdog_ready: Condvar,
 }
 
 static POOL: Pool = Pool {
-    state: Mutex::new((VecDeque::new(), 0)),
+    state: Mutex::new(PoolState {
+        queue: VecDeque::new(),
+        idle: 0,
+        workers: 0,
+        spawning: 0,
+        watchdog: false,
+    }),
     ready: Condvar::new(),
+    watchdog_ready: Condvar::new(),
 };
 
+static WARM_WORKERS: LazyLock<usize> = LazyLock::new(|| {
+    std::thread::available_parallelism().map_or(4, |n| n.get().max(4))
+});
+const IDLE_RETIRE_AFTER: Duration = Duration::from_secs(15);
+const ESCALATE_AFTER: Duration = Duration::from_millis(2);
+
 impl Pool {
+    fn spawn_worker(&'static self) -> bool {
+        std::thread::Builder::new()
+            .spawn(move || {
+                victory_tracy::thread_name("xasync: worker");
+                super::placement::title_thread();
+                self.work()
+            })
+            .is_ok()
+    }
+
+    fn ensure_watchdog(&'static self, state: &mut PoolState) -> bool {
+        if state.watchdog {
+            return true;
+        }
+        let ok = std::thread::Builder::new()
+            .spawn(move || {
+                victory_tracy::thread_name("xasync: pool watchdog");
+                self.watchdog()
+            })
+            .is_ok();
+        if ok {
+            state.watchdog = true;
+        }
+        ok
+    }
+
     fn submit(&'static self, task: ScheduledTask) -> Result<(), ScheduledTask> {
+        let warm = *WARM_WORKERS;
+        {
+            let mut state = lock(&self.state);
+            if task.is_canceled() {
+                return Err(task);
+            }
+            if state.queue.len() < state.idle {
+                state.queue.push_back(task);
+                drop(state);
+                self.ready.notify_one();
+                return Ok(());
+            }
+            // Avoid TOCTOU OS thread explosion under bursts once `warm` workers
+            // are live or spawning; a lightweight watchdog adds overflow workers
+            // only if callbacks actually block on each other past `ESCALATE_AFTER`.
+            // Always ensure the watchdog whenever `queue.len() >= idle`, even if
+            // `idle > 0` or `spawning > 0`, so queued tasks cannot deadlock if
+            // waking/spawning workers block on tasks behind them in the queue.
+            if state.workers + state.spawning >= warm {
+                if !self.ensure_watchdog(&mut state) {
+                    return Err(task);
+                }
+                state.queue.push_back(task);
+                let notify = state.idle > 0;
+                drop(state);
+                if notify {
+                    self.ready.notify_one();
+                }
+                return Ok(());
+            }
+            state.spawning += 1;
+        }
+        // Spawn outside `self.state` so OS thread creation never blocks
+        // other xasync producers or workers, while still refusing before
+        // enqueueing on launch failure so completions can fall back inline.
+        if !self.spawn_worker() {
+            let mut state = lock(&self.state);
+            state.spawning -= 1;
+            return Err(task);
+        }
         let mut state = lock(&self.state);
         if task.is_canceled() {
             return Err(task);
         }
-        if state.0.len() >= state.1 {
-            // Refuse before enqueueing on launch failure. A completion can
-            // still use complete_call's inline fallback.
-            let worker = std::thread::Builder::new().spawn(move || {
-                victory_tracy::thread_name("xasync: worker");
-                super::placement::title_thread();
-                self.work()
-            });
-            if worker.is_err() {
-                return Err(task);
-            }
-        } else {
+        state.queue.push_back(task);
+        let notify = state.idle > 0;
+        drop(state);
+        if notify {
             self.ready.notify_one();
         }
-        state.0.push_back(task);
         Ok(())
+    }
+
+    fn watchdog(&'static self) {
+        let mut state = lock(&self.state);
+        loop {
+            if state.queue.is_empty() {
+                state.watchdog = false;
+                return;
+            }
+            let (guard, timed_out) = self
+                .watchdog_ready
+                .wait_timeout(state, ESCALATE_AFTER)
+                .unwrap_or_else(|e| e.into_inner());
+            state = guard;
+            if timed_out.timed_out()
+                && !state.queue.is_empty()
+                && state.idle == 0
+                && state.spawning == 0
+            {
+                state.spawning += 1;
+                drop(state);
+                if !self.spawn_worker() {
+                    let mut s = lock(&self.state);
+                    s.spawning -= 1;
+                    s.watchdog = false;
+                    return;
+                }
+                state = lock(&self.state);
+            }
+        }
     }
 
     fn drain_for(&self, accounting: &Arc<QueueAccounting>) -> Vec<ScheduledTask> {
         let mut state = lock(&self.state);
-        drain_queue_tasks(&mut state.0, accounting)
+        drain_queue_tasks(&mut state.queue, accounting)
     }
 
     fn work(&self) {
-        let mut state = lock(&self.state);
-        loop {
-            while state.0.is_empty() {
-                state.1 += 1;
-                state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
-                state.1 -= 1;
+        struct WorkerCount<'a>(&'a Pool);
+        impl Drop for WorkerCount<'_> {
+            fn drop(&mut self) {
+                lock(&self.0.state).workers -= 1;
             }
-            let task = state.0.pop_front();
+        }
+        let warm = *WARM_WORKERS;
+        let mut state = lock(&self.state);
+        state.spawning = state.spawning.saturating_sub(1);
+        state.workers += 1;
+        let worker_count = WorkerCount(self);
+        loop {
+            while state.queue.is_empty() {
+                state.idle += 1;
+                if state.watchdog {
+                    self.watchdog_ready.notify_one();
+                }
+                if state.workers > warm {
+                    let (guard, result) = self
+                        .ready
+                        .wait_timeout(state, IDLE_RETIRE_AFTER)
+                        .unwrap_or_else(|e| e.into_inner());
+                    state = guard;
+                    state.idle -= 1;
+                    if result.timed_out() && state.queue.is_empty() && state.workers > warm {
+                        state.workers -= 1;
+                        std::mem::forget(worker_count);
+                        return;
+                    }
+                } else {
+                    state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
+                    state.idle -= 1;
+                }
+            }
+            let task = state.queue.pop_front();
             drop(state);
             if let Some(task) = task {
                 let canceled = task.is_canceled();
@@ -448,19 +606,188 @@ impl Pool {
     }
 }
 
+struct DelayedTask {
+    deadline: Instant,
+    seq: u64,
+    queue: Arc<Queue>,
+    port: u32,
+    scheduled: ScheduledTask,
+}
+
+impl PartialEq for DelayedTask {
+    fn eq(&self, other: &Self) -> bool {
+        self.deadline == other.deadline && self.seq == other.seq
+    }
+}
+impl Eq for DelayedTask {}
+impl PartialOrd for DelayedTask {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for DelayedTask {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.deadline
+            .cmp(&other.deadline)
+            .then(self.seq.cmp(&other.seq))
+    }
+}
+
+struct TimerState {
+    heap: BinaryHeap<Reverse<DelayedTask>>,
+    next_seq: u64,
+    started: bool,
+}
+
+struct Timer {
+    state: Mutex<TimerState>,
+    wake: Condvar,
+}
+
+static TIMER: Timer = Timer {
+    state: Mutex::new(TimerState {
+        heap: BinaryHeap::new(),
+        next_seq: 0,
+        started: false,
+    }),
+    wake: Condvar::new(),
+};
+
+impl Timer {
+    fn schedule(
+        &'static self,
+        queue: Arc<Queue>,
+        port: u32,
+        deadline: Instant,
+        scheduled: ScheduledTask,
+    ) {
+        let mut state = lock(&self.state);
+        // Check cancellation under `self.state` (paired with `drain_for` locking
+        // `self.state`) so a delayed submit racing `XTaskQueueTerminate` can never
+        // stall termination for the full delay duration.
+        if scheduled.is_canceled() {
+            drop(state);
+            background_or_inline(Box::new(move || scheduled.run(true)));
+            return;
+        }
+        if !state.started {
+            let spawned = std::thread::Builder::new().spawn(move || {
+                victory_tracy::thread_name("xasync: timer");
+                super::placement::title_thread();
+                self.run();
+            });
+            if spawned.is_err() {
+                drop(state);
+                background_or_inline(Box::new(move || {
+                    let now = Instant::now();
+                    if deadline > now {
+                        std::thread::sleep(deadline - now);
+                    }
+                    if let Err(scheduled) = queue.deliver(port, scheduled) {
+                        scheduled.run(true);
+                    }
+                }));
+                return;
+            }
+            state.started = true;
+        }
+        let seq = state.next_seq;
+        state.next_seq = seq.wrapping_add(1);
+        let earlier = state.heap.peek().is_none_or(|top| deadline < top.0.deadline);
+        state.heap.push(Reverse(DelayedTask {
+            deadline,
+            seq,
+            queue,
+            port,
+            scheduled,
+        }));
+        drop(state);
+        if earlier {
+            self.wake.notify_one();
+        }
+    }
+
+    fn drain_for(&self, accounting: &Arc<QueueAccounting>) -> Vec<ScheduledTask> {
+        let mut state = lock(&self.state);
+        if state.heap.is_empty() {
+            return Vec::new();
+        }
+        let mut removed = Vec::new();
+        let mut kept = BinaryHeap::with_capacity(state.heap.len());
+        while let Some(Reverse(item)) = state.heap.pop() {
+            if item.scheduled.belongs_to(accounting) {
+                removed.push(item.scheduled);
+            } else {
+                kept.push(Reverse(item));
+            }
+        }
+        state.heap = kept;
+        removed
+    }
+
+    fn run(&self) {
+        let mut state = lock(&self.state);
+        loop {
+            let Some(Reverse(top)) = state.heap.peek() else {
+                state = self.wake.wait(state).unwrap_or_else(|e| e.into_inner());
+                continue;
+            };
+            let now = Instant::now();
+            if top.deadline > now {
+                let wait = top.deadline.duration_since(now);
+                state = self
+                    .wake
+                    .wait_timeout(state, wait)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+                continue;
+            }
+            let Reverse(item) = state.heap.pop().expect("peeked item");
+            drop(state);
+            // Never execute title code (Immediate port, monitor callbacks, or
+            // cancel callbacks) on the process-wide timer thread so a callback
+            // waiting on another delayed task or Terminate(wait=true) cannot deadlock.
+            if item.queue.ports[item.port as usize].mode == Mode::Immediate
+                || item.queue.monitor_count.load(Ordering::Acquire) != 0
+            {
+                background_or_inline(Box::new(move || {
+                    if let Err(scheduled) = item.queue.deliver(item.port, item.scheduled) {
+                        scheduled.run(true);
+                    }
+                }));
+            } else {
+                match item.queue.deliver_off_timer(item.port, item.scheduled) {
+                    Ok(None) => {}
+                    Ok(Some(monitors_job)) => background_or_inline(monitors_job),
+                    Err((scheduled, monitor_work)) => {
+                        background_or_inline(Box::new(move || {
+                            let _work = monitor_work;
+                            scheduled.run(true);
+                        }));
+                    }
+                }
+            }
+            state = lock(&self.state);
+        }
+    }
+}
+
 #[derive(Default)]
 struct TermState {
     terminated: bool,
-    outstanding: usize,
     pending_callbacks: Vec<TermCallback>,
     running_callbacks: usize,
 }
+
+static EMPTY_MONITORS: LazyLock<Arc<[(u64, usize, usize)]>> =
+    LazyLock::new(|| Arc::from(&[][..]));
 
 /// A queue handle is `Arc::into_raw` of this; duplicating and closing a
 /// handle add and drop a reference.
 pub struct Queue {
     ports: [Arc<Port>; 2],
-    monitors: Mutex<Vec<(u64, usize, usize)>>,
+    monitor_count: AtomicUsize,
+    monitors: Mutex<Arc<[(u64, usize, usize)]>>,
     accounting: Arc<QueueAccounting>,
 }
 
@@ -491,7 +818,8 @@ impl Queue {
     fn new(ports: [Arc<Port>; 2]) -> Arc<Queue> {
         Arc::new(Queue {
             ports,
-            monitors: Mutex::default(),
+            monitor_count: AtomicUsize::new(0),
+            monitors: Mutex::new(Arc::clone(&EMPTY_MONITORS)),
             accounting: QueueAccounting::new(),
         })
     }
@@ -514,43 +842,75 @@ impl Queue {
                 return E_ABORT;
             }
         } else {
-            let queue = self.clone();
             let deadline = Instant::now() + Duration::from_millis(delay_ms.into());
-            std::thread::spawn(move || {
-                // (It delivers: the title's monitor callbacks, and an immediate port's task.)
-                super::placement::title_thread();
-                if queue.accounting.wait_delay(deadline) {
-                    scheduled.run(true);
-                } else if let Err(scheduled) = queue.deliver(port, scheduled) {
-                    scheduled.run(true);
-                }
-            });
+            TIMER.schedule(self.clone(), port, deadline, scheduled);
         }
         S_OK
     }
 
     /// Delivers `task` unless the queue was terminated; returns `Err(task)` if terminated.
     fn deliver(self: &Arc<Self>, port: u32, task: ScheduledTask) -> Result<(), ScheduledTask> {
+        if self.monitor_count.load(Ordering::Acquire) == 0 {
+            return self.ports[port as usize].submit(task);
+        }
         // Adapted from pLexiiCoGrapher's VIctory-MA #1391. Immediate dispatch or
         // a fast worker can release the task's reservation inside submit.
         // Keep termination from overtaking even the monitor snapshot.
-        let Some(_monitor_work) = self.accounting.try_acquire_work() else {
+        let Some(_monitor_work) = self.accounting.try_acquire_borrowed() else {
             return Err(task);
         };
         self.ports[port as usize].submit(task)?;
-        // Copied out: a monitor may unregister itself.
-        let monitors = lock(&self.monitors).clone();
+        // Copy-on-write snapshot: a monitor may unregister itself.
+        let monitors = Arc::clone(&lock(&self.monitors));
         if monitors.is_empty() {
             return Ok(());
         }
         in_callback(Arc::as_ptr(&self.accounting), std::ptr::null(), || {
-            for (_, context, callback) in monitors {
+            for &(_, context, callback) in monitors.iter() {
                 // SAFETY: stored from a `MonitorCallback` in `register_monitor`.
                 let callback: MonitorCallback = unsafe { std::mem::transmute(callback) };
                 callback(context as *mut c_void, Arc::as_ptr(self), port);
             }
         });
         Ok(())
+    }
+
+    /// Non-blocking timer-thread delivery for non-Immediate ports: if a monitor
+    /// registered concurrently (TOCTOU), returns the monitor notification as a
+    /// `Background` job so the timer thread never runs title callbacks.
+    fn deliver_off_timer(
+        self: &Arc<Self>,
+        port: u32,
+        task: ScheduledTask,
+    ) -> Result<Option<Background>, (ScheduledTask, Option<WorkGuard>)> {
+        debug_assert_ne!(self.ports[port as usize].mode, Mode::Immediate);
+        if self.monitor_count.load(Ordering::Acquire) == 0 {
+            return self.ports[port as usize]
+                .submit(task)
+                .map(|()| None)
+                .map_err(|t| (t, None));
+        }
+        let Some(monitor_work) = self.accounting.try_acquire_work() else {
+            return Err((task, None));
+        };
+        if let Err(task) = self.ports[port as usize].submit(task) {
+            return Err((task, Some(monitor_work)));
+        }
+        let monitors = Arc::clone(&lock(&self.monitors));
+        if monitors.is_empty() {
+            return Ok(Some(Box::new(move || drop(monitor_work))));
+        }
+        let queue = Arc::clone(self);
+        Ok(Some(Box::new(move || {
+            let _work = monitor_work;
+            in_callback(Arc::as_ptr(&queue.accounting), std::ptr::null(), || {
+                for &(_, context, callback) in monitors.iter() {
+                    // SAFETY: stored from a `MonitorCallback` in `register_monitor`.
+                    let callback: MonitorCallback = unsafe { std::mem::transmute(callback) };
+                    callback(context as *mut c_void, Arc::as_ptr(&queue), port);
+                }
+            });
+        })))
     }
 
     fn drain_pending_tasks(&self) -> Vec<ScheduledTask> {
@@ -565,6 +925,7 @@ impl Queue {
         if uses_pool {
             pending.extend(POOL.drain_for(&self.accounting));
         }
+        pending.extend(TIMER.drain_for(&self.accounting));
         pending
     }
 }
@@ -758,7 +1119,7 @@ pub fn XTaskQueueTerminate(
     {
         let mut term = lock(&accounting.term);
         term.terminated = true;
-        accounting.terminated.store(true, Ordering::Release);
+        accounting.state.fetch_or(TERMINATED_BIT, Ordering::AcqRel);
         if !wait
             && let Some(cb) = term_cb.take()
         {
@@ -788,7 +1149,9 @@ pub fn XTaskQueueTerminate(
         let mut term = accounting
             .term_cv
             .wait_while(term, |t| {
-                t.outstanding > 0 || t.running_callbacks > 0 || !t.pending_callbacks.is_empty()
+                accounting.outstanding() > 0
+                    || t.running_callbacks > 0
+                    || !t.pending_callbacks.is_empty()
             })
             .unwrap_or_else(|e| e.into_inner());
         term_cb.map(|cb| {
@@ -818,7 +1181,13 @@ pub fn XTaskQueueRegisterMonitor(
         return E_INVALIDARG;
     }
     let id = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
-    lock(&queue.monitors).push((id, context as usize, callback as usize));
+    {
+        let mut guard = lock(&queue.monitors);
+        let mut next = guard.to_vec();
+        next.push((id, context as usize, callback as usize));
+        *guard = Arc::from(next);
+        queue.monitor_count.store(guard.len(), Ordering::Release);
+    }
     // SAFETY: checked non-null.
     unsafe { token.write(id) };
     S_OK
@@ -826,7 +1195,11 @@ pub fn XTaskQueueRegisterMonitor(
 
 pub fn XTaskQueueUnregisterMonitor(handle: *const Queue, token: u64) {
     if let Some(queue) = queue(handle) {
-        lock(&queue.monitors).retain(|m| m.0 != token);
+        let mut guard = lock(&queue.monitors);
+        let mut next = guard.to_vec();
+        next.retain(|m| m.0 != token);
+        *guard = Arc::from(next);
+        queue.monitor_count.store(guard.len(), Ordering::Release);
     }
 }
 
@@ -917,18 +1290,28 @@ impl Call {
         CALLBACK_STACK.with_borrow(|stack| stack.iter().any(|frame| std::ptr::eq(frame.call, self)))
     }
 
-    fn provider(&self, op: u32, size: usize, buffer: *mut c_void) -> HRESULT {
+    fn provider_with_accounting(
+        &self,
+        op: u32,
+        size: usize,
+        buffer: *mut c_void,
+        accounting: *const QueueAccounting,
+    ) -> HRESULT {
         let data = ProviderData {
             block: self.block.0.get(),
             buffer_size: size,
             buffer,
             context: self.context as *mut c_void,
         };
+        in_callback(accounting, self, || (self.provider)(op, &data))
+    }
+
+    fn provider(&self, op: u32, size: usize, buffer: *mut c_void) -> HRESULT {
         let accounting = lock(&self.state)
             .queue
             .as_ref()
             .map_or(std::ptr::null(), |q| Arc::as_ptr(&q.accounting));
-        in_callback(accounting, self, || (self.provider)(op, &data))
+        self.provider_with_accounting(op, size, buffer, accounting)
     }
 
     fn run_work(&self, canceled: bool, work: WorkGuard) {
@@ -943,16 +1326,19 @@ impl Call {
             admitted
         };
         if admitted {
+            let accounting = Arc::as_ptr(work.accounting());
             let hr = if canceled {
                 E_ABORT
             } else {
-                self.provider(OP_DO_WORK, 0, std::ptr::null_mut())
+                self.provider_with_accounting(OP_DO_WORK, 0, std::ptr::null_mut(), accounting)
             };
             complete_call(self, hr, 0);
         }
-        // A drain can finish while Begin or Cancel is still inside title
-        // code. Hand one reservation to the winning completion before the
-        // last exit can publish. Never reserve again on a terminated queue.
+        // Fuse work handoff and exit_provider decrement under one lock while
+        // keeping every `WorkGuard` drop strictly outside `self.state`.
+        let mut drop_after = None;
+        let mut do_cleanup = false;
+        let mut deferred_publish = None;
         {
             let mut state = lock(&self.state);
             if (state.claimed.is_some() || state.canceling)
@@ -960,10 +1346,29 @@ impl Call {
                 && state.work.is_none()
             {
                 state.work = Some(work);
+            } else {
+                drop_after = Some(work);
+            }
+            if admitted {
+                state.active -= 1;
+                if state.active == 0 {
+                    if state.consumed {
+                        do_cleanup = true;
+                    } else if state.deferred {
+                        state.deferred = false;
+                        deferred_publish =
+                            Some(state.claimed.expect("deferred completion has a result"));
+                    }
+                }
             }
         }
-        if admitted {
-            self.exit_provider();
+        drop(drop_after);
+        if do_cleanup {
+            drop(self.cleanup());
+            let deferred_work = lock(&self.state).work.take();
+            drop(deferred_work);
+        } else if let Some((hr, size)) = deferred_publish {
+            self.publish(hr, size, true).deliver();
         }
     }
 
@@ -984,6 +1389,7 @@ impl Call {
             let work = lock(&self.state).work.take();
             drop(work);
         } else if state.deferred {
+            state.deferred = false;
             let (hr, size) = state.claimed.expect("deferred completion has a result");
             drop(state);
             self.publish(hr, size, true).deliver();
@@ -997,9 +1403,42 @@ impl Call {
     }
 }
 
+#[derive(Default)]
+struct PtrHasher(u64);
+
+impl std::hash::Hasher for PtrHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut h = self.0;
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^= h >> 33;
+        h
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = i as u64;
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i;
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+}
+
+type CallsMap = HashMap<usize, Arc<Call>, std::hash::BuildHasherDefault<PtrHasher>>;
+
 /// Both addresses identify the same call until consumption. The private
 /// address remains registered through the last provider's cleanup.
-static CALLS: LazyLock<Mutex<HashMap<usize, Arc<Call>>>> = LazyLock::new(Default::default);
+static CALLS: LazyLock<Mutex<CallsMap>> =
+    LazyLock::new(|| Mutex::new(HashMap::with_hasher(std::hash::BuildHasherDefault::new())));
 
 fn call(block: *mut AsyncBlock) -> Option<Arc<Call>> {
     lock(&CALLS).get(&(block as usize)).cloned()
@@ -1220,23 +1659,51 @@ fn publish_call(call: &Call, result: HRESULT, required_size: usize) -> Option<Co
         }
     }
     let cleanup_now = status_only && !state.consumed;
+    let accounting = if cleanup_now {
+        state.queue.as_ref().map_or(std::ptr::null(), |q| Arc::as_ptr(&q.accounting))
+    } else {
+        std::ptr::null()
+    };
     drop(state);
-    Some(call.publish(result, required_size, cleanup_now))
+    Some(call.publish_with_accounting(result, required_size, cleanup_now, accounting))
 }
 
 impl Call {
     /// Only the winning completion (or its last provider exit) gets here.
     fn publish(&self, result: HRESULT, required_size: usize, cleanup_now: bool) -> Completion {
-        let release_now = result < 0 || required_size == 0;
-        let queue = if cleanup_now {
-            self.cleanup()
+        let accounting = if cleanup_now {
+            lock(&self.state)
+                .queue
+                .as_ref()
+                .map_or(std::ptr::null(), |q| Arc::as_ptr(&q.accounting))
         } else {
-            lock(&self.state).queue.clone()
+            std::ptr::null()
         };
-        // Keep removal and publication atomic to waiters and registration.
-        // Publish the caller's status last: it may immediately free the block.
+        self.publish_with_accounting(result, required_size, cleanup_now, accounting)
+    }
+
+    fn publish_with_accounting(
+        &self,
+        result: HRESULT,
+        required_size: usize,
+        cleanup_now: bool,
+        accounting: *const QueueAccounting,
+    ) -> Completion {
+        let release_now = result < 0 || required_size == 0;
+        if cleanup_now {
+            // Run provider cleanup strictly outside `CALLS` and `call.state`.
+            self.provider_with_accounting(OP_CLEANUP, 0, std::ptr::null_mut(), accounting);
+        }
+        // Fuse cleanup removal, caller removal, and terminal status publication
+        // under one `CALLS -> call.state` critical section.
         let mut calls = lock(&CALLS);
         let mut state = lock(&self.state);
+        let queue = if cleanup_now {
+            calls.remove(&(self.block.0.get() as usize));
+            state.queue.take()
+        } else {
+            state.queue.clone()
+        };
         if release_now {
             calls.remove(&self.caller);
         }
@@ -1795,7 +2262,7 @@ mod tests {
                 let counted = probe
                     .queue
                     .upgrade()
-                    .is_some_and(|q| lock(&q.accounting.term).outstanding > 0);
+                    .is_some_and(|q| q.accounting.outstanding() > 0);
                 lock(&probe.completions).push((XAsyncGetStatus(block, false), counted));
             }
             let probe = Box::new(Self {
@@ -1830,7 +2297,7 @@ mod tests {
             })
             .unwrap_or_else(|e| e.into_inner());
         assert!(term.terminated);
-        assert_eq!(term.outstanding, 1);
+        assert_eq!(accounting.outstanding(), 1);
         drop(term);
         assert!(!waiter.is_finished());
         assert_eq!(XAsyncGetStatus(&mut block, false), E_PENDING);
@@ -1876,10 +2343,10 @@ mod tests {
         XAsyncCancel(&mut block);
         assert_eq!(XAsyncGetStatus(&mut block, false), E_ABORT);
         assert!(lock(&probe.completions).is_empty());
-        assert_eq!(lock(&accounting.term).outstanding, 1);
+        assert_eq!(accounting.outstanding(), 1);
         assert!(XTaskQueueDispatch(block.queue, COMPLETION, 0));
         assert_eq!(*lock(&probe.completions), [(E_ABORT, true)]);
-        assert_eq!(lock(&accounting.term).outstanding, 0);
+        assert_eq!(accounting.outstanding(), 0);
         XTaskQueueCloseHandle(block.queue);
         assert!(probe.queue.upgrade().is_none());
 
@@ -1889,10 +2356,10 @@ mod tests {
         let accounting = queue(block.queue).unwrap().accounting.clone();
         assert!(late(S_OK).is_none());
         assert_eq!(XAsyncGetStatus(&mut block, false), E_PENDING);
-        assert_eq!(lock(&accounting.term).outstanding, 1);
+        assert_eq!(accounting.outstanding(), 1);
         assert!(replacement(E_INVALIDARG).is_none());
         assert_eq!(XAsyncGetStatus(&mut block, false), E_INVALIDARG);
-        assert_eq!(lock(&accounting.term).outstanding, 0);
+        assert_eq!(accounting.outstanding(), 0);
         assert!(!XTaskQueueDispatch(block.queue, COMPLETION, 0));
         XTaskQueueCloseHandle(block.queue);
     }

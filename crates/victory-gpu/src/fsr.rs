@@ -366,29 +366,59 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         let named = title.resources.map(|r| r.resource as This);
         // Each resource stated as the title states it, where that holds
         // the runtime's use; else moved for the dispatch (module comment).
+        // Resolve host resources first on the stack so we never emit
+        // back-to-back transition pairs when a required slot is missing.
         let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
-        let moved: Vec<(usize, u32, u32)> = (0..7)
-            .filter(|&i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some())
-            .filter(|&i| title.resources[i].state & needs(i) == 0)
-            .map(|i| (i, ffx::legacy_state(title.resources[i].state), ffx::legacy_state(needs(i))))
-            .collect();
-        for &(i, from, to) in &moved {
-            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
+        let has_host: [bool; 7] = std::array::from_fn(|i| {
+            !named[i].is_null() && crate::resource::host_side(named[i]).is_some()
+        });
+        let mut missing_mask: u8 = 0;
+        for i in REQUIRED.into_iter().chain([OUTPUT]) {
+            if !has_host[i] {
+                missing_mask |= 1u8 << i;
+            }
         }
-        let host: Vec<_> = (0..7)
-            .map(|i| match i {
-                OUTPUT => crate::dlss::output_resource(list, named[i]),
-                _ => crate::dlss::input_resource(list, named[i]),
+        let mut moved = [(0usize, 0u32, 0u32); 7];
+        let mut moved_len = 0usize;
+        let mut moved_mask: u8 = 0;
+        if missing_mask == 0 {
+            for i in 0..7 {
+                if has_host[i] && title.resources[i].state & needs(i) == 0 {
+                    let from = ffx::legacy_state(title.resources[i].state);
+                    let to = ffx::legacy_state(needs(i));
+                    moved[moved_len] = (i, from, to);
+                    moved_len += 1;
+                    moved_mask |= 1u8 << i;
+                    crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
+                }
+            }
+        }
+        let host: [Option<&windows::Win32::Graphics::Direct3D12::ID3D12Resource>; 7] = if missing_mask == 0 {
+            std::array::from_fn(|i| {
+                if !has_host[i] {
+                    None
+                } else if i == OUTPUT {
+                    crate::dlss::output_resource(list, named[i])
+                } else {
+                    crate::dlss::input_resource(list, named[i])
+                }
             })
-            .collect();
-        let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
+        } else {
+            [None; 7]
+        };
+        for i in REQUIRED.into_iter().chain([OUTPUT]) {
+            if host[i].is_none() {
+                missing_mask |= 1u8 << i;
+            }
+        }
         let mut result = None;
-        if missing.is_empty() {
+        let mut sharpened = false;
+        if missing_mask == 0 {
             let mut d = title;
             d.header.next = std::ptr::null_mut();
             d.command_list = list.list.as_raw();
             for (i, resource) in d.resources.iter_mut().enumerate() {
-                let stated = if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state };
+                let stated = if (moved_mask & (1u8 << i)) != 0 { needs(i) } else { title.resources[i].state };
                 *resource = match host[i] {
                     Some(h) => ffx::resource(h, stated),
                     None => ffx::Resource::NONE,
@@ -427,7 +457,6 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 None
             };
             let sharpness = if let Some((src, _, _)) = &external {
-                list.keep(src);
                 d.resources[OUTPUT] = ffx::resource(src, ffx::STATE_UNORDERED_ACCESS);
                 0.0
             } else {
@@ -435,16 +464,21 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             };
             d.sharpen = u8::from(sharpness > 0.0);
             d.sharpness = sharpness;
-            let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
             list.flush_pending_barriers();
+            let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
             let dispatched = context.record(title.reset != 0, |handle, reset| {
                 d.reset = u8::from(reset);
                 // SAFETY: the runtime's context, an open host list and live host resources.
                 unsafe { (api.dispatch)(handle, &d.header) }
             });
             drop(context);
-            if dispatched.0 == ffx::OK && let Some((src, strength, mode)) = external {
-                crate::sharpen::record_from(list, state, &src, output, hdr, strength, mode);
+            if let Some((src, strength, mode)) = external {
+                if dispatched.0 == ffx::OK {
+                    crate::sharpen::record_from(list, state, &src, output, hdr, strength, mode);
+                    sharpened = true;
+                } else {
+                    list.keep(&src);
+                }
             }
             result = Some(dispatched);
         } else {
@@ -452,6 +486,11 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
+                let missing: Vec<usize> = REQUIRED
+                    .into_iter()
+                    .chain([OUTPUT])
+                    .filter(|&i| (missing_mask & (1u8 << i)) != 0)
+                    .collect();
                 tracing::warn!(
                     missing = ?missing,
                     "FSR: a dispatch recorded nothing; a resource the title named (by its place: colour 0, depth 1, \
@@ -459,15 +498,17 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 );
             }
         }
-        for &(i, from, to) in &moved {
+        for &(i, from, to) in &moved[..moved_len] {
             crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
         }
         let Some((result, reset)) = result else {
             crate::dlssfg::missed_upscale(Some(title_list));
             return;
         };
-        // The runtime left the list in a state of its own.
-        state.after_foreign(list);
+        // The runtime left the list in a state of its own (`sharpen::record_from` already calls this).
+        if !sharpened {
+            state.after_foreign(list);
+        }
         // The list's run needs the context: destroyed only after it.
         list.hold(Box::new(runtime.clone()));
         if result != ffx::OK {

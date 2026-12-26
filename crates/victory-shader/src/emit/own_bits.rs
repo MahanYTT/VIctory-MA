@@ -90,7 +90,8 @@ struct Ctx<'a> {
     /// Values an instruction reads, directly or through joins.
     live: HashSet<Value>,
     idom: Vec<usize>,
-    sections: Vec<HashMap<usize, wave::Section>>,
+    /// Per block: sorted `(start, prefix_max_end, Section)` for binary search.
+    sections: Vec<Vec<(usize, usize, wave::Section)>>,
 }
 
 /// The values instruction `i` of block `b` uses: what its operands read, without EXEC (lane
@@ -119,8 +120,24 @@ fn value(inst: &Inst, op: &Operand) -> Option<Value> {
     }
 }
 
+struct Args {
+    buf: [Arg; 4],
+    len: usize,
+}
+
+impl Args {
+    #[inline]
+    fn as_slice(&self) -> &[Arg] {
+        &self.buf[..self.len]
+    }
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+}
+
 /// The sources of a scalar or unmodified vector operation.
-fn args(inst: &Inst) -> Vec<Arg> {
+fn args(inst: &Inst) -> Args {
     let src: &[Operand] = match &inst.fields {
         Fields::Sop { src, .. } => src,
         Fields::Valu(v)
@@ -135,21 +152,27 @@ fn args(inst: &Inst) -> Vec<Arg> {
         }
         _ => &[],
     };
-    src.iter()
-        .map(|o| match (value(inst, o), o) {
+    let mut out = Args { buf: [Arg::Other; 4], len: 0 };
+    if src.len() > out.buf.len() {
+        return out;
+    }
+    for (slot, o) in out.buf.iter_mut().zip(src) {
+        *slot = match (value(inst, o), o) {
             (Some(v), _) => Arg::Val(v),
             (None, &Operand::Const(c)) => crate::resource::inline(c).map_or(Arg::Other, Arg::K),
             (None, &Operand::Literal(x)) => Arg::K(x),
             _ => Arg::Other,
-        })
-        .collect()
+        };
+    }
+    out.len = src.len();
+    out
 }
 
 /// The other source of a two-source operation that reads `a`.
 fn other(inst: &Inst, a: Value) -> Option<Arg> {
-    match args(inst)[..] {
-        [Arg::Val(x), o] if x == a => Some(o),
-        [o, Arg::Val(x)] if x == a => Some(o),
+    match args(inst).as_slice() {
+        [Arg::Val(x), o] if *x == a => Some(*o),
+        [o, Arg::Val(x)] if *x == a => Some(*o),
         _ => None,
     }
 }
@@ -177,12 +200,18 @@ fn effect(inst: &Inst) -> bool {
 }
 
 impl Ctx<'_> {
-    fn new<'a>(p: &'a Program, st: &'a Structured) -> Ctx<'a> {
+    fn new<'a>(
+        p: &'a Program,
+        st: &'a Structured,
+        sections: Vec<Vec<(usize, usize, wave::Section)>>,
+    ) -> Ctx<'a> {
         let mut users: HashMap<Value, Vec<User>> = HashMap::new();
         let mut def = HashMap::new();
         let mut live: HashSet<Value> = HashSet::new();
+        let mut phi_of: HashMap<Value, (usize, usize)> = HashMap::new();
         for (b, block) in p.blocks.iter().enumerate() {
             for (k, phi) in block.phis.iter().enumerate() {
+                phi_of.insert(phi.value, (b, k));
                 for &a in &phi.args {
                     users.entry(a).or_default().push(User::Phi(b, k));
                 }
@@ -197,16 +226,13 @@ impl Ctx<'_> {
                 }
             }
         }
-        // through joins
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for block in &p.blocks {
-                for phi in &block.phis {
-                    if live.contains(&phi.value) {
-                        for &a in &phi.args {
-                            changed |= live.insert(a);
-                        }
+        // through joins (worklist instead of O(depth * phis) fixed-point scans)
+        let mut work: Vec<Value> = live.iter().copied().collect();
+        while let Some(v) = work.pop() {
+            if let Some(&(b, k)) = phi_of.get(&v) {
+                for &a in &p.blocks[b].phis[k].args {
+                    if live.insert(a) {
+                        work.push(a);
                     }
                 }
             }
@@ -217,7 +243,6 @@ impl Ctx<'_> {
             index[b] = n;
         }
         let idom = crate::ir::idoms(&p.blocks, &order, &index);
-        let sections = (0..p.blocks.len()).map(|b| wave::sections(p, b)).collect();
         Ctx {
             p,
             st,
@@ -447,10 +472,10 @@ impl Ctx<'_> {
             if !lp[u.0] {
                 return Err((self.at(u), USED));
             }
-            match (name, &args(i)[..]) {
+            match (name, args(i).as_slice()) {
                 ("s_ff1_i32_b32", [Arg::Val(_)]) if idx.is_none() => idx = result(i),
                 ("s_xor_b32", _) | ("s_andn2_b32", [Arg::Val(_), Arg::Val(_)]) if next.is_none() => {
-                    let bit = match (name, &args(i)[..]) {
+                    let bit = match (name, args(i).as_slice()) {
                         ("s_andn2_b32", [Arg::Val(c), Arg::Val(b)]) if *c == cur && *b != cur => *b,
                         ("s_xor_b32", _) => match other(i, cur) {
                             Some(Arg::Val(b)) if b != cur => b,
@@ -490,8 +515,8 @@ impl Ctx<'_> {
         // the bit: 1 shifted by the lowest set bit's number (a shift takes five bits of it)
         let made = |v: Value| self.def.get(&v).map(|&u| (u, self.inst(u)));
         let shifted = match made(bit) {
-            Some((u, i)) if i.name() == "s_lshl_b32" && lp[u.0] => match args(i)[..] {
-                [Arg::K(1), Arg::Val(sh)] => Some(sh),
+            Some((u, i)) if i.name() == "s_lshl_b32" && lp[u.0] => match args(i).as_slice() {
+                [Arg::K(1), Arg::Val(sh)] => Some(*sh),
                 _ => None,
             },
             _ => None,
@@ -667,13 +692,22 @@ impl Ctx<'_> {
                     return Err((self.at(u), EFFECT));
                 }
                 let name = inst.name();
+                let in_section = {
+                    let secs = &self.sections[b];
+                    let hi = secs.partition_point(|&(s, _, _)| s <= i);
+                    secs[..hi]
+                        .iter()
+                        .rev()
+                        .take_while(|&&(_, prefix_max, _)| prefix_max >= i)
+                        .any(|&(s, _, ref sec)| i >= s && i <= sec.end)
+                };
                 let cross = name.starts_with("ds_swizzle")
                     || name.contains("permute")
                     || name.starts_with("v_mbcnt")
                     || name.contains("lane")
                     || matches!(&inst.fields, Fields::Valu(v) if v.dpp.is_some())
                     || super::lower::reads_mask_as_data(st, inst)
-                    || self.sections[b].iter().any(|(&s, sec)| i >= s && i <= sec.end);
+                    || in_section;
                 if cross {
                     return Err((self.at(u), CROSS));
                 }
@@ -744,30 +778,46 @@ impl Ctx<'_> {
 /// notes).
 pub(super) fn find(p: &Program, st: &Structured) -> OwnBits {
     let mut out = OwnBits::default();
-    let mut ctx: Option<Ctx> = None;
-    for b in 0..p.blocks.len() {
-        let sections = wave::sections(p, b);
-        let mut starts: Vec<_> = sections.keys().copied().collect();
-        starts.sort_unstable();
-        for s in starts {
-            let sec = &sections[&s];
+    let sections: Vec<Vec<(usize, usize, wave::Section)>> = (0..p.blocks.len())
+        .map(|b| {
+            let mut v: Vec<(usize, usize, wave::Section)> = wave::sections(p, b)
+                .into_iter()
+                .map(|(s, sec)| (s, sec.end, sec))
+                .collect();
+            v.sort_unstable_by_key(|&(s, _, _)| s);
+            let mut max_end = 0usize;
+            for entry in &mut v {
+                max_end = max_end.max(entry.1);
+                entry.1 = max_end;
+            }
+            v
+        })
+        .collect();
+    let mut candidates = Vec::new();
+    for (b, secs) in sections.iter().enumerate() {
+        for &(s, _, ref sec) in secs {
             let mut left: Vec<_> = sec.shapes.iter().collect();
             left.sort_unstable_by_key(|(v, _)| v.0);
             for (&t, &shape) in left {
-                let Shape::Active(Op::Or, x, mask, 0) = shape else {
-                    continue;
-                };
-                let ctx = ctx.get_or_insert_with(|| Ctx::new(p, st));
-                // (values only the section itself reads are not results)
-                let inside = |u: &User| matches!(*u, User::Inst(b2, i) if b2 == b && i > s && i < sec.end);
-                if ctx.users.get(&t).is_none_or(|us| us.iter().all(inside)) {
-                    continue;
-                }
-                if let Ok(alike) = ctx.site(b, t, x, mask) {
-                    out.totals.insert(t);
-                    out.alike.extend(alike);
+                if let Shape::Active(Op::Or, x, mask, 0) = shape {
+                    candidates.push((b, s, sec.end, t, x, mask));
                 }
             }
+        }
+    }
+    if candidates.is_empty() {
+        return out;
+    }
+    let ctx = Ctx::new(p, st, sections);
+    for (b, s, end, t, x, mask) in candidates {
+        // (values only the section itself reads are not results)
+        let inside = |u: &User| matches!(*u, User::Inst(b2, i) if b2 == b && i > s && i < end);
+        if ctx.users.get(&t).is_none_or(|us| us.iter().all(inside)) {
+            continue;
+        }
+        if let Ok(alike) = ctx.site(b, t, x, mask) {
+            out.totals.insert(t);
+            out.alike.extend(alike);
         }
     }
     out

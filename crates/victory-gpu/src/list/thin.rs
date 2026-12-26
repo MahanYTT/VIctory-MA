@@ -181,17 +181,29 @@ pub(crate) fn empty_lists_elided() -> u64 {
     EMPTY_LISTS_ELIDED.load(Relaxed)
 }
 
-const RETAIN_SLOTS: usize = 32;
+const RETAIN_SLOTS: usize = 64;
 
 /// Non-owning membership index. Pins move to Inner at each handover and
 /// cannot be released while the front is still open. Never evict a key:
 /// a collision or overflow must not acquire a second pin.
-#[derive(Default)]
 struct Retained {
     last: [usize; 2],
     slots: [usize; RETAIN_SLOTS],
+    len: usize,
     overflow: Option<Box<crate::host::FastSet<usize>>>,
     overflow_active: bool,
+}
+
+impl Default for Retained {
+    fn default() -> Self {
+        Self {
+            last: [0; 2],
+            slots: [0; RETAIN_SLOTS],
+            len: 0,
+            overflow: None,
+            overflow_active: false,
+        }
+    }
 }
 
 impl Retained {
@@ -203,8 +215,8 @@ impl Retained {
         }
         let inserted = if self.overflow_active {
             self.overflow.as_mut().expect("active overflow set").insert(addr)
-        } else {
-            let start = (addr >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (usize::BITS - 5);
+        } else if self.len < RETAIN_SLOTS {
+            let start = (addr >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (usize::BITS - 6);
             let mut hit = None;
             for i in 0..RETAIN_SLOTS {
                 let slot = &mut self.slots[(start + i) & (RETAIN_SLOTS - 1)];
@@ -214,36 +226,48 @@ impl Retained {
                 }
                 if *slot == 0 {
                     *slot = addr;
+                    self.len += 1;
                     hit = Some(true);
                     break;
                 }
             }
-            match hit {
-                Some(v) => v,
-                None => {
-                    let set = self.overflow.get_or_insert_with(|| Box::new(crate::host::FastSet::default()));
-                    set.clear();
-                    set.extend(self.slots);
-                    set.insert(addr);
-                    self.overflow_active = true;
-                    true
-                }
-            }
+            hit.unwrap_or_else(|| self.promote_overflow(addr))
+        } else {
+            self.promote_overflow(addr)
         };
         self.last = [addr, self.last[0]];
         inserted
     }
 
+    #[cold]
+    fn promote_overflow(&mut self, addr: usize) -> bool {
+        let set = self.overflow.get_or_insert_with(|| Box::new(crate::host::FastSet::default()));
+        set.clear();
+        set.reserve(self.len + 32);
+        for &k in &self.slots {
+            if k != 0 {
+                set.insert(k);
+            }
+        }
+        self.overflow_active = true;
+        set.insert(addr)
+    }
+
     #[inline]
     fn clear(&mut self) {
         self.last = [0; 2];
-        self.slots = [0; RETAIN_SLOTS];
-        self.overflow_active = false;
-        if let Some(set) = &mut self.overflow {
-            set.clear();
-            if set.capacity() > 512 {
-                self.overflow = None;
+        if self.len != 0 {
+            self.slots = [0; RETAIN_SLOTS];
+            self.len = 0;
+        }
+        if self.overflow_active {
+            if let Some(set) = &mut self.overflow {
+                set.clear();
+                if set.capacity() > 4096 {
+                    set.shrink_to(512);
+                }
             }
+            self.overflow_active = false;
         }
     }
 }
@@ -297,8 +321,8 @@ impl Front {
     fn clear_refs(&mut self) {
         self.retained.clear();
         release_refs(self.refs.drain(..));
-        if self.refs.capacity() > 512 {
-            self.refs = Vec::new();
+        if self.refs.capacity() > 4096 {
+            self.refs.shrink_to(512);
         }
     }
 
@@ -360,19 +384,32 @@ impl Front {
             return;
         }
         self.has_work |= !is_pure_state_op(op);
+        let blob_words: usize = blobs.iter().map(|b| b.len().div_ceil(8)).sum();
+        let payload_words = args.len() + blob_words;
         let at = self.words.len();
-        self.words.push(0);
-        self.words.extend_from_slice(args);
-        for blob in blobs {
-            let from = self.words.len();
-            self.words.resize(from + blob.len().div_ceil(8), 0);
-            // SAFETY: the words just made hold the bytes; plain data.
-            unsafe {
-                std::ptr::copy_nonoverlapping(blob.as_ptr(), self.words.as_mut_ptr().add(from).cast(), blob.len())
-            };
+        self.words.reserve(1 + payload_words);
+        // SAFETY: `1 + payload_words` words are reserved and fully initialized
+        // (including trailing tail padding of each blob) before `set_len`.
+        unsafe {
+            let dst = self.words.as_mut_ptr().add(at);
+            dst.write(op | (payload_words as u64) << 16);
+            let mut cur = dst.add(1);
+            if !args.is_empty() {
+                std::ptr::copy_nonoverlapping(args.as_ptr(), cur, args.len());
+                cur = cur.add(args.len());
+            }
+            for blob in blobs {
+                let words = blob.len().div_ceil(8);
+                if (blob.len() & 7) != 0 {
+                    cur.add(words - 1).write(0);
+                }
+                if !blob.is_empty() {
+                    std::ptr::copy_nonoverlapping(blob.as_ptr(), cur.cast::<u8>(), blob.len());
+                }
+                cur = cur.add(words);
+            }
+            self.words.set_len(at + 1 + payload_words);
         }
-        let len = (self.words.len() - at - 1) as u64;
-        self.words[at] = op | len << 16;
         if self.words.len() >= chunk() {
             self.hand_over();
         }
@@ -721,6 +758,9 @@ impl StreamPressure {
 
     #[inline]
     fn pressure(&self) -> Pressure {
+        if !stream_enabled() {
+            return Pressure::Calm;
+        }
         if self.state.load(Acquire) == 0 && self.reads.load(Acquire) == 0 && self.detiles.load(Acquire) < 8 {
             return Pressure::Calm;
         }
@@ -728,7 +768,7 @@ impl StreamPressure {
         // boost limits. Check the placement hint even if it arrived late.
         let (physical, background) = TOPOLOGY.get().copied().unwrap_or_default();
         let shed = can_shed(frame_threads(), physical, background);
-        self.sample(stream_ms(std::time::Instant::now()), stream_enabled(), shed)
+        self.sample(stream_ms(std::time::Instant::now()), true, shed)
     }
 }
 
@@ -4902,7 +4942,8 @@ mod upload_tests {
                             }
                             // A hostless fixture cannot swap a D3D12 list. Exercise
                             // the same payload transfer under the production guard.
-                            let (uploads, _state) = locked_recording(lists[0]).take_payload();
+                            let (uploads, _state) =
+                                locked_recording(lists[0]).take_payload(crate::draw::State::default());
                             if !uploads.is_empty() {
                                 assert_eq!(uploads, [vec![generation]]);
                                 transfers.fetch_add(1, Ordering::Relaxed);

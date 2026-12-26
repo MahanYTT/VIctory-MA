@@ -28,7 +28,7 @@
 //!                     outputs' values at E where it missed -> X
 //! ```
 
-use super::super::sites::{self, Kind, Meaning, RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, SAMPLE_DWORDS, SAMPLE_SITES, SAMPLES_AT, SAMPLES_KEPT, SITE_SAMPLES, SPARES, Synthetic, Tmin, USER_RTAS};
+use super::super::sites::{self, Kind, Meaning, RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, SAMPLE_DWORDS, SAMPLE_SITES, SAMPLES_AT, SAMPLES_KEPT, SITE_SAMPLES, Synthetic, Tmin, USER_RTAS};
 use super::{Attr, Bin, Cast, Inst, Lower, Reg, Shader, Term, V, Why, pred};
 use crate::native::RootType;
 
@@ -136,6 +136,25 @@ pub fn rt_gi_force_opaque() -> bool {
                 .is_some_and(|s| s == "0" || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off"))
     })
 }
+
+/// Computes a deterministic cache-key payload when any RT fast-path knob
+/// differs from its compiled default, so shader cache keys never return stale
+/// DXIL when `VICTORY_FAST_LIGHTING`, `VICTORY_RT_*`, or `VICTORY_RAY_PROCEED_LIMIT`
+/// change. Returns `None` under stock defaults so existing cache keys stay untouched.
+pub(in crate::emit) fn rt_cache_key_override() -> Option<(bool, u32, u32, bool, u32)> {
+    let fast = fast_lighting();
+    let gi_tmax = rt_gi_tmax().map_or(0u32, f32::to_bits);
+    let refl_tmax = rt_refl_tmax().map_or(0u32, f32::to_bits);
+    let gi_opaque = rt_gi_force_opaque();
+    let limit = ray_proceed_limit();
+    if !fast && limit == DEFAULT_RAY_PROCEED_LIMIT {
+        return None;
+    }
+    Some((fast, gi_tmax, refl_tmax, gi_opaque, limit))
+}
+
+const RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH: u32 = 0x4;
+const RAY_FLAG_CULL_OPAQUE: u32 = 0x40;
 
 /// Role of a listed ray-query program for fast-lighting adjustments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -282,6 +301,10 @@ pub(super) struct OpenQuery {
     ray: [V; 8],
     /// Optional sun-trace alpha-test state captured at E (`VICTORY_SUN_ALPHA_RT=1`).
     sun_alpha: Option<sun_alpha::SiteSunAlpha>,
+    /// True when DXR guarantees a single `Proceed()` inside `ray_trace` finishes
+    /// traversal with zero candidates (`SKIP_PROCEDURAL` + `CULL_NON_OPAQUE` or
+    /// `FORCE_OPAQUE && !FORCE_NON_OPAQUE`), letting `ray_proceed` fold to 0.
+    single_proceed: bool,
 }
 
 /// Validate, trace and sample the same interval in both traversal paths.
@@ -301,8 +324,8 @@ impl<'a> Lower<'a> {
         match s.kind {
             Kind::Init => {
                 let zero = self.s.m.i32(0);
-                for k in 0..SPARES {
-                    self.write_placed(inst, Reg::V(s.spare + k), zero, None);
+                for reg in s.spares() {
+                    self.write_placed(inst, reg, zero, None);
                 }
                 Ok(())
             }
@@ -344,17 +367,7 @@ impl<'a> Lower<'a> {
     /// The query of site `s` in the lanes `guard` lets through ([`Traced`]). Ends in a block
     /// of its own (`self.cur`).
     fn ray_query(&mut self, inst: &Inst, s: Synthetic, site: &sites::Site, guard: Option<V>) -> Result<Traced, Why> {
-        let Ray { handle, tmax, origin, direction, tmin, ray: _ } = self.site_ray(inst, s, site)?;
-        let (i1, i32t, f32t, void) = (self.s.t.i1, self.s.t.i32, self.s.t.f32, self.s.t.void);
-        let fls = self.s.m.bool(false);
-        let no_t = self.s.m.f32(0);
-        let gate = self.begin_guarded(guard);
-        let c = self.cur;
-        let valid = self.ray_valid(tmin, tmax, origin, direction);
-        let (trace, walk, done, join) =
-            (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
-        self.s.m.terminate(c, Term::CondBr(valid, trace, join));
-        let (eff_flags, tmax_cap) = effective_ray_params(
+        let (mut eff_flags, tmax_cap) = effective_ray_params(
             super::super::by_hash::current_hash(),
             site.flags,
             is_backface_volume_site(site),
@@ -363,6 +376,38 @@ impl<'a> Lower<'a> {
             rt_refl_tmax(),
             rt_gi_force_opaque(),
         );
+        let (i1, i32t, f32t, void) = (self.s.t.i1, self.s.t.i32, self.s.t.f32, self.s.t.void);
+        let fls = self.s.m.bool(false);
+        let no_t = self.s.m.f32(0);
+        // Body-less queries never invoke CommitNonOpaqueTriangleHit:
+        // - If CULL_OPAQUE + SKIP_PROCEDURAL without FORCE_OPAQUE, every geometry
+        //   is either culled or non-opaque (never committed) -> guaranteed miss,
+        //   skipping site_ray validation, BVH traversal, and Proceed() blocks.
+        // - Otherwise, cull non-opaque triangles in hardware so traversal ends
+        //   in a single Proceed() without bouncing non-opaque hits back to SIMT.
+        let force_opaque = (eff_flags & RAY_FLAG_FORCE_OPAQUE) != 0;
+        let cull_opaque = (eff_flags & RAY_FLAG_CULL_OPAQUE) != 0;
+        if !force_opaque && cull_opaque && (eff_flags & RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES) != 0 {
+            return Ok(Traced { hit: fls, t: site.needs_t().then_some(no_t) });
+        }
+        let Ray { handle, tmax, origin, direction, tmin, ray: _ } = self.site_ray(inst, s, site)?;
+        let gate = self.begin_guarded(guard);
+        let c = self.cur;
+        let valid = self.ray_valid(tmin, tmax, origin, direction);
+        let (trace, done, join) =
+            (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(c, Term::CondBr(valid, trace, join));
+        if !force_opaque {
+            eff_flags |= RAY_FLAG_CULL_NON_OPAQUE;
+        }
+        // Boolean occlusion/shadow queries that only test hit/miss can terminate on
+        // the very first hit in hardware (`RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH`).
+        if !site.needs_t()
+            && site.loads.is_empty()
+            && site.outputs.iter().all(|o| matches!(o.1, Meaning::Hit | Meaning::Instance | Meaning::Zero))
+        {
+            eff_flags |= RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH;
+        }
         let trace_tmax = cap_ray_tmax(&mut self.s, trace, tmin, tmax, tmax_cap);
         let flags = self.s.m.i32(eff_flags);
         let rq = self.s.op(trace, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
@@ -373,7 +418,20 @@ impl<'a> Lower<'a> {
         args.extend(direction);
         args.push(trace_tmax);
         self.s.op(trace, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);
-        emit_proceed_loop(&mut self.s, trace, walk, done, rq, ray_proceed_limit());
+        // DXR guarantees a single `Proceed()` finishes traversal whenever procedural
+        // primitives are skipped and non-opaque hits are either culled or forced opaque
+        // (without FORCE_NON_OPAQUE); skip the walk loop, counter PHI, and abort blocks.
+        let single_proceed = (eff_flags & RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES) != 0
+            && ((eff_flags & RAY_FLAG_CULL_NON_OPAQUE) != 0
+                || ((eff_flags & RAY_FLAG_FORCE_OPAQUE) != 0
+                    && (eff_flags & RAY_FLAG_FORCE_NON_OPAQUE) == 0));
+        if single_proceed {
+            self.s.op(trace, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
+            self.s.m.terminate(trace, Term::Br(done));
+        } else {
+            let walk = self.s.m.new_block();
+            emit_proceed_loop(&mut self.s, trace, walk, done, rq, ray_proceed_limit());
+        }
         let status = self.s.op(done, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
         // (COMMITTED_TRIANGLE_HIT)
         let one = self.s.m.i32(1);
@@ -437,7 +495,10 @@ impl<'a> Lower<'a> {
     /// flushes subnormals to zero (SousaTrashBin/victory 188da6b, victory #4550).
     fn ray_valid(&mut self, tmin: V, tmax: V, origin: [V; 3], direction: [V; 3]) -> V {
         let c = self.cur;
-        let lo = self.order_key(tmin);
+        // `site_ray` clamps `tmin` via `clamp_tmin` (or `Tmin::Const`), so non-NaN
+        // `tmin` is always `>= +0.0` (never `-0.0` or negative), making its raw
+        // IEEE-754 bits identical to `order_key(tmin)`.
+        let lo = self.s.m.cast(c, Cast::Bitcast, tmin, self.s.t.i32);
         let hi = self.order_key(tmax);
         let in_order = self.s.m.cmp(c, pred::SLE, lo, hi);
         let ordered = self.s.m.cmp(c, pred::ORD, tmin, tmax);
@@ -446,7 +507,19 @@ impl<'a> Lower<'a> {
             let ordered = self.s.m.cmp(c, pred::ORD, v, v);
             valid = self.s.m.bin(c, Bin::And, valid, ordered);
         }
-        valid
+        // Reject zero-length directions `(±0, ±0, ±0)`, which produce ±Inf reciprocals
+        // in BVH slab tests and can trigger pathological traversal walks.
+        let i32t = self.s.t.i32;
+        let dx = self.s.m.cast(c, Cast::Bitcast, direction[0], i32t);
+        let dy = self.s.m.cast(c, Cast::Bitcast, direction[1], i32t);
+        let dz = self.s.m.cast(c, Cast::Bitcast, direction[2], i32t);
+        let dxy = self.s.m.bin(c, Bin::Or, dx, dy);
+        let dxyz = self.s.m.bin(c, Bin::Or, dxy, dz);
+        let abs_mask = self.s.m.i32(0x7fff_ffff);
+        let dmag = self.s.m.bin(c, Bin::And, dxyz, abs_mask);
+        let zero = self.s.m.i32(0);
+        let dir_nz = self.s.m.cmp(c, pred::NE, dmag, zero);
+        self.s.m.bin(c, Bin::And, valid, dir_nz)
     }
 
     /// `v`'s bits as an i32 that orders as the float does (in `self.cur`): -0 becomes +0, a
@@ -492,7 +565,7 @@ impl<'a> Lower<'a> {
         let Ray { handle, tmax, origin, direction, tmin, ray } = self.site_ray(inst, s, site)?;
         let (i32t, void) = (self.s.t.i32, self.s.t.void);
         let c = self.cur;
-        let (eff_flags, tmax_cap) = effective_ray_params(
+        let (mut eff_flags, tmax_cap) = effective_ray_params(
             super::super::by_hash::current_hash(),
             site.flags,
             is_backface_volume_site(site),
@@ -501,9 +574,20 @@ impl<'a> Lower<'a> {
             rt_refl_tmax(),
             rt_gi_force_opaque(),
         );
+        let sun_alpha = self.prepare_sun_alpha(b, i, s);
+        // Occlusion-only candidate-body queries (boolean hit/miss with no t/loads/pair
+        // and no sun-alpha continuation) can end BVH search on the first committed hit.
+        if !is_backface_volume_site(site)
+            && sun_alpha.is_none()
+            && !site.needs_t()
+            && site.loads.is_empty()
+            && site.pair.is_none()
+            && site.outputs.iter().all(|o| matches!(o.1, Meaning::Hit | Meaning::Instance | Meaning::Zero))
+        {
+            eff_flags |= RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH;
+        }
         let flags = self.s.m.i32(eff_flags);
         let rq = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
-        let sun_alpha = self.prepare_sun_alpha(b, i, s);
         let valid = self.ray_valid(tmin, tmax, origin, direction);
         let traced = match guard {
             Some(g) => self.s.m.bin(c, Bin::And, g, valid),
@@ -519,12 +603,29 @@ impl<'a> Lower<'a> {
         args.extend(direction);
         args.push(trace_tmax);
         self.s.op(trace, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);
+        let single_proceed = sun_alpha.is_none()
+            && !is_backface_volume_site(site)
+            && (eff_flags & RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES) != 0
+            && ((eff_flags & RAY_FLAG_CULL_NON_OPAQUE) != 0
+                || ((eff_flags & RAY_FLAG_FORCE_OPAQUE) != 0
+                    && (eff_flags & RAY_FLAG_FORCE_NON_OPAQUE) == 0));
+        if single_proceed {
+            self.s.op(trace, "rayQuery_Proceed.i1", Attr::NoUnwind, self.s.t.i1, 180, &[rq]);
+        }
         if sites::counted() {
             self.body_count(trace, s, 0);
         }
         self.s.m.terminate(trace, Term::Br(join));
         self.cur = join;
-        self.ray_queries.insert(s.site, OpenQuery { rq, traced, ray, sun_alpha });
+        // Initialize mutable per-lane active proceed flag from `traced` (or 0 when
+        // `single_proceed` already completed traversal in hardware).
+        let active = if single_proceed {
+            self.s.m.i32(0)
+        } else {
+            self.s.m.cast(join, Cast::ZExt, traced, i32t)
+        };
+        self.write_placed(inst, s.proceed(), active, None);
+        self.ray_queries.insert(s.site, OpenQuery { rq, traced, ray, sun_alpha, single_proceed });
         Ok(())
     }
 
@@ -536,13 +637,23 @@ impl<'a> Lower<'a> {
     }
 
     /// At the loop head: the proceed flag, 1 where the query has a candidate (in the lanes
-    /// that traced), else 0, in every lane; diagnostics builds count the candidates.
+    /// still active), else 0, in every lane; diagnostics builds count the candidates.
     fn ray_proceed(&mut self, inst: &Inst, s: Synthetic) -> Result<(), Why> {
-        let (rq, traced, _) = self.open_query(s)?;
+        let q = self.ray_queries.get(&s.site).ok_or("a ray query used before its trace")?;
+        if q.single_proceed {
+            let zero = self.s.m.i32(0);
+            self.write_placed(inst, s.proceed(), zero, None);
+            return Ok(());
+        }
+        let rq = q.rq;
+        let prev_flag = inst.read(s.proceed()).ok_or("an unread proceed flag")?;
+        let prev_flag = self.i32_of(prev_flag)?;
         let (i1, i32t) = (self.s.t.i1, self.s.t.i32);
         let c = self.cur;
+        let zero = self.s.m.i32(0);
+        let active = self.s.m.cmp(c, pred::NE, prev_flag, zero);
         let (step, join) = (self.s.m.new_block(), self.s.m.new_block());
-        self.s.m.terminate(c, Term::CondBr(traced, step, join));
+        self.s.m.terminate(c, Term::CondBr(active, step, join));
         let more = self.s.op(step, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
         let fls = self.s.m.bool(false);
         let mut into = vec![(fls, c), (more, step)];
@@ -567,23 +678,46 @@ impl<'a> Lower<'a> {
 impl Shader {
     /// The field registers' values from the query's getters (`committed`: the committed
     /// hit's, else the candidate's), in [`sites::Field::slot`] order, in block `c`.
-    fn query_fields(&mut self, c: usize, rq: V, committed: bool) -> Vec<V> {
+    /// Only emits getters for slots set in `mask` (unmasked slots get 0); returns
+    /// `(fields, raw_geometry)` where `raw_geometry` is the unshifted GeometryIndex
+    /// (opcode 203/209) so callers never emit a duplicate GeometryIndex getter.
+    fn query_fields_masked(
+        &mut self,
+        c: usize,
+        rq: V,
+        committed: bool,
+        mask: u8,
+        need_raw_geom: bool,
+    ) -> (Vec<V>, V) {
         let i32t = self.t.i32;
+        let zero = self.m.i32(0);
         // (Candidate / Committed InstanceID, InstanceContributionToHitGroupIndex,
         // InstanceIndex, GeometryIndex, PrimitiveIndex)
         let ops: [(u32, u32); 5] = [(202, 208), (214, 215), (201, 207), (203, 209), (204, 210)];
         let mut out = Vec::with_capacity(ops.len());
+        let mut raw_geom = zero;
         for (slot, &(candidate, commit)) in ops.iter().enumerate() {
-            let op = if committed { commit } else { candidate };
-            let mut v = self.op(c, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, op, &[rq]);
-            if slot == 3 {
-                // (the geometry's word holds its index from bit 8)
-                let eight = self.m.i32(8);
-                v = self.m.bin(c, Bin::Shl, v, eight);
+            let want = (mask & (1u8 << slot)) != 0 || (slot == 3 && need_raw_geom);
+            if !want {
+                out.push(zero);
+                continue;
             }
-            out.push(v);
+            let op = if committed { commit } else { candidate };
+            let raw = self.op(c, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, op, &[rq]);
+            if slot == 3 {
+                raw_geom = raw;
+                if (mask & (1u8 << 3)) != 0 {
+                    // (the geometry's word holds its index from bit 8)
+                    let eight = self.m.i32(8);
+                    out.push(self.m.bin(c, Bin::Shl, raw, eight));
+                } else {
+                    out.push(zero);
+                }
+            } else {
+                out.push(raw);
+            }
         }
-        out
+        (out, raw_geom)
     }
 
     /// The triangle's barycentrics (`committed`: the committed hit's), in block `c`.
@@ -598,27 +732,55 @@ impl Shader {
 
     /// Reads the completed query only for traced lanes. Status and RayT are
     /// valid on a miss, while triangle and instance getters require a committed hit.
-    pub(in crate::emit) fn committed_record(
+    #[allow(clippy::too_many_arguments)]
+    fn committed_record_masked(
         &mut self,
         entry: usize,
         run: V,
         rq: V,
         needs_bary: bool,
+        needs_t: bool,
+        needs_front: bool,
+        needs_raw_geom: bool,
+        field_mask: u8,
     ) -> (usize, Vec<V>) {
         let test = self.m.new_block();
-        let read = self.m.new_block();
         let join = self.m.new_block();
         self.m.terminate(entry, Term::CondBr(run, test, join));
         let (i1, i32t, f32t) = (self.t.i1, self.t.i32, self.t.f32);
+        let (fls, zero, no_t) = (self.m.bool(false), self.m.i32(0), self.m.f32(0));
         let status = self.op(test, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
         let one = self.m.i32(1); // COMMITTED_TRIANGLE_HIT
         let hit = self.m.cmp(test, pred::EQ, status, one);
-        let t = self.op(test, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
+        let t = if needs_t {
+            self.op(test, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq])
+        } else {
+            no_t
+        };
+        let needs_read = needs_front || needs_bary || needs_raw_geom || field_mask != 0;
+        if !needs_read {
+            self.m.terminate(test, Term::Br(join));
+            let hit_phi = self.m.phi(join, i1);
+            self.m.set_phi(hit_phi, vec![(hit, test), (fls, entry)]);
+            let t_val = if needs_t {
+                let p = self.m.phi(join, f32t);
+                self.m.set_phi(p, vec![(t, test), (no_t, entry)]);
+                p
+            } else {
+                no_t
+            };
+            return (join, vec![hit_phi, t_val, fls, zero, zero, zero, zero, zero, zero]);
+        }
+        let read = self.m.new_block();
         self.m.terminate(test, Term::CondBr(hit, read, join));
 
-        let front = self.op(read, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq]);
-        let geometry = self.op(read, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 209, &[rq]);
-        let (fls, zero, no_t) = (self.m.bool(false), self.m.i32(0), self.m.f32(0));
+        let front = if needs_front {
+            self.op(read, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq])
+        } else {
+            fls
+        };
+        let (fields, geometry) =
+            self.query_fields_masked(read, rq, true, field_mask, needs_raw_geom);
         let mut values = vec![
             (hit, fls, fls),
             (t, t, no_t),
@@ -628,7 +790,7 @@ impl Shader {
         if needs_bary {
             values.extend(self.query_barycentrics(read, rq, true).map(|v| (v, no_t, no_t)));
         }
-        values.extend(self.query_fields(read, rq, true).into_iter().map(|v| (v, zero, zero)));
+        values.extend(fields.into_iter().map(|v| (v, zero, zero)));
         self.m.terminate(read, Term::Br(join));
 
         let mut out = Vec::with_capacity(values.len());
@@ -658,8 +820,10 @@ impl<'a> Lower<'a> {
         let gate = self.begin_guarded(guard);
         let c = self.cur;
         let zero = self.s.m.i32(0);
-        let t = self.s.op(c, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 199, &[rq]);
-        let front = self.s.op(c, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 191, &[rq]);
+        let needs_t = body.candidates.iter().any(|o| o.1 == Meaning::T);
+        let needs_front = body.candidates.iter().any(|o| o.1 == Meaning::HitKind);
+        let t = needs_t.then(|| self.s.op(c, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 199, &[rq]));
+        let front = needs_front.then(|| self.s.op(c, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 191, &[rq]));
         let bary = body
             .candidates
             .iter()
@@ -669,8 +833,8 @@ impl<'a> Lower<'a> {
         let mut values = Vec::new();
         for &(reg, meaning) in body.candidates {
             let v = match meaning {
-                Meaning::T => self.as_int(t),
-                Meaning::HitKind => self.hit_kind(c, front),
+                Meaning::T => self.as_int(t.ok_or("candidate t not read")?),
+                Meaning::HitKind => self.hit_kind(c, front.ok_or("candidate front not read")?),
                 Meaning::Hit | Meaning::Instance => self.s.m.i32(1),
                 Meaning::BaryI | Meaning::BaryJ => {
                     let [bi, bj] = bary.ok_or("barycentrics not read")?;
@@ -682,7 +846,14 @@ impl<'a> Lower<'a> {
             regs.push(Reg::V(reg));
             values.push((v, zero));
         }
-        for (reg, v) in s.candidate_fields().into_iter().zip(self.s.query_fields(c, rq, false)) {
+        let mut cand_mask = 0u8;
+        for &(_, field) in body.loads {
+            if let Some(slot) = field.slot() {
+                cand_mask |= 1u8 << slot;
+            }
+        }
+        let (cand_fields, _) = self.s.query_fields_masked(c, rq, false, cand_mask, false);
+        for (reg, v) in s.candidate_fields().into_iter().zip(cand_fields) {
             regs.push(reg);
             values.push((v, zero));
         }
@@ -759,8 +930,40 @@ impl<'a> Lower<'a> {
             Some(g) => self.s.m.bin(c, Bin::And, g, traced),
             None => traced,
         };
+        let counted = sites::counted();
         let needs_bary = site.outputs.iter().any(|o| matches!(o.1, Meaning::BaryI | Meaning::BaryJ));
-        let (j, out) = self.s.committed_record(c, run, rq, needs_bary);
+        let needs_t = counted || site.needs_t();
+        let needs_front = counted || site.outputs.iter().any(|o| o.1 == Meaning::HitKind);
+        let needs_raw_geom = counted;
+        let comm_mask = {
+            let mut m = if counted { 0b10101u8 } else { 0u8 };
+            for &(_, field) in site.loads {
+                if let Some(slot) = field.slot() {
+                    m |= 1u8 << slot;
+                }
+            }
+            if let Some(partner_idx) = site.pair
+                && let Some((psites, _)) = sites::program_sites(s.site)
+                && let Some(partner) = psites.get(partner_idx)
+            {
+                for &(_, field) in partner.loads {
+                    if let Some(slot) = field.slot() {
+                        m |= 1u8 << slot;
+                    }
+                }
+            }
+            m
+        };
+        let (j, out) = self.s.committed_record_masked(
+            c,
+            run,
+            rq,
+            needs_bary,
+            needs_t,
+            needs_front,
+            needs_raw_geom,
+            comm_mask,
+        );
         self.cur = j;
         let (one, zero) = (self.s.m.i32(1), self.s.m.i32(0));
         let (hit, t, front, geometry) = (out[0], self.as_int(out[1]), out[2], out[3]);
@@ -794,8 +997,12 @@ impl<'a> Lower<'a> {
             regs.push(Reg::V(reg));
             vals.push(v);
         }
-        regs.extend(s.committed_fields());
-        vals.extend(fields.iter().copied());
+        for (slot, (reg, &v)) in s.committed_fields().into_iter().zip(fields.iter()).enumerate() {
+            if (comm_mask & (1u8 << slot)) != 0 {
+                regs.push(reg);
+                vals.push(v);
+            }
+        }
         if sites::counted() {
             let (count, after) = (self.s.m.new_block(), self.s.m.new_block());
             self.s.m.terminate(j, Term::CondBr(hit, count, after));

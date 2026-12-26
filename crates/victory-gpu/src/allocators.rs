@@ -29,9 +29,10 @@
 //! under them, whichever thread recorded, submitted or landed them.
 
 use std::cell::RefCell;
+use std::mem::ManuallyDrop;
 use std::sync::atomic::{
     AtomicBool, AtomicU32, AtomicU64,
-    Ordering::{Acquire, Relaxed, Release},
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -47,47 +48,45 @@ const KINDS: [D3D12_COMMAND_LIST_TYPE; 3] = [
     D3D12_COMMAND_LIST_TYPE_COMPUTE,
 ];
 
+/// Bit 63 of [`Pooled::packed`]: this allocator is held in a thread's
+/// [`Taken`] list for the current frame. Low 63 bits hold the active lease count.
+const TAKEN_BIT: u64 = 1u64 << 63;
+
 /// One allocator and what it is used for.
 struct Pooled {
     allocator: ID3D12CommandAllocator,
     kind: usize,
     /// An exclusive native recording. Check busy allocators without
-    /// acquiring their lease-state locks.
+    /// touching `packed` or contention-prone locks.
     recording: AtomicBool,
     /// Its resets since it was made ([`retire_after`]).
     resets: AtomicU32,
-    state: Mutex<State>,
+    /// Packed `(taken << 63) | leases`: transitions to `0` on the last owner
+    /// (either `Lease::drop` or `Taken::let_go`) using `AcqRel`, transferring
+    /// exclusive ownership to [`free`] with zero mutex contention.
+    packed: AtomicU64,
+    /// The last frame a list was opened on it, for the counts. Only written
+    /// by the single thread that holds `recording == true`.
+    frame: AtomicU64,
 }
 
-// SAFETY: D3D12 allocators may be used from any thread; every use of this
-// one (a list opened on it, its reset) is claimed under `state` first, so
-// two threads never use it at once.
+// SAFETY: D3D12 allocators may be used from any thread; exclusive recording is
+// claimed via `recording` before opening a list, and `Reset()` only runs once
+// `packed` transitions to `0` with `AcqRel` (no lease and no owning thread).
 unsafe impl Send for Pooled {}
 // SAFETY: as above.
 unsafe impl Sync for Pooled {}
 
-#[derive(Default)]
-struct State {
-    /// Leases out: lists recorded from it since its reset whose recording
-    /// is not done with.
-    leases: u32,
-    /// In a thread's allocators for the frame ([`Taken`]): lists may still
-    /// be opened on it.
-    taken: bool,
-    /// The last frame a list was opened on it, for the counts.
-    frame: u64,
-}
-
 impl Drop for Pooled {
     fn drop(&mut self) {
-        COUNTS[ALIVE].fetch_sub(1, Relaxed);
+        COUNTS[ALIVE].0.fetch_sub(1, Relaxed);
     }
 }
 
 /// What a list holds of the allocator it was opened on, until its recording
 /// is done with: dropped, it gives the allocator back.
 pub(crate) struct Lease {
-    pooled: Arc<Pooled>,
+    pooled: ManuallyDrop<Arc<Pooled>>,
     /// The list is recording (opened and not closed yet).
     recording: AtomicBool,
 }
@@ -103,24 +102,22 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        let mut state = lock(&self.pooled);
         if *self.recording.get_mut() {
             self.pooled.recording.store(false, Release);
         }
-        state.leases -= 1;
-        if state.leases == 0 && !state.taken {
-            drop(state);
-            free(self.pooled.clone());
+        let prev = self.pooled.packed.fetch_sub(1, AcqRel);
+        debug_assert!(prev & !TAKEN_BIT > 0);
+        // SAFETY: `Drop` runs once and `self.pooled` is not accessed afterwards.
+        let pooled = unsafe { ManuallyDrop::take(&mut self.pooled) };
+        if prev == 1 {
+            free(pooled);
         }
     }
 }
 
-fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
-    pooled.state.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Allocators reset, with no list recorded from them, by kind.
-static FREE: Mutex<[Vec<Arc<Pooled>>; 3]> = Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
+/// Allocators reset, with no list recorded from them, sharded by kind so
+/// DIRECT, COPY, and COMPUTE workers do not serialize on a single mutex.
+static FREE: [Mutex<Vec<Arc<Pooled>>>; 3] = [const { Mutex::new(Vec::new()) }; 3];
 
 /// About fifteen seconds for an allocator reset every frame at 40 FPS.
 const RETIRE_AFTER_WINE: u32 = 600;
@@ -178,8 +175,8 @@ fn free(pooled: Arc<Pooled>) {
     if retires(&pooled) {
         // Every list recorded from it has landed (no lease is out), which is
         // all D3D12 asks before an allocator's release. The last reference
-        // goes with `pooled` here or with the lease that called.
-        COUNTS[RETIRED].fetch_add(1, Relaxed);
+        // goes with `pooled` here.
+        COUNTS[RETIRED].0.fetch_add(1, Relaxed);
         return;
     }
     // SAFETY: every list recorded from it since its reset gave its lease
@@ -187,9 +184,9 @@ fn free(pooled: Arc<Pooled>) {
     if let Err(e) = unsafe { pooled.allocator.Reset() } {
         crate::host::fail(format_args!("a command allocator did not reset ({e})"));
     }
-    COUNTS[RESET].fetch_add(1, Relaxed);
+    COUNTS[RESET].0.fetch_add(1, Relaxed);
     let kind = pooled.kind;
-    FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
+    FREE[kind].lock().unwrap_or_else(|e| e.into_inner()).push(pooled);
 }
 
 /// A thread's allocators for the frame, by kind.
@@ -251,10 +248,9 @@ impl Taken {
     fn let_go(&mut self) {
         for kind in &mut self.by_kind {
             drain_preserving_capacity(kind, |pooled| {
-                let mut state = lock(&pooled);
-                state.taken = false;
-                if state.leases == 0 {
-                    drop(state);
+                let prev = pooled.packed.fetch_and(!TAKEN_BIT, AcqRel);
+                debug_assert!(prev & TAKEN_BIT != 0);
+                if prev == TAKEN_BIT {
                     free(pooled);
                 }
             });
@@ -291,8 +287,7 @@ fn open_with<T>(
             match found {
                 Some(p) => Ok(p),
                 None => {
-                    let p = take(kind, true)?;
-                    claim(&p, frame);
+                    let p = take_claimed(kind, true, frame)?;
                     taken.by_kind[kind].push(p.clone());
                     Ok(p)
                 }
@@ -300,12 +295,10 @@ fn open_with<T>(
         })
         .unwrap_or_else(|_| {
             // The thread is ending: one allocator for this list alone.
-            let p = take(kind, false)?;
-            claim(&p, frame);
-            Ok(p)
+            take_claimed(kind, false, frame)
         })?;
-    let lease = Lease { pooled, recording: AtomicBool::new(true) };
-    COUNTS[LISTS].fetch_add(1, Relaxed);
+    let lease = Lease { pooled: ManuallyDrop::new(pooled), recording: AtomicBool::new(true) };
+    COUNTS[LISTS].0.fetch_add(1, Relaxed);
     let made = with(&lease.pooled.allocator)?;
     Ok((lease, made))
 }
@@ -315,19 +308,18 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
     if pooled.recording.load(Relaxed) || pooled.recording.swap(true, Acquire) {
         return false;
     }
-    let mut state = lock(pooled);
-    state.leases += 1;
-    if state.frame != frame {
-        state.frame = frame;
-        COUNTS[USED].fetch_add(1, Relaxed);
+    pooled.packed.fetch_add(1, Relaxed);
+    if pooled.frame.load(Relaxed) != frame {
+        pooled.frame.store(frame, Relaxed);
+        COUNTS[USED].0.fetch_add(1, Relaxed);
     }
     true
 }
 
-/// A reset allocator of `kind`, kept or made, taken by a thread (`taken`)
-/// or by one list alone.
-fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
-    let kept = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
+/// A reset allocator of `kind`, kept or made, already claimed for recording
+/// by a thread (`taken`) or by one list alone.
+fn take_claimed(kind: usize, taken: bool, frame: u64) -> windows::core::Result<Arc<Pooled>> {
+    let kept = FREE[kind].lock().unwrap_or_else(|e| e.into_inner()).pop();
     let pooled = match kept {
         Some(p) => p,
         None => {
@@ -337,17 +329,23 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
             crate::made::at(if kind == COPY { "copy command allocator" } else { "command allocator" }, 0);
             // SAFETY: plain object creation.
             let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
-            COUNTS[ALIVE].fetch_add(1, Relaxed);
+            COUNTS[ALIVE].0.fetch_add(1, Relaxed);
             Arc::new(Pooled {
                 allocator,
                 kind,
                 recording: AtomicBool::new(false),
                 resets: AtomicU32::new(0),
-                state: Mutex::default(),
+                packed: AtomicU64::new(0),
+                frame: AtomicU64::new(u64::MAX),
             })
         }
     };
-    lock(&pooled).taken = taken;
+    pooled.recording.store(true, Relaxed);
+    pooled.packed.store(if taken { TAKEN_BIT | 1 } else { 1 }, Relaxed);
+    if pooled.frame.load(Relaxed) != frame {
+        pooled.frame.store(frame, Relaxed);
+        COUNTS[USED].0.fetch_add(1, Relaxed);
+    }
     Ok(pooled)
 }
 
@@ -375,6 +373,9 @@ pub(crate) fn closed_list(kind: usize, device: &ID3D12Device) -> windows::core::
     unsafe { device.cast::<ID3D12Device4>()?.CreateCommandList1(0, KINDS[kind], D3D12_COMMAND_LIST_FLAG_NONE) }
 }
 
+#[repr(align(64))]
+struct CachePadded(AtomicU64);
+
 const USED: usize = 0;
 const RESET: usize = 1;
 const LISTS: usize = 2;
@@ -385,13 +386,14 @@ const RETIRED: usize = 5;
 /// (counted once a frame each), allocator resets, lists opened on them,
 /// host lists a submission did not send as they held nothing
 /// ([`skipped`]); allocators alive; and, since the start, allocators
-/// released for their age ([`retires`]).
-static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// released for their age ([`retires`]). Cache-line padded so recording,
+/// submission, and landing threads do not false-share counters.
+static COUNTS: [CachePadded; 6] = [const { CachePadded(AtomicU64::new(0)) }; 6];
 
 /// A submission did not send a host list: it was given back with nothing
 /// recorded since (a title list submitted again with no reset).
 pub(crate) fn skipped() {
-    COUNTS[SKIPPED].fetch_add(1, Relaxed);
+    COUNTS[SKIPPED].0.fetch_add(1, Relaxed);
 }
 
 /// Since the last report (diagnostics): host lists sent that hold no work
@@ -410,8 +412,8 @@ pub(crate) fn sent_untouched() {
 /// The report's line, per frame (every build, beside the host objects
 /// made).
 pub(crate) fn log(frames: f64) {
-    let [used, reset, lists, skipped] = [USED, RESET, LISTS, SKIPPED].map(|i| COUNTS[i].swap(0, Relaxed));
-    let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Vec::len).sum::<usize>();
+    let [used, reset, lists, skipped] = [USED, RESET, LISTS, SKIPPED].map(|i| COUNTS[i].0.swap(0, Relaxed));
+    let free = FREE.iter().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).len()).sum::<usize>();
     #[cfg(feature = "diagnostics")]
     let untouched = format!(
         "; host lists sent that hold no work (no draw, dispatch, copy, clear, texture state or bottom-of-pipe write) {:.1}",
@@ -427,8 +429,8 @@ pub(crate) fn log(frames: f64) {
         lists as f64 / frames,
         lists as f64 / used.max(1) as f64,
         reset as f64 / frames,
-        COUNTS[ALIVE].load(Relaxed),
-        COUNTS[RETIRED].load(Relaxed),
+        COUNTS[ALIVE].0.load(Relaxed),
+        COUNTS[RETIRED].0.load(Relaxed),
         skipped as f64 / frames,
     );
 }

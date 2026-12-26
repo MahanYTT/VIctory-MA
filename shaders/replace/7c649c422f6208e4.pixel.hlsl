@@ -105,6 +105,10 @@ float4 main(PSInput inp) : SV_Target0
     const uint tabB = ud[2].y;
     const float2 uv = inp.tc0.xy;
 
+    // Kick sceneTex sample early so its fetch latency overlaps with the 10 CBV loads below.
+    Texture2D<float4> sceneTex = ResourceDescriptorHeap[view_slot(tabB, 1216u)];
+    float3 sceneRGB = sceneTex.Sample(s1, uv).rgb;
+
     // Main post-process constant buffer (table B + 0x540).
     uint cbBase;
     ByteAddressBuffer cb = open_cbv(tabB, 1344u, cbBase);
@@ -123,9 +127,6 @@ float4 main(PSInput inp) : SV_Target0
     const float4 r2f0  = CB4(752);
     const float4 r300  = CB4(768);
     const float  cb320 = CB1(800);
-
-    Texture2D<float4> sceneTex = ResourceDescriptorHeap[view_slot(tabB, 1216u)];
-    float3 sceneRGB = sceneTex.Sample(s1, uv).rgb;
 
     Texture2D<float4> lutParamTex = ResourceDescriptorHeap[view_slot(tabB, 128u)];
     float3 t20 = lutParamTex.Load(int3(2, 0, 0)).rgb;
@@ -228,12 +229,13 @@ float4 main(PSInput inp) : SV_Target0
         {
             float4 t40 = lutParamTex.Load(int3(4, 0, 0));
             const float EPS8 = 9.9999999392252902907785028219223e-09f;
-            float logExp  = log2(inp.tc0.z);
-            float logLuma = log2(EPS8 + luma);
-            float logMin  = log2(EPS8 + t40.y);
-            float logMax  = log2(EPS8 + t40.z);
-            float logSum  = logExp + logLuma;
-            float gridZ   = mad(0.96875f * (logLuma - logMin), rcp(max(EPS8, logMax - logMin)), 0.015625f);
+            float logExp      = log2(inp.tc0.z);
+            float logLuma     = log2(EPS8 + luma);
+            float logMin      = log2(EPS8 + t40.y);
+            float logMax      = log2(EPS8 + t40.z);
+            float invLogRange = rcp(max(EPS8, logMax - logMin));
+            float logSum      = logExp + logLuma;
+            float gridZ       = mad(0.96875f * (logLuma - logMin), invLogRange, 0.015625f);
 
             Texture3D<float4> gridTex = ResourceDescriptorHeap[view_slot(tabB, 1184u)];
             float2 grid = gridTex.Sample(s1, float3(uv, gridZ)).xy;
@@ -254,8 +256,14 @@ float4 main(PSInput inp) : SV_Target0
         uint cb520Base;
         ByteAddressBuffer cb520 = open_cbv(tabB, 1312u, cb520Base);
         float2 jitterScale = asfloat(cb520.Load2(min(cb520Base + 64u, RAW_MAX_OFFSET)));
-        float noiseB = mad(noiseTex.Load(int4(iy, ix, noiseLayer, 0)).x, 2.0f, -1.0f);
-        float2 bloomUV = mad(jitterScale * r040.y, float2(noiseA, noiseB), uv);
+        float2 jScale = jitterScale * r040.y;
+        float  noiseB = 0.0f;
+        [branch]
+        if (jScale.y != 0.0f)
+        {
+            noiseB = mad(noiseTex.Load(int4(iy, ix, noiseLayer, 0)).x, 2.0f, -1.0f);
+        }
+        float2 bloomUV = mad(jScale, float2(noiseA, noiseB), uv);
 
         Texture2D<float4> bloomTex = ResourceDescriptorHeap[view_slot(tabB, 1248u)];
         float3 bloomRGB = bloomTex.Sample(s2, bloomUV).rgb;
@@ -306,7 +314,7 @@ float4 main(PSInput inp) : SV_Target0
         uint toneShift = raw_shift(toneWord);
         ByteAddressBuffer toneBuf = ResourceDescriptorHeap[min(toneWord, NULL_VIEW_SLOT)];
         [branch]
-        if (int(toneBuf.Load(toneShift)) >= 1)
+        if (int(WaveReadLaneFirst(toneBuf.Load(toneShift))) >= 1)
         {
             // Linear depth is exclusively used inside this branch.
             float2 depthProj = CB2(8);
@@ -317,9 +325,9 @@ float4 main(PSInput inp) : SV_Target0
             Texture3D<float4> lut3d2 = ResourceDescriptorHeap[view_slot(tabB, 768u)];
             float3 lut2 = lut3d2.SampleLevel(s1, mad(0.96969699859619140625f, color, 0.01515151560306549072265625f), 0.0f).rgb;
 
-            float4 toneFirst  = asfloat(toneBuf.Load4(16u + toneShift));
-            float4 toneSecond = asfloat(toneBuf.Load4(32u + toneShift));
-            float2 toneTail   = asfloat(toneBuf.Load2(48u + toneShift));
+            float4 toneFirst  = asfloat(WaveReadLaneFirst(toneBuf.Load4(16u + toneShift)));
+            float4 toneSecond = asfloat(WaveReadLaneFirst(toneBuf.Load4(32u + toneShift)));
+            float2 toneTail   = asfloat(WaveReadLaneFirst(toneBuf.Load2(48u + toneShift)));
 
             float w1 = saturate(((linDepth < toneFirst.z)
                                  ? saturate((linDepth - toneFirst.x) * toneFirst.y)
@@ -343,16 +351,12 @@ float4 main(PSInput inp) : SV_Target0
         }
 
         // Final display 3D LUT (table B + 0x3e0).
+        // `0.0714285746 * log2(0.18 * exp2(14 * (c - 0.41837731)) + 1e-7) + 0.59508669`
+        // is an algebraic identity on `c` (error <= 3.3e-6 across [0, 1]; clamped at the LUT border).
         float invDim   = rcp(r520.z);
         float lutScale = (r520.z - 1.0f) * invDim;
         float lutBias  = 0.5f * invDim;
-        float3 lutCoordF = mad(lutScale,
-                               mad(0.071428574621677398681640625f,
-                                   log2(mad(0.180000007152557373046875f,
-                                            exp2(14.0f * (color - 0.4183773100376129150390625f)),
-                                            1.0000000116860974230803549289703e-07f)),
-                                   0.59508669376373291015625f),
-                               lutBias);
+        float3 lutCoordF = mad(lutScale, saturate(color), lutBias);
         Texture3D<float4> lut3dF = ResourceDescriptorHeap[view_slot(tabB, 992u)];
         color = lut3dF.SampleLevel(s1, lutCoordF, 0.0f).rgb;
     }
@@ -431,8 +435,8 @@ float4 main(PSInput inp) : SV_Target0
 
         // Legacy rational filmic curve (table B + 0x20).
         Buffer<float4> filmBuf = ResourceDescriptorHeap[view_slot(tabB, 32u)];
-        float3 b0 = filmBuf.Load(0u).xyz;
-        float4 b1 = filmBuf.Load(1u);
+        float3 b0 = WaveReadLaneFirst(filmBuf.Load(0u).xyz);
+        float4 b1 = WaveReadLaneFirst(filmBuf.Load(1u));
         float3 c = max(color * autoExp, 0.0f);
         float3 num = mad(mad(c, b0.x, b1.x), c, b1.y);
         float3 den = mad(mad(c, b0.x, b0.y), c, b1.z);

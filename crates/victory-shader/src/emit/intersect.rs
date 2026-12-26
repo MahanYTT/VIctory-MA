@@ -121,8 +121,12 @@ impl<'a> Lower<'a> {
             direction: [f[4], f[5], f[6]],
             inverse: [f[7], f[8], f[9]],
         };
+        enum PendingAt {
+            Buffer { handle: V, byte: V },
+            Memory { low: V, high: V },
+        }
         let c = self.cur;
-        let at = match nodes {
+        let pending = match nodes {
             BvhNodes::Resource => {
                 let src = self
                     .descriptors
@@ -141,7 +145,7 @@ impl<'a> Lower<'a> {
                     Some(shift) => self.shifted(byte, shift),
                     None => byte,
                 };
-                NodeAt::Buffer { handle, byte }
+                PendingAt::Buffer { handle, byte }
             }
             BvhNodes::Memory { .. } => {
                 let Operand::Scalar { code, .. } = *rsrc else {
@@ -155,16 +159,9 @@ impl<'a> Lower<'a> {
                     *w = self.i32_of(v)?;
                 }
                 let (low, high) = self.bvh_address(words[0], words[1], pointer, pointer_high);
-                // One look for the node's copy, before the branches: a
-                // node is 64 bytes on 64, so its first half lies in one
-                // 64 KiB page whatever its kind.
-                let (handle, byte) = self.memory(low, high, guard);
-                NodeAt::Memory {
-                    handle,
-                    byte,
-                    low,
-                    high,
-                }
+                // Defer `self.memory(low, high, None)` until after rejecting
+                // sentinel/miss kinds 6 and 7 (including `bvh::NONE`).
+                PendingAt::Memory { low, high }
             }
         };
         let zero = self.s.m.i32(0);
@@ -175,14 +172,21 @@ impl<'a> Lower<'a> {
         let pair = self.s.m.bin(head, Bin::And, pointer, k6);
         let is_box = self.s.m.cmp(head, pred::EQ, pair, k4);
         let is_triangle = self.s.m.cmp(head, pred::IULT, kind, k4);
-        let (box_block, leaf_block) = (self.s.m.new_block(), self.s.m.new_block());
-        let (triangle_block, join) = (self.s.m.new_block(), self.s.m.new_block());
-        self.s
-            .m
-            .terminate(head, Term::CondBr(is_box, box_block, leaf_block));
-        self.s
-            .m
-            .terminate(leaf_block, Term::CondBr(is_triangle, triangle_block, join));
+        let valid_kind = self.s.m.bin(head, Bin::Or, is_box, is_triangle);
+        let (lookup_block, join) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(head, Term::CondBr(valid_kind, lookup_block, join));
+        self.cur = lookup_block;
+        let at = match pending {
+            PendingAt::Buffer { handle, byte } => NodeAt::Buffer { handle, byte },
+            PendingAt::Memory { low, high } => {
+                // One look for the node's copy, only for active lanes with kind < 6.
+                let (handle, byte) = self.memory(low, high, None);
+                NodeAt::Memory { handle, byte, low, high }
+            }
+        };
+        let dispatch = self.cur;
+        let (box_block, triangle_block) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(dispatch, Term::CondBr(is_box, box_block, triangle_block));
         self.cur = box_block;
         let boxes = self.bvh_boxes(at, kind, &ray, sort);
         let box_end = self.cur;
@@ -204,7 +208,7 @@ impl<'a> Lower<'a> {
                 vec![
                     (boxes[k], box_end),
                     (triangle[k], triangle_end),
-                    (other[k], leaf_block),
+                    (other[k], head),
                 ],
             );
             results.push((phi, zero));
@@ -307,7 +311,40 @@ impl<'a> Lower<'a> {
         // dwords from byte 64..111.
         self.cur = wide_block;
         let k16 = self.s.m.i32(16);
-        let hi_words = self.bvh_node_words(at, None, 64, 12);
+        let hi_words = match at {
+            NodeAt::Buffer { .. } => self.bvh_node_words(at, None, 64, 12),
+            NodeAt::Memory { handle, byte, low, .. } => {
+                // 99.9% of 64-byte-aligned 128-byte BOX32 nodes stay within the
+                // same 64 KiB page (`(low & 0xFFFF) < 0xFFC0`): reuse the first
+                // half's `(handle, byte)` and skip the second directory lookup.
+                let c = self.cur;
+                let page_mask = self.s.m.i32(0xffff);
+                let page_off = self.s.m.bin(c, Bin::And, low, page_mask);
+                let boundary = self.s.m.i32(0xffc0);
+                let crosses = self.s.m.cmp(c, pred::IUGE, page_off, boundary);
+                let (same_blk, cross_blk, hi_join) =
+                    (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+                self.s.m.terminate(c, Term::CondBr(crosses, cross_blk, same_blk));
+                self.cur = same_blk;
+                let same_words = self.bvh_node_words(NodeAt::Buffer { handle, byte }, None, 64, 12);
+                self.s.m.terminate(same_blk, Term::Br(hi_join));
+                self.cur = cross_blk;
+                let cross_words = self.bvh_node_words(at, None, 64, 12);
+                let cross_end = self.cur;
+                self.s.m.terminate(cross_end, Term::Br(hi_join));
+                self.cur = hi_join;
+                let i32t = self.s.t.i32;
+                (0..12)
+                    .map(|idx| {
+                        let phi = self.s.m.phi(hi_join, i32t);
+                        self.s
+                            .m
+                            .set_phi(phi, vec![(same_words[idx], same_blk), (cross_words[idx], cross_end)]);
+                        phi
+                    })
+                    .collect()
+            }
+        };
         let floats: Vec<V> = low_bounds
             .iter()
             .chain(&hi_words)
@@ -423,10 +460,13 @@ impl<'a> Lower<'a> {
     fn bvh_triangle(&mut self, at: NodeAt, kind: V, ray: &Ray) -> [V; 4] {
         let c = self.cur;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-        // The triangle's byte of the dword at byte 60: which of its
-        // vertices barycentric I and J weigh.
-        let id = self.bvh_node_words(at, None, 60, 1)[0];
-        let (k2, k3, k255) = (k(self, 2), k(self, 3), k(self, 0xff));
+        // Fetch all 64 bytes (five 3-float vertices in dwords 0..15 plus the
+        // triangle id word in dword 15) as four aligned 16-byte loads on cycle 0,
+        // eliminating pointer-chasing stalls behind the id load and unaligned
+        // 12-byte vertex loads.
+        let words = self.bvh_node_words(at, None, 0, 16);
+        let id = words[15];
+        let (k0, k1, k2, k3) = (k(self, 0), k(self, 1), k(self, 2), k(self, 3));
         let shift = self.s.m.bin(c, Bin::Shl, kind, k3);
         let id = self.s.m.bin(c, Bin::LShr, id, shift);
         let i = self.s.m.bin(c, Bin::And, id, k3);
@@ -435,35 +475,37 @@ impl<'a> Lower<'a> {
         let first = self.s.m.bin(c, Bin::Sub, k3, i);
         let first = self.s.m.bin(c, Bin::Sub, first, j);
         let first = self.s.m.bin(c, Bin::And, first, k3);
-        // Packed byte offsets (`12 * TRIANGLE_VERTICES[kind][corner]`) per corner
-        // across the four triangle kinds, one byte per kind: eliminates the 4-way
-        // `vertex_map` select chain and the per-vertex `* 12` multiply.
-        let corner_tables: [V; 3] = std::array::from_fn(|corner| {
-            let packed = (0..4).fold(0u32, |t, kd| {
-                t | ((12 * bvh::TRIANGLE_VERTICES[kd][corner]) << (8 * kd))
-            });
-            k(self, packed)
-        });
-        let corner_bytes: [V; 3] = std::array::from_fn(|corner| {
-            let off = self.s.m.bin(c, Bin::LShr, corner_tables[corner], shift);
-            self.s.m.bin(c, Bin::And, off, k255)
-        });
-        let (k0, k1) = (k(self, 0), k(self, 1));
+        // Select the three corner vertices for `kind` in `TRIANGLE_VERTICES`
+        // (`[[0,1,2], [1,3,2], [2,3,4], [2,4,0]]`) as raw i32 words before
+        // converting to float so unused vertex slots never touch FP ALU.
+        let kind0 = self.s.m.cmp(c, pred::EQ, kind, k0);
+        let kind1 = self.s.m.cmp(c, pred::EQ, kind, k1);
+        let kind2 = self.s.m.cmp(c, pred::EQ, kind, k2);
+        let kind3 = self.s.m.cmp(c, pred::EQ, kind, k3);
+        let mut corners = [[k0; 3]; 3];
+        for a in 0..3 {
+            let v = |vi: usize| words[vi * 3 + a];
+            // Corner 0: [0, 1, 2, 2]
+            let c0 = self.s.m.select(c, kind1, v(1), v(2));
+            corners[0][a] = self.s.m.select(c, kind0, v(0), c0);
+            // Corner 1: [1, 3, 3, 4]
+            let c1 = self.s.m.select(c, kind3, v(4), v(3));
+            corners[1][a] = self.s.m.select(c, kind0, v(1), c1);
+            // Corner 2: [2, 2, 4, 0]
+            let c2 = self.s.m.select(c, kind2, v(4), v(2));
+            corners[2][a] = self.s.m.select(c, kind3, v(0), c2);
+        }
         let mut p = Vec::with_capacity(3);
         for n in [first, i, j] {
             let is0 = self.s.m.cmp(c, pred::EQ, n, k0);
             let is1 = self.s.m.cmp(c, pred::EQ, n, k1);
-            let byte = self.s.m.select(c, is1, corner_bytes[1], corner_bytes[2]);
-            let byte = self.s.m.select(c, is0, corner_bytes[0], byte);
-            let words = self.bvh_node_words(at, Some(byte), 0, 3);
-            // Relative to the ray's origin.
-            let r: Vec<V> = (0..3)
-                .map(|a| {
-                    let f = self.as_float(words[a]);
-                    self.s.m.bin(c, Bin::Sub, f, ray.origin[a])
-                })
-                .collect();
-            p.push([r[0], r[1], r[2]]);
+            let r: [V; 3] = std::array::from_fn(|a| {
+                let w = self.s.m.select(c, is1, corners[1][a], corners[2][a]);
+                let w = self.s.m.select(c, is0, corners[0][a], w);
+                let f = self.as_float(w);
+                self.s.m.bin(c, Bin::Sub, f, ray.origin[a])
+            });
+            p.push(r);
         }
         // The ray's largest axis z, and x and y after it in an order that
         // keeps the winding.

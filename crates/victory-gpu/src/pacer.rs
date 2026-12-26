@@ -31,7 +31,7 @@ const MAX_SLEEP_NS: u64 = 100 * ONE_MS_NS;
 const RECALIBRATE_INTERVAL_NS: u64 = 500 * ONE_MS_NS;
 
 const MAX_FRAMES: usize = 4;
-const MAX_SUBMISSIONS_PER_FRAME: usize = 64;
+const MAX_SUBMISSIONS_PER_FRAME: usize = 256;
 const MAX_SUBMISSIONS: usize = MAX_FRAMES * MAX_SUBMISSIONS_PER_FRAME;
 const MAX_QUERIES: usize = MAX_SUBMISSIONS * 2;
 
@@ -168,18 +168,33 @@ impl Controller {
 
     fn on_frame(&mut self, frame_time: u64, min_delay: u64) {
         if frame_time > 0 {
+            // Clamp isolated upward hitch spikes relative to established baseline so
+            // one shader-compile/streaming hitch cannot poison `avg_frame_time` and
+            // `queuing_delay` into multi-frame 40-100 ms stalls.
+            let cap = if self.avg_frame_time > 0 {
+                self.avg_frame_time.saturating_mul(2).max(33 * ONE_MS_NS)
+            } else {
+                u64::MAX
+            };
+            let capped_ft = frame_time.min(cap);
+            let capped_delay = min_delay.min(cap);
             let expected_total = self.queuing_delay + self.avg_frame_time as i64;
-            let current_total = min_delay as i64 + frame_time as i64;
+            let current_total = capped_delay as i64 + capped_ft as i64;
             let deviation = (expected_total - current_total).unsigned_abs();
             let diff = deviation as i64 - self.deviation as i64;
             self.deviation = (self.deviation as i64 + diff / 8).max(0) as u64;
+            // Asymmetric EMA: recover quickly downward (1/2), ramp conservatively upward (1/4).
             self.avg_frame_time = if self.avg_frame_time == 0 {
-                frame_time
+                capped_ft
+            } else if capped_ft < self.avg_frame_time {
+                (self.avg_frame_time + capped_ft) / 2
             } else {
-                (self.avg_frame_time + frame_time) / 2
+                self.avg_frame_time + (capped_ft - self.avg_frame_time) / 4
             };
+            self.queuing_delay = -self.queuing_delay / 4 + (capped_delay as i64) / 2;
+        } else {
+            self.queuing_delay = -self.queuing_delay / 4 + (min_delay as i64) / 2;
         }
-        self.queuing_delay = -self.queuing_delay / 4 + (min_delay as i64) / 2;
     }
 
     fn wait_time(&self, interval_ns: u64) -> u64 {
@@ -242,6 +257,12 @@ struct TelemetryWindow {
     max_queuing_ns: u64,
 }
 
+struct ResolveBank {
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    as_cl: ID3D12CommandList,
+}
+
 struct GpuPacer {
     queue: ID3D12CommandQueue,
     _allocator: ID3D12CommandAllocator,
@@ -250,9 +271,12 @@ struct GpuPacer {
     readback_ptr: *const u64,
     begin_lists: Box<[ID3D12CommandList]>,
     end_lists: Box<[ID3D12CommandList]>,
-    resolve_lists: [ID3D12CommandList; MAX_FRAMES],
+    /// Serializes `end_frame` and owns each bank's resettable resolve list so
+    /// every frame resolves strictly the exact `finished.pairs * 2` written queries.
+    resolve_banks: Mutex<[ResolveBank; MAX_FRAMES]>,
     fence: ID3D12Fence,
     timestamp_period_ns: f64,
+    has_active_frame: AtomicBool,
     state: Mutex<PacerState>,
     controller: Mutex<Controller>,
     stats: Mutex<TelemetryWindow>,
@@ -344,27 +368,20 @@ impl GpuPacer {
                 end.Close().ok()?;
                 end_vec.push(end.cast().ok()?);
             }
-            let mut resolve_vec: Vec<ID3D12CommandList> = Vec::with_capacity(MAX_FRAMES);
-            let queries_per_bank = (MAX_SUBMISSIONS_PER_FRAME * 2) as u32;
-            for bank in 0..MAX_FRAMES {
-                let first_q = (bank * MAX_SUBMISSIONS_PER_FRAME * 2) as u32;
-                let resolve: ID3D12GraphicsCommandList = device
-                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+            let mut resolve_vec: Vec<ResolveBank> = Vec::with_capacity(MAX_FRAMES);
+            for _bank in 0..MAX_FRAMES {
+                let bank_alloc: ID3D12CommandAllocator =
+                    device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
+                let list: ID3D12GraphicsCommandList = device
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &bank_alloc, None)
                     .ok()?;
-                resolve.ResolveQueryData(
-                    &query_heap,
-                    D3D12_QUERY_TYPE_TIMESTAMP,
-                    first_q,
-                    queries_per_bank,
-                    &readback,
-                    u64::from(first_q) * 8,
-                );
-                resolve.Close().ok()?;
-                resolve_vec.push(resolve.cast().ok()?);
+                list.Close().ok()?;
+                let as_cl: ID3D12CommandList = list.cast().ok()?;
+                resolve_vec.push(ResolveBank { allocator: bank_alloc, list, as_cl });
             }
             let begin_lists = begin_vec.into_boxed_slice();
             let end_lists = end_vec.into_boxed_slice();
-            let resolve_lists: [ID3D12CommandList; MAX_FRAMES] = resolve_vec.try_into().ok()?;
+            let resolve_banks: [ResolveBank; MAX_FRAMES] = resolve_vec.try_into().ok()?;
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
 
             Some(Self {
@@ -375,9 +392,10 @@ impl GpuPacer {
                 readback_ptr,
                 begin_lists,
                 end_lists,
-                resolve_lists,
+                resolve_banks: Mutex::new(resolve_banks),
                 fence,
                 timestamp_period_ns,
+                has_active_frame: AtomicBool::new(false),
                 state: Mutex::new(PacerState {
                     enabled: false,
                     frames: VecDeque::with_capacity(MAX_FRAMES),
@@ -396,8 +414,9 @@ impl GpuPacer {
         }
     }
 
-    fn disable_state(st: &mut PacerState) {
+    fn disable_state(&self, st: &mut PacerState) {
         RECORDING.store(false, Ordering::Release);
+        self.has_active_frame.store(false, Ordering::Release);
         st.enabled = false;
         st.frame_gen = st.frame_gen.wrapping_add(1);
         st.active_frame = None;
@@ -422,6 +441,7 @@ impl GpuPacer {
         st.bank_in_use = [false; MAX_FRAMES];
         st.active_frame = None;
         st.enabled = true;
+        self.has_active_frame.store(false, Ordering::Release);
         RECORDING.store(true, Ordering::Release);
         tracing::info!(
             period_ns = format_args!("{:.3}", self.timestamp_period_ns),
@@ -436,7 +456,7 @@ impl GpuPacer {
         if !st.enabled && !RECORDING.load(Ordering::Relaxed) {
             return;
         }
-        Self::disable_state(&mut st);
+        self.disable_state(&mut st);
         ctrl.reset();
         *self.stats.lock().unwrap_or_else(|e| e.into_inner()) = TelemetryWindow::default();
     }
@@ -454,9 +474,13 @@ impl GpuPacer {
     }
 
     fn end_frame(&self) {
+        // Hold `resolve_banks` across `end_frame` so concurrent presents cannot
+        // reorder `st.frames` relative to `st.queries` or race on a bank's allocator.
+        let banks = self.resolve_banks.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: plain fence query on live fence.
         let completed = unsafe { self.fence.GetCompletedValue() };
         if completed == u64::MAX {
+            drop(banks);
             self.disable();
             return;
         }
@@ -473,7 +497,7 @@ impl GpuPacer {
                     st.fence_value = signal_value;
                     finished.signal_value = signal_value;
                     st.bank_fence[finished.bank] = signal_value;
-                    Some((finished, self.resolve_lists[finished.bank].clone()))
+                    Some(finished)
                 } else {
                     let drain_n = finished.pairs.min(st.queries.len());
                     for _ in 0..drain_n {
@@ -489,19 +513,44 @@ impl GpuPacer {
                 && let Some(bank) = Self::claim_bank(&mut st, completed)
             {
                 st.active_frame = Some(FrameRecord { bank, ..FrameRecord::default() });
+                self.has_active_frame.store(true, Ordering::Release);
+            } else {
+                self.has_active_frame.store(false, Ordering::Release);
             }
             resolve
         };
 
-        let Some((finished, resolve_cl)) = to_resolve else {
+        let Some(finished) = to_resolve else {
             return;
         };
-        let lists = [Some(resolve_cl)];
-        // SAFETY: `resolve_cl` is a closed static list for `finished.bank` whose
-        // prior fence completed before this bank was claimed; executes once per frame.
-        let signalled = unsafe {
-            crate::residency::execute(&self.queue, &lists);
-            self.queue.Signal(&self.fence, finished.signal_value).is_ok()
+        let bank = &banks[finished.bank];
+        let first_q = (finished.bank * MAX_SUBMISSIONS_PER_FRAME * 2) as u32;
+        let query_count = (finished.pairs * 2) as u32;
+        // SAFETY: `finished.bank`'s prior fence completed before this bank was
+        // claimed, so its allocator is idle; `query_count` covers strictly the
+        // `finished.pairs * 2` written timestamp slots for this frame.
+        let recorded = unsafe {
+            bank.allocator.Reset().is_ok()
+                && bank.list.Reset(&bank.allocator, None).is_ok()
+                && {
+                    bank.list.ResolveQueryData(
+                        &self._query_heap,
+                        D3D12_QUERY_TYPE_TIMESTAMP,
+                        first_q,
+                        query_count,
+                        &self._readback,
+                        u64::from(first_q) * 8,
+                    );
+                    bank.list.Close().is_ok()
+                }
+        };
+        let signalled = recorded && {
+            let lists = [Some(bank.as_cl.clone())];
+            // SAFETY: `bank.as_cl` is freshly closed above; executes once per frame.
+            unsafe {
+                crate::residency::execute(&self.queue, &lists);
+                self.queue.Signal(&self.fence, finished.signal_value).is_ok()
+            }
         };
         if signalled {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -515,7 +564,7 @@ impl GpuPacer {
                 let mut ctrl = self.controller.lock().unwrap_or_else(|e| e.into_inner());
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.bank_fence[finished.bank] = u64::MAX;
-                Self::disable_state(&mut st);
+                self.disable_state(&mut st);
                 ctrl.reset();
                 *self.stats.lock().unwrap_or_else(|e| e.into_inner()) = TelemetryWindow::default();
             }
@@ -532,9 +581,21 @@ impl GpuPacer {
     /// # Safety
     /// Same as `crate::residency::execute`.
     unsafe fn execute_wrapped(&self, queue: &ID3D12CommandQueue, lists: &[Option<ID3D12CommandList>]) {
-        if lists.is_empty() {
+        const _: () = assert!(
+            size_of::<Option<ID3D12CommandList>>() == size_of::<*mut std::ffi::c_void>()
+                && align_of::<Option<ID3D12CommandList>>() == align_of::<*mut std::ffi::c_void>()
+        );
+        if lists.is_empty() || !self.has_active_frame.load(Ordering::Acquire) {
+            if !lists.is_empty() {
+                // SAFETY: forwarded from caller.
+                unsafe { crate::residency::execute(queue, lists) };
+            }
             return;
         }
+        // Sample host timestamp before `ExecuteCommandLists` so queuing delay
+        // reflects true CPU->GPU submit latency, and reserve `slot` + enqueue
+        // `QuerySlot` under one lock so `frame.pairs` and `st.queries` stay 1:1.
+        let submit_ts = monotonic_ns();
         let reserved = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if !st.enabled {
@@ -543,42 +604,46 @@ impl GpuPacer {
                 if frame.incomplete || frame.pairs >= MAX_SUBMISSIONS_PER_FRAME {
                     frame.incomplete = true;
                     st.active_frame = Some(frame);
+                    self.has_active_frame.store(false, Ordering::Release);
                     None
                 } else {
                     let slot = frame.bank * MAX_SUBMISSIONS_PER_FRAME + frame.pairs;
                     frame.pairs += 1;
                     st.active_frame = Some(frame);
+                    st.queries.push_back(QuerySlot { slot, submit_ts });
                     Some((
-                        slot,
-                        st.frame_gen,
-                        self.begin_lists[slot].clone(),
-                        self.end_lists[slot].clone(),
+                        self.begin_lists[slot].as_raw(),
+                        self.end_lists[slot].as_raw(),
                     ))
                 }
             } else {
                 None
             }
         };
-        let Some((slot, frame_gen, begin_cl, end_cl)) = reserved else {
+        let Some((begin_raw, end_raw)) = reserved else {
             // SAFETY: forwarded from caller.
             unsafe { crate::residency::execute(queue, lists) };
             return;
         };
 
-        let mut wrapped: SmallVec<[Option<ID3D12CommandList>; 16]> = SmallVec::with_capacity(lists.len() + 2);
-        wrapped.push(Some(begin_cl));
-        wrapped.extend(lists.iter().cloned());
-        wrapped.push(Some(end_cl));
+        // Pass borrowed raw COM pointers without per-submit AddRef/Release churn.
+        let mut wrapped: SmallVec<[*mut std::ffi::c_void; 32]> = SmallVec::with_capacity(lists.len() + 2);
+        wrapped.push(begin_raw);
+        for l in lists {
+            wrapped.push(l.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
+        }
+        wrapped.push(end_raw);
 
-        // SAFETY: `begin_cl` and `end_cl` are closed static lists belonging to
-        // this frame's disjoint bank whose prior fence completed before claim;
-        // `lists` satisfy caller contract.
-        unsafe { crate::residency::execute(queue, &wrapped) };
-        let submit_ts = monotonic_ns();
-
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.enabled && st.frame_gen == frame_gen && st.active_frame.is_some() {
-            st.queries.push_back(QuerySlot { slot, submit_ts });
+        // SAFETY: `self.begin_lists`/`end_lists` live for the process lifetime,
+        // `lists` remain borrowed and alive through synchronous `execute`, and
+        // `Option<ID3D12CommandList>` has the exact ABI layout of `*mut c_void`
+        // (asserted above); borrowing as `&[Option<ID3D12CommandList>]` never drops.
+        unsafe {
+            let slice = std::slice::from_raw_parts(
+                wrapped.as_ptr().cast::<Option<ID3D12CommandList>>(),
+                wrapped.len(),
+            );
+            crate::residency::execute(queue, slice);
         }
     }
 
@@ -640,7 +705,7 @@ impl GpuPacer {
     }
 
     fn tick_and_sleep(&self, interval_ns: u64) {
-        let (next_deadline, snap) = {
+        let (next_deadline, recal, snap) = {
             let mut ctrl = self.controller.lock().unwrap_or_else(|e| e.into_inner());
             if !self.evaluate(&mut ctrl) {
                 drop(ctrl);
@@ -649,12 +714,14 @@ impl GpuPacer {
             }
             let now = monotonic_ns();
             let (deadline, recal) = ctrl.next_deadline(now, interval_ns);
-            if recal && let Some((dev_ts, host_ns)) = read_calibrated_pair(&self.queue) {
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.calibration.update(dev_ts, host_ns);
-            }
-            (deadline, *ctrl)
+            (deadline, recal, *ctrl)
         };
+        // Call `GetClockCalibration` outside `self.controller` lock to avoid
+        // holding the controller mutex across a D3D12 UMD/kernel queue call.
+        if recal && let Some((dev_ts, host_ns)) = read_calibrated_pair(&self.queue) {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.calibration.update(dev_ts, host_ns);
+        }
 
         let before = monotonic_ns();
         let wait_ns = next_deadline.saturating_sub(before).min(MAX_SLEEP_NS);

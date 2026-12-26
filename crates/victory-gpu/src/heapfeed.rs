@@ -499,12 +499,6 @@ struct CoalescedBlock {
     has_overlap: bool,
 }
 
-/// Returns whether `[from, to)` intersects any sorted, disjoint range in `skip`.
-fn intersects_sorted(from: usize, to: usize, skip: &[(usize, usize)]) -> bool {
-    let idx = skip.partition_point(|&(_, end)| end <= from);
-    idx < skip.len() && skip[idx].0 < to
-}
-
 /// Groups `writes` in-place into strictly disjoint coalesced `[start, end)`
 /// blocks appended to `out`.
 ///
@@ -530,9 +524,12 @@ fn coalesce_spans_into<W: SmallEntry>(
     if writes.is_empty() {
         return;
     }
-    writes.sort_unstable_by_key(|w| (w.at(), w.order_key()));
+    if !writes.is_sorted_by_key(|w| (w.at(), w.order_key())) {
+        writes.sort_unstable_by_key(|w| (w.at(), w.order_key()));
+    }
     let mut bridged_gap_total: u64 = 0;
     let large_gap_budget = (max_total_gap * 3) / 4;
+    let mut skip_idx = 0usize;
     for (idx, &w) in writes.iter().enumerate() {
         let w_at = w.at();
         let w_end = w_at + u64::from(w.len());
@@ -562,7 +559,11 @@ fn coalesce_spans_into<W: SmallEntry>(
                 {
                     let gap_from = heap_start.saturating_add(last.end as usize);
                     let gap_to = heap_start.saturating_add(w_at as usize);
-                    if !intersects_sorted(gap_from, gap_to, cards_own) {
+                    while skip_idx < cards_own.len() && cards_own[skip_idx].1 <= gap_from {
+                        skip_idx += 1;
+                    }
+                    let hits_skip = skip_idx < cards_own.len() && cards_own[skip_idx].0 < gap_to;
+                    if !hits_skip {
                         bridged_gap_total += gap;
                         last.end = w_end;
                         last.count += 1;
@@ -1264,9 +1265,26 @@ impl Feed {
         if self.direct == 0 {
             return Ok(false);
         }
-        // Buffered small writes hold older bytes: queue them first (marked
-        // pending, so `may` below holds the stripe if they overlap).
-        self.flush_pending(made)?;
+        // Only flush buffered small writes when they overlap or bridge into a
+        // 64 KiB stripe touched by this direct write, preserving coalescing
+        // across unrelated stripes while keeping `direct::may` exact.
+        let rel_from = (from - start) as u64;
+        let rel_to = (to - start) as u64;
+        let stripe_lo = rel_from & !0xffff;
+        let stripe_hi = rel_to.next_multiple_of(0x1_0000);
+        let pad = coalesce_gap();
+        if !self.pending_small.is_empty()
+            && pending_conflicts(
+                &self.pending_small,
+                self.pending_min_at,
+                self.pending_max_end,
+                stripe_lo,
+                stripe_hi,
+                pad,
+            )
+        {
+            self.flush_pending(made)?;
+        }
         if !direct::may(from - start, to - start) {
             return Ok(false);
         }
@@ -1651,50 +1669,46 @@ fn flush_sharded_batch(
             no_upload_memory();
             return;
         };
-        let direct = count == 1 && !chunk[0].has_overlap && chunk[0].count == 1;
-        if !direct && block_buf.len() < bytes {
-            // Retain the high-water length across epochs. Never zero padding
-            // again or grow geometrically beyond the submit retention cap.
-            block_buf.reserve_exact(CHUNK_BUDGET - block_buf.len());
-            block_buf.resize(bytes, 0);
-        }
-        let mut rel = 0;
-        let mut borrowed = None;
+        // Stream non-overlapping blocks directly left-to-right into mapped
+        // write-combined upload memory even when another block in the same
+        // chunk overlaps; only overlapping blocks without a direct snapshot
+        // touch `block_buf` (sized to that single block, never the full chunk).
+        let mut rel = 0usize;
         for block in chunk {
             let len = (block.end - block.start) as usize;
             let group = &mut writes[block.first..block.first + block.count];
-            let seq = if direct {
-                borrowed = Some(shard_bytes(scratches, &group[0]));
-                group[0].seq
+            // SAFETY: `data` has room for `bytes` >= `rel + len`.
+            let dst = unsafe { data.as_mut_ptr().add(rel).cast::<u8>() };
+            let seq = if !block.has_overlap {
+                let mut seq = 0u64;
+                let mut cursor = 0usize;
+                for w in group.iter() {
+                    seq = seq.max(w.seq);
+                    let at = (w.at - block.start) as usize;
+                    if at > cursor {
+                        // SAFETY: disjoint `[cursor, at)` inside `dst[..len]`.
+                        take(heap_start + (block.start as usize) + cursor, unsafe { dst.add(cursor) }, at - cursor);
+                    }
+                    let src = shard_bytes(scratches, w);
+                    // SAFETY: disjoint `[at, at + src.len())` inside `dst[..len]`.
+                    unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst.add(at), src.len()) };
+                    cursor = at + src.len();
+                }
+                seq
             } else {
-                let dst = &mut block_buf[rel..rel + len];
+                if block_buf.len() < len {
+                    block_buf.reserve_exact(CHUNK_BUDGET.saturating_sub(block_buf.len()));
+                    block_buf.resize(len, 0);
+                }
+                let scratch_dst = &mut block_buf[..len];
                 let read_gap = |at: u64, gap: &mut [u8]| {
                     take(heap_start + at as usize, gap.as_mut_ptr(), gap.len());
                 };
-                if block.has_overlap {
-                    let (seq, snapshot) = sequence.overlap_bytes(block, group, scratches, dst, read_gap);
-                    if let Some(snapshot) = snapshot {
-                        if count == 1 {
-                            borrowed = Some(snapshot);
-                        } else {
-                            dst.copy_from_slice(snapshot);
-                        }
-                    }
-                    seq
-                } else {
-                    let mut seq = 0;
-                    let mut cursor = 0;
-                    for w in group.iter() {
-                        seq = seq.max(w.seq);
-                        let at = (w.at - block.start) as usize;
-                        if at > cursor {
-                            read_gap(block.start + cursor as u64, &mut dst[cursor..at]);
-                        }
-                        cursor = at + usize::from(w.len);
-                        dst[at..cursor].copy_from_slice(shard_bytes(scratches, w));
-                    }
-                    seq
-                }
+                let (seq, snapshot) = sequence.overlap_bytes(block, group, scratches, scratch_dst, read_gap);
+                let src = snapshot.unwrap_or(&block_buf[..len]);
+                // SAFETY: `src.len() == len` and `dst` has room for `len` bytes.
+                unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len()) };
+                seq
             };
             let room = len.next_multiple_of(16);
             queued.push(Queued {
@@ -1709,11 +1723,6 @@ fn flush_sharded_batch(
             });
             rel += room;
         }
-        let src = borrowed.unwrap_or_else(|| &block_buf[..bytes]);
-        let dst = &mut data[..src.len()];
-        // SAFETY: src is either the one snapshot or the complete assembled
-        // chunk. The separate mapped cut has room for all padded blocks.
-        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast(), src.len()) };
         staging.taken(arena, number);
     }
     blocks.clear();
@@ -1950,13 +1959,17 @@ fn take_all(number: u64, feed_queued: &mut Vec<Queued>, sc: &mut SubmitCoalescer
             *slot = Some(shard.lock().unwrap_or_else(|e| e.into_inner()));
         }
         let generation = next_generation();
-        let extra: usize = held[..shards.len()]
-            .iter()
-            .flatten()
-            .map(|s| s.queued.len())
-            .sum();
-        if extra != 0 {
-            feed_queued.reserve(extra);
+        let mut extra_queued = 0usize;
+        let mut extra_small = 0usize;
+        for s in held[..shards.len()].iter().flatten() {
+            extra_queued += s.queued.len();
+            extra_small += s.pending_small.len();
+        }
+        if extra_queued != 0 {
+            feed_queued.reserve(extra_queued);
+        }
+        if extra_small != 0 {
+            sc.writes.reserve(extra_small);
         }
         for (idx, slot) in held[..shards.len()].iter_mut().enumerate() {
             let Some(guard) = slot.as_mut() else {
@@ -1988,6 +2001,9 @@ fn take_all(number: u64, feed_queued: &mut Vec<Queued>, sc: &mut SubmitCoalescer
                 *pending_min_at = u64::MAX;
                 *pending_max_end = 0;
             }
+            // Release each shard lock immediately once its queues are drained
+            // and `next_generation()` has already executed across all shards.
+            drop(slot.take());
         }
         generation
     };
@@ -2093,27 +2109,31 @@ impl WriterWaiters {
 fn writers_done(generation: usize) {
     let active_shards = &SHARD_WRITING[..SHARDS_MADE.min(MAX_SHARDS)];
     let mut spins = 0u32;
-    let busy = || {
-        WRITING[generation].load(Ordering::Acquire) != 0
-            || active_shards.iter().any(|w| w.0[generation].load(Ordering::Acquire) != 0)
-    };
     let mut since = None;
-    while busy() {
+    let mut busy_at: Option<&std::sync::atomic::AtomicUsize> = None;
+    loop {
+        let target = busy_at
+            .filter(|w| w.load(Ordering::Acquire) != 0)
+            .or_else(|| {
+                std::iter::once(&WRITING[generation])
+                    .chain(active_shards.iter().map(|w| &w.0[generation]))
+                    .find(|w| w.load(Ordering::Acquire) != 0)
+            });
+        let Some(writing) = target else {
+            break;
+        };
+        busy_at = Some(writing);
         spins += 1;
         if spins < 64 {
             std::hint::spin_loop();
-        } else if spins < 320 {
+        } else if spins < 80 {
             since.get_or_insert_with(std::time::Instant::now);
             std::thread::yield_now();
         } else {
-            // Block so a lower-priority writer can finish (#266). Recheck
-            // all active shards once the selected counter drains.
-            if let Some(writing) = std::iter::once(&WRITING[generation])
-                .chain(active_shards.iter().map(|w| &w.0[generation]))
-                .find(|w| w.load(Ordering::Acquire) != 0)
-            {
-                WRITER_WAITERS.wait(writing);
-            }
+            // Block promptly on `WaitOnAddress` so a lower-priority writer can
+            // finish without burning 256 SwitchToThread syscalls (#266).
+            since.get_or_insert_with(std::time::Instant::now);
+            WRITER_WAITERS.wait(writing);
         }
     }
     if let Some(since) = since {

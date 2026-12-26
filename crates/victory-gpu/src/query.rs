@@ -49,17 +49,29 @@ pub(crate) struct Desc {
     nodes: u32,
 }
 
+#[cfg(feature = "diagnostics")]
+type AnswerSlot = [AtomicU64; 2];
+#[cfg(not(feature = "diagnostics"))]
+type AnswerSlot = AtomicU64;
+
+#[cfg(feature = "diagnostics")]
+const _: () = assert!(std::mem::size_of::<AnswerSlot>() == 16);
+
 /// A heap's answers, one per query: the answer, then (diagnostics) a word
 /// that is not 0 from the recording of the query's End until the list that
 /// ended it has run. Held by the heap and by every host list whose steps
 /// name them, until it is reset.
 pub(crate) struct Answers {
-    words: Box<[[AtomicU64; 2]]>,
+    words: Box<[AnswerSlot]>,
 }
 
 impl Answers {
-    fn answer(&self, index: u32) -> usize {
-        std::ptr::from_ref(&self.words[index as usize][0]) as usize
+    pub(crate) fn answer(&self, index: u32) -> usize {
+        #[cfg(feature = "diagnostics")]
+        let slot = &self.words[index as usize][0];
+        #[cfg(not(feature = "diagnostics"))]
+        let slot = &self.words[index as usize];
+        std::ptr::from_ref(slot) as usize
     }
     #[cfg(feature = "diagnostics")]
     fn pending(&self, index: u32) -> &AtomicU64 {
@@ -108,7 +120,10 @@ pub(crate) extern "system" fn create(
         return E_INVALIDARG;
     };
     tracing::debug!(?desc, "query heap: created");
+    #[cfg(feature = "diagnostics")]
     let words = (0..desc.count).map(|_| [AtomicU64::new(OLD), AtomicU64::new(0)]).collect();
+    #[cfg(not(feature = "diagnostics"))]
+    let words = (0..desc.count).map(|_| AtomicU64::new(OLD)).collect();
     let heap = Box::new(Heap {
         object: Object::new(&FUNCTIONS),
         desc,
@@ -149,9 +164,14 @@ pub(crate) fn occlusion_answer_ptr(heap: This, kind: u32, index: u32) -> Option<
 
 /// The title's `ResolveQueryData(heap, OCCLUSION, first, n)` with the
 /// queries answered: the heap's answers (to be held by the resolving list)
-/// and the address of each answer of `first..first + n` that is in the heap
-/// (the rest are not resolved, counted). `None`: not one the layer answers.
-pub(crate) fn resolved(this: This, kind: u32, first: u32, n: u32) -> Option<(Arc<Answers>, Vec<usize>)> {
+/// and the range of answered query indices in `first..first + n` that lie in
+/// the heap (the rest are not resolved, counted). `None`: not one the layer answers.
+pub(crate) fn resolved(
+    this: This,
+    kind: u32,
+    first: u32,
+    n: u32,
+) -> Option<(Arc<Answers>, std::ops::Range<u32>)> {
     count(C_RESOLVES + type_place(kind), 1);
     count(C_RESOLVED + type_place(kind), u64::from(n));
     if kind != OCCLUSION {
@@ -161,8 +181,7 @@ pub(crate) fn resolved(this: This, kind: u32, first: u32, n: u32) -> Option<(Arc
     let end = first.saturating_add(n);
     let inside = end.min(heap.desc.count);
     count(C_RESOLVED_BEYOND, u64::from(end - inside.max(first)));
-    let at = (first..inside).map(|i| heap.answers.answer(i)).collect();
-    Some((heap.answers.clone(), at))
+    Some((heap.answers.clone(), first..inside))
 }
 
 /// The answer at `at` (one of [`Answers`]), as the resolving list's landing
@@ -341,7 +360,7 @@ pub(crate) struct Open {
     recorded: u64,
     /// The host slots of its segments on this list whose steps are not
     /// recorded yet ([`Queries::flush`]).
-    slots: Vec<u32>,
+    slots: smallvec::SmallVec<[u32; 4]>,
     /// Begun on this list, its step from zero not recorded yet.
     fresh: bool,
     segments: u32,
@@ -366,14 +385,20 @@ impl Queries {
     /// answer at the close.
     fn flush(&self, list: &crate::host::HostList, o: &mut Open) {
         let at = o.answers.answer(o.index) as *mut u8;
-        if std::mem::take(&mut o.fresh) {
-            list.defer_write(at, crate::queue::Written::Own(0), 8);
-        }
+        let mut overwrite = std::mem::take(&mut o.fresh);
         for slot in o.slots.drain(..) {
             let chunk = &self.chunks[(slot / CHUNK) as usize];
             // SAFETY: inside the chunk's mapping.
             let from = unsafe { chunk.data.add((slot % CHUNK) as usize) } as usize;
-            list.defer_write(at, crate::queue::Written::Add(from), 8);
+            if overwrite {
+                list.defer_write(at, crate::queue::Written::StoreFrom(from), 8);
+                overwrite = false;
+            } else {
+                list.defer_write(at, crate::queue::Written::Add(from), 8);
+            }
+        }
+        if overwrite {
+            list.defer_write(at, crate::queue::Written::Own(0), 8);
         }
     }
 
@@ -535,7 +560,7 @@ pub(crate) fn begin(list: &crate::host::HostList, heap: This, kind: u32, index: 
         index,
         draws: 0,
         recorded: 0,
-        slots: Vec::new(),
+        slots: smallvec::SmallVec::new(),
         fresh: true,
         segments: 0,
         cut: false,
@@ -764,7 +789,10 @@ mod tests {
     }
 
     fn test_answers(count: usize) -> Arc<Answers> {
+        #[cfg(feature = "diagnostics")]
         let words = (0..count).map(|_| [AtomicU64::new(OLD), AtomicU64::new(0)]).collect();
+        #[cfg(not(feature = "diagnostics"))]
+        let words = (0..count).map(|_| AtomicU64::new(OLD)).collect();
         Arc::new(Answers { words })
     }
 
@@ -774,7 +802,7 @@ mod tests {
             index,
             draws: 0,
             recorded: 0,
-            slots: Vec::new(),
+            slots: smallvec::SmallVec::new(),
             fresh: true,
             segments: 0,
             cut: false,

@@ -177,7 +177,7 @@ struct Summary {
 
 /// VIctory's recovery rule: establish a readable version before pruning
 /// any older one. A broken newer directory keeps its number, not its priority.
-fn current(dir: &Path) -> std::io::Result<Option<Version>> {
+fn current_collecting(dir: &Path, trash: &mut Vec<PathBuf>) -> std::io::Result<Option<Version>> {
     let mut committed = Vec::new();
     let mut highest = 0;
     for entry in std::fs::read_dir(dir)? {
@@ -188,7 +188,7 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
             highest = highest.max(n);
             if entry.file_type()?.is_dir() { committed.push(n); }
         } else if file.strip_suffix(".new").and_then(version_number).is_some() {
-            let _ = std::fs::remove_dir_all(entry.path());
+            trash.push(entry.path());
         }
     }
     committed.sort_unstable_by(|a, b| b.cmp(a));
@@ -198,13 +198,22 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
             continue;
         };
         for old in &committed[i + 1..] {
-            let _ = std::fs::remove_dir_all(dir.join(format!("v{old}")));
+            trash.push(dir.join(format!("v{old}")));
         }
         return Ok(Some(Version { dir: path, highest, name, display, blobs, blob_sizes }));
     }
     if highest == 0 { Ok(None) } else {
         Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "no complete committed save version"))
     }
+}
+
+fn current(dir: &Path) -> std::io::Result<Option<Version>> {
+    let mut trash = Vec::new();
+    let out = current_collecting(dir, &mut trash);
+    for path in trash {
+        let _ = std::fs::remove_dir_all(path);
+    }
+    out
 }
 
 /// The version of container `name` in `dir`; none for a missing container
@@ -236,23 +245,87 @@ fn commit(
         std::fs::remove_dir_all(&staged)?;
     }
     std::fs::create_dir_all(&staged)?;
-    let write = |path: PathBuf, data: &[u8]| -> std::io::Result<()> {
+    let write_sync = |path: PathBuf, data: &[u8]| -> std::io::Result<()> {
         let mut file = std::fs::File::create(path)?;
         file.write_all(data)?;
         file.sync_all()
     };
+    let mut data_writes: Vec<(PathBuf, &[u8])> = Vec::new();
     for (i, (_, source)) in blobs.iter().enumerate() {
         let path = staged.join(i.to_string());
         match source {
-            Source::Data(data) => write(path, data)?,
+            Source::Data(data) => data_writes.push((path, *data)),
             // Files are never changed in place, so sharing one is safe.
             Source::Kept(from) => std::fs::hard_link(from, &path)
                 .or_else(|_| copy_flushed(from, &path))?,
         }
     }
     let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
-    write(staged.join(BLOB_COUNT), &(names.len() as u32).to_le_bytes())?;
-    write(staged.join(MANIFEST), &manifest(name, display, &names))?;
+    let count_bytes = (names.len() as u32).to_le_bytes();
+    let manifest_bytes = manifest(name, display, &names);
+    data_writes.push((staged.join(BLOB_COUNT), &count_bytes));
+    data_writes.push((staged.join(MANIFEST), &manifest_bytes));
+    // Only fan out across scoped OS threads when at least two blobs are large
+    // enough to amortize Windows CreateThread / DLL_THREAD_ATTACH overhead;
+    // small metadata/autosave commits run inline to shorten SAVES lock hold time.
+    const PARALLEL_BLOB_BYTES: usize = 64 * 1024;
+    let large_writes = data_writes
+        .iter()
+        .filter(|(_, data)| data.len() >= PARALLEL_BLOB_BYTES)
+        .count();
+    let parallel = if large_writes < 2 { 1 } else { large_writes.min(4) };
+    if parallel <= 1 {
+        for (path, data) in data_writes {
+            write_sync(path, data)?;
+        }
+    } else {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let first_err: std::sync::Mutex<Option<std::io::Error>> = std::sync::Mutex::new(None);
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let writes = &data_writes;
+            let next = &next;
+            let first_err = &first_err;
+            let failed = &failed;
+            for _ in 1..parallel {
+                s.spawn(move || {
+                    loop {
+                        if failed.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
+                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some((path, data)) = writes.get(idx) else { break };
+                        if let Err(e) = write_sync(path.clone(), data) {
+                            failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                            let mut slot = first_err.lock().unwrap_or_else(|p| p.into_inner());
+                            if slot.is_none() {
+                                *slot = Some(e);
+                            }
+                            break;
+                        }
+                    }
+                });
+            }
+            loop {
+                if failed.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some((path, data)) = writes.get(idx) else { break };
+                if let Err(e) = write_sync(path.clone(), data) {
+                    failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    let mut slot = first_err.lock().unwrap_or_else(|p| p.into_inner());
+                    if slot.is_none() {
+                        *slot = Some(e);
+                    }
+                    break;
+                }
+            }
+        });
+        if let Some(err) = first_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            return Err(err);
+        }
+    }
     std::fs::rename(&staged, dir.join(format!("v{number}")))?;
     Ok(())
 }
@@ -276,7 +349,7 @@ fn versioned_folder(file: &str) -> bool {
 /// the old one-file-per-blob layout are converted first.
 /// Keep the validated totals for this locked operation. Reopening every
 /// manifest and blob for quota calculations can hold up a waiting frame.
-fn summaries(root: &Path) -> Vec<Summary> {
+fn summaries_collecting(root: &Path, skip_dir: Option<&Path>, trash: &mut Vec<PathBuf>) -> Vec<Summary> {
     let mut out = Vec::new();
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
@@ -296,14 +369,17 @@ fn summaries(root: &Path) -> Vec<Summary> {
             }
         };
         let path = entry.path();
+        if skip_dir.is_some_and(|skip| path == skip) {
+            continue;
+        }
         let file = entry.file_name().to_string_lossy().into_owned();
         if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir() && !linked(&m)) {
             continue;
         }
         if file.strip_suffix(".gone").is_some_and(versioned_folder) {
-            let _ = std::fs::remove_dir_all(&path);
+            trash.push(path);
         } else if versioned_folder(&file) {
-            match current(&path) {
+            match current_collecting(&path, trash) {
                 Ok(Some(v)) => out.push(v.summary()),
                 Ok(None) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -324,6 +400,15 @@ fn summaries(root: &Path) -> Vec<Summary> {
     // A directory created during migration can also appear in read_dir.
     out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.dir.parent().cmp(&b.dir.parent())));
     out.dedup_by(|a, b| a.name == b.name && a.dir.parent() == b.dir.parent());
+    out
+}
+
+fn summaries(root: &Path) -> Vec<Summary> {
+    let mut trash = Vec::new();
+    let out = summaries_collecting(root, None, &mut trash);
+    for path in trash {
+        let _ = std::fs::remove_dir_all(path);
+    }
     out
 }
 
@@ -372,6 +457,20 @@ fn migrate(root: &Path, name: &str, old: &Path) -> std::io::Result<Option<PathBu
 
 fn used_bytes(root: &Path) -> u64 {
     summaries(root).iter().map(|v| v.bytes).sum()
+}
+
+fn used_bytes_with_current(
+    root: &Path,
+    skip_dir: &Path,
+    known: Option<&Version>,
+    trash: &mut Vec<PathBuf>,
+) -> u64 {
+    let others: u64 = summaries_collecting(root, Some(skip_dir), trash)
+        .iter()
+        .map(|v| v.bytes)
+        .sum();
+    let mine: u64 = known.map_or(0, |v| v.blob_sizes.iter().sum());
+    others.saturating_add(mine)
 }
 
 struct Provider {
@@ -494,31 +593,60 @@ impl Update {
     /// Apply as one new version. Returning releases the turn before
     /// publishing status, which can run title code immediately.
     fn apply(&self, _turn: order::Turn<'_>) -> HRESULT {
-        let mut current = match current(&self.dir) {
+        let mut trash = Vec::new();
+        let mut current = match current_collecting(&self.dir, &mut trash) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return io_error!("load_update_base", e),
+            Err(e) => {
+                drop(_turn);
+                for path in trash {
+                    let _ = std::fs::remove_dir_all(path);
+                }
+                return io_error!("load_update_base", e);
+            }
         };
         // A temporary failure at provider open must not let a partial update
         // establish a new, empty base that shadows the unresolved legacy save.
         if current.is_none() && let Some(root) = self.dir.parent() {
             let legacy = match legacy_dir(root, &self.name) {
                 Ok(path) => path,
-                Err(e) => return io_error!("find_legacy", e),
+                Err(e) => {
+                    drop(_turn);
+                    for path in trash {
+                        let _ = std::fs::remove_dir_all(path);
+                    }
+                    return io_error!("find_legacy", e);
+                }
             };
             if let Some(old) = legacy {
                 match migrate(root, &self.name, &old) {
                     Ok(Some(dir)) => match current_named(&dir, &self.name) {
                         Ok(Some(v)) => current = Some(v),
-                        _ => return NO_ACCESS,
+                        _ => {
+                            drop(_turn);
+                            for path in trash {
+                                let _ = std::fs::remove_dir_all(path);
+                            }
+                            return NO_ACCESS;
+                        }
                     },
                     Ok(None) => {}
-                    Err(e) => return io_error!("migrate_update_base", e),
+                    Err(e) => {
+                        drop(_turn);
+                        for path in trash {
+                            let _ = std::fs::remove_dir_all(path);
+                        }
+                        return io_error!("migrate_update_base", e);
+                    }
                 }
             }
         }
         if current.as_ref().is_some_and(|v| v.name != self.name) {
             // Another container's name hashes alike: never mix the two.
+            drop(_turn);
+            for path in trash {
+                let _ = std::fs::remove_dir_all(path);
+            }
             return NO_ACCESS;
         }
         // The blobs after the update: name → new data or the kept file.
@@ -545,23 +673,55 @@ impl Update {
             .sum();
         if written > MAX_UPDATE {
             save_warning!("submit_update", "update_too_big", UPDATE_TOO_BIG);
+            drop(_turn);
+            for path in trash {
+                let _ = std::fs::remove_dir_all(path);
+            }
             return UPDATE_TOO_BIG;
         }
         let replaced = current.as_ref().map_or(0, |v| v.replaced_bytes(&self.changes));
         let root = self.dir.parent().unwrap_or(&self.dir);
         let free = disk_free(root);
-        if let Some(hr) = no_room(written as u64, replaced, used_bytes(root), free) {
+        // When `written <= replaced`, `written <= QUOTA.saturating_sub(used) + replaced`
+        // holds for every `used`, so skip crawling sibling containers under `SAVES`.
+        let used = if (written as u64) <= replaced {
+            0
+        } else {
+            used_bytes_with_current(root, &self.dir, current.as_ref(), &mut trash)
+        };
+        if let Some(hr) = no_room(written as u64, replaced, used, free) {
+            drop(_turn);
+            for path in trash {
+                let _ = std::fs::remove_dir_all(path);
+            }
             return hr;
         }
         let display = self.display.as_deref();
         let display = display.or(current.as_ref().map(|v| v.display.as_str()));
-        let Some(number) = current.as_ref().map_or(Some(1), |v| v.highest.checked_add(1)) else { return NO_ACCESS };
+        let Some(number) = current.as_ref().map_or(Some(1), |v| v.highest.checked_add(1)) else {
+            drop(_turn);
+            for path in trash {
+                let _ = std::fs::remove_dir_all(path);
+            }
+            return NO_ACCESS;
+        };
         if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
+            drop(_turn);
+            for path in trash {
+                let _ = std::fs::remove_dir_all(path);
+            }
             return io_error!("commit_update", e);
         }
+        // Release the global save turn lock before recursive removal of the
+        // superseded version and stale directories so concurrent reads/queries
+        // do not block behind filesystem unlinks.
+        drop(_turn);
         // The old version is garbage now; a crash here leaves it for later.
         if let Some(old) = &current {
             let _ = std::fs::remove_dir_all(&old.dir);
+        }
+        for path in trash {
+            let _ = std::fs::remove_dir_all(path);
         }
         S_OK
     }
@@ -1069,6 +1229,7 @@ fn delete(root: &Path, name: &str) -> HRESULT {
     if let Err(e) = std::fs::rename(&dir, &gone) {
         return io_error!("delete_container", e);
     }
+    drop(_saves);
     let _ = std::fs::remove_dir_all(&gone);
     S_OK
 }
@@ -1388,7 +1549,8 @@ extern "system" fn delete_result(_: This, block: *mut AsyncBlock) -> HRESULT {
 }
 
 /// Reports the container if it exists; a missing one is no error, the
-/// callback just does not run.
+/// callback just does not run. Probes the target container directly in O(1)
+/// without enumerating every container under the provider root.
 extern "system" fn container_info(
     _: This,
     provider: *const Provider,
@@ -1402,7 +1564,58 @@ extern "system" fn container_info(
     if !valid_container(&name) {
         return INVALID_CONTAINER_NAME;
     }
-    report(&p.root, |n| n == name, context, callback);
+    let found = {
+        let _saves = saves_lock();
+        let dir = container_dir(&p.root, &name);
+        let direct = match current_named(&dir, &name) {
+            Ok(v) => v,
+            Err(e) => {
+                save_warning!("discover_container", e.kind());
+                None
+            }
+        };
+        let version = match direct {
+            Some(v) => Some(v),
+            None => match legacy_dir(&p.root, &name) {
+                Ok(Some(old)) => match migrate(&p.root, &name, &old) {
+                    Ok(Some(migrated_dir)) => match current_named(&migrated_dir, &name) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            save_warning!("recheck_container", e.kind());
+                            None
+                        }
+                    },
+                    Ok(None) => None,
+                    Err(e) => {
+                        save_warning!("migrate_legacy", e.kind());
+                        None
+                    }
+                },
+                Ok(None) => None,
+                Err(_) => None,
+            },
+        };
+        version.map(|v| {
+            let s = v.summary();
+            let modified = std::fs::metadata(s.dir.join(MANIFEST))
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs() as i64);
+            (cstring(&s.name), cstring(&s.display), s.count, s.bytes, modified)
+        })
+    };
+    if let Some((cname, display, blob_count, total_size, last_modified)) = found {
+        let info = ContainerInfo {
+            name: cname.as_ptr(),
+            display_name: display.as_ptr(),
+            blob_count,
+            total_size,
+            last_modified,
+            needs_sync: false,
+        };
+        callback(&info, context);
+    }
     S_OK
 }
 

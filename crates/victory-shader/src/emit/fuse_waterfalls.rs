@@ -359,7 +359,7 @@ struct Pair {
     descriptor: u8,
 }
 
-fn find_pair(p: &Program, first: usize, live_in: &[Sgprs]) -> Option<Pair> {
+fn find_pair(p: &Program, first: usize, live_in: &mut Option<Vec<Sgprs>>) -> Option<Pair> {
     let blocks = &p.blocks;
     let wide = fetch(&blocks[first], first, true)?;
     let Exit::Branch {
@@ -500,6 +500,7 @@ fn find_pair(p: &Program, first: usize, live_in: &[Sgprs]) -> Option<Pair> {
     }
 
     // None of `narrow.scratch` may be live after `second`.
+    let live_in = live_in.get_or_insert_with(|| sgpr_live_in(p));
     let needed = *live_in.get(after)?;
     if narrow.scratch.overlaps(needed) {
         return None;
@@ -526,9 +527,18 @@ pub(crate) fn try_fuse(stage: HwStage, p: &Program) -> Option<Program> {
 }
 
 fn try_fuse_unchecked(stage: HwStage, p: &Program) -> Option<Program> {
-    if stage != HwStage::Cs
-        || p.wave64
-        || p.blocks.len() < 4
+    if stage != HwStage::Cs || p.wave64 || p.blocks.len() < 4 {
+        return None;
+    }
+    // Cheap O(B) pre-filter: the wide waterfall `first` is always an 18-inst
+    // self-loop ending in `s_cbranch_scc1`. Skip scanning every instruction of
+    // every Wave32 compute shader when no such block exists.
+    let has_wide_candidate = p.blocks.iter().enumerate().any(|(id, b)| {
+        matches!(b.exit, Exit::Branch { taken, not_taken } if taken == id && not_taken != id)
+            && b.insts.len() == 18
+            && b.insts.last().is_some_and(|i| i.name() == "s_cbranch_scc1")
+    });
+    if !has_wide_candidate
         || uses_dynamic_vgprs(p)
         || p.blocks.iter().any(|b| b.exit == Exit::Indirect)
     {
@@ -538,8 +548,8 @@ fn try_fuse_unchecked(stage: HwStage, p: &Program) -> Option<Program> {
     if temp_base > 254 {
         return None;
     }
-    let live_in = sgpr_live_in(p);
-    let pair = (0..p.blocks.len()).find_map(|id| find_pair(p, id, &live_in))?;
+    let mut live_in = None;
+    let pair = (0..p.blocks.len()).find_map(|id| find_pair(p, id, &mut live_in))?;
 
     let new_vgprs = temp_base + 2;
     let temp0 = temp_base as u8;

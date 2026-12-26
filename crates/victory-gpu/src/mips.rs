@@ -420,6 +420,16 @@ struct Record {
     loaded: Option<Box<Loading>>,
 }
 
+/// Per-buffer landing progress behind a leaf mutex so partial DirectStorage
+/// chunks never contend on the global `BUFFERS_MAP` write lock.
+struct LandState {
+    handle: u64,
+    landed: smallvec::SmallVec<[(usize, usize); 4]>,
+    covered: usize,
+    failed: bool,
+    done: bool,
+}
+
 /// A transient buffer: the destination of one read of a handle.
 struct Buffer {
     handle: u64,
@@ -431,12 +441,8 @@ struct Buffer {
     /// Its bytes: the map's reference, given up when every byte has landed
     /// (module comment, "Release").
     memory: Arc<Memory>,
-    /// The pieces said landed ([`landed`]): disjoint ranges from its start,
-    /// start to end, those that meet or touch joined; the bytes they cover;
-    /// whether a request into it failed.
-    landed: BTreeMap<usize, usize>,
-    covered: usize,
-    failed: bool,
+    /// Shared per-buffer chunk progress updated by DirectStorage workers.
+    progress: Arc<Mutex<LandState>>,
     /// With [`kept_check`], a read of a change answered from the store:
     /// what its bytes are compared with.
     check: Option<Box<Check>>,
@@ -477,8 +483,9 @@ const MEMORY_ALIGN: usize = 64;
 const POOL_MIN_SHIFT: u32 = 12;
 /// The classes, 4 KiB to 2 GiB; a larger buffer is not pooled.
 const POOL_CLASSES: usize = 20;
-/// The most bytes the pool keeps for later buffers.
-const POOL_BYTES: usize = 128 << 20;
+/// The most bytes the pool keeps for later buffers (256 MiB with cross-class
+/// eviction so a few 32 MiB mip chains never lock out smaller classes).
+const POOL_BYTES: usize = 256 << 20;
 
 /// The class of a buffer of `len` bytes and its block's size; None past
 /// the largest.
@@ -508,6 +515,7 @@ impl Pool {
 
     /// Keeps the block at `at` of `class` for a later buffer; false (the
     /// caller frees it) when the pool holds [`POOL_BYTES`] already.
+    #[cfg(test)]
     fn give(&mut self, class: usize, cap: usize, at: usize) -> bool {
         if self.bytes + cap > POOL_BYTES {
             return false;
@@ -516,6 +524,56 @@ impl Pool {
         free.push(at);
         self.bytes += cap;
         true
+    }
+
+    /// Keeps `(at, cap)` in `class`, evicting idle blocks from other size
+    /// classes when `self.bytes + cap > POOL_BYTES` so large mip allocations
+    /// never starve smaller classes into 0% hit rates. Returns `(kept, evicted)`
+    /// so the caller frees evicted blocks outside the `POOL` lock.
+    fn give_evicting(&mut self, class: usize, cap: usize, at: usize) -> (bool, smallvec::SmallVec<[(usize, usize); 32]>) {
+        let mut evicted = smallvec::SmallVec::new();
+        if cap > POOL_BYTES || class >= self.free.len() {
+            return (false, evicted);
+        }
+        if self.bytes.saturating_add(cap) > POOL_BYTES {
+            let other_bytes: usize = self
+                .free
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != class)
+                .map(|(i, v)| v.len().saturating_mul(1usize << (i as u32 + POOL_MIN_SHIFT)))
+                .sum();
+            let same_class_bytes = self.bytes.saturating_sub(other_bytes);
+            // Reject before evicting anything if this class alone cannot fit `cap`,
+            // and keep large classes (>= 16 MiB) capped at half the pool when other
+            // classes are populated so one burst cannot wipe out smaller hot sizes.
+            if same_class_bytes.saturating_add(cap) > POOL_BYTES
+                || (cap >= (16 << 20) && other_bytes > 0 && same_class_bytes.saturating_add(cap) > POOL_BYTES / 2)
+            {
+                return (false, evicted);
+            }
+            // Evict largest idle classes first (excluding `class`) to reclaim space quickly.
+            for other in (0..self.free.len()).rev() {
+                if other == class {
+                    continue;
+                }
+                let other_cap = 1usize << (other as u32 + POOL_MIN_SHIFT);
+                while self.bytes.saturating_add(cap) > POOL_BYTES {
+                    let Some(old_at) = self.free[other].pop() else { break };
+                    self.bytes -= other_cap;
+                    evicted.push((old_at, other_cap));
+                }
+                if self.bytes.saturating_add(cap) <= POOL_BYTES {
+                    break;
+                }
+            }
+        }
+        if self.bytes.saturating_add(cap) > POOL_BYTES {
+            return (false, evicted);
+        }
+        self.free[class].push(at);
+        self.bytes += cap;
+        (true, evicted)
     }
 }
 
@@ -596,12 +654,23 @@ impl Memory {
 impl Drop for Memory {
     fn drop(&mut self) {
         // No request holds the bytes any more (this was the last reference):
-        // a pooled block goes back for a later buffer.
+        // a pooled block goes back for a later buffer, evicting idle blocks
+        // from other classes outside the lock if the pool is full.
         if self.pooled
             && let Some((class, cap)) = class_of(self.len)
-            && POOL.lock().unwrap_or_else(|e| e.into_inner()).give(class, cap, self.at as usize)
         {
-            return;
+            let (kept, evicted) = POOL
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .give_evicting(class, cap, self.at as usize);
+            for (old_at, old_cap) in evicted {
+                let layout = std::alloc::Layout::from_size_align(old_cap, MEMORY_ALIGN).expect("a class's layout");
+                // SAFETY: pooled block originally allocated by `for_read` with this layout.
+                unsafe { std::alloc::dealloc(old_at as *mut u8, layout) };
+            }
+            if kept {
+                return;
+            }
         }
         let layout = std::alloc::Layout::from_size_align(self.cap, MEMORY_ALIGN).expect("a buffer's layout");
         // SAFETY: the block `for_read` or `zeroed` allocated with this layout,
@@ -616,6 +685,7 @@ impl Drop for Memory {
 /// request writes, `[from, from + len)` from its start.
 pub struct Hold {
     memory: Arc<Memory>,
+    progress: Arc<Mutex<LandState>>,
     from: usize,
     len: usize,
 }
@@ -644,12 +714,14 @@ struct Slot {
 pub(crate) struct Mips {
     slots: Vec<Slot>,
     free: VecDeque<u32>,
-    /// By the address of their bytes.
-    buffers: BTreeMap<usize, Buffer>,
     store: Store,
 }
 
 static MIPS: RwLock<Option<Mips>> = RwLock::new(None);
+/// Active transient read buffers indexed by allocation start address, kept in
+/// its own lock so `destination()` and partial `landed()` chunks never contend
+/// with the global `MIPS` lock or trigger `drain_sent`.
+static BUFFERS_MAP: RwLock<BTreeMap<usize, Buffer>> = RwLock::new(BTreeMap::new());
 /// Lock-free mirror of `MIPS.store.kept_bytes` for frame-thread and worker checks.
 static KEPT_BYTES: AtomicU64 = AtomicU64::new(0);
 
@@ -660,9 +732,11 @@ fn sync_kept_bytes(m: &Mips) {
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
     let mut g = MIPS.write().unwrap_or_else(|e| e.into_inner());
     let m = g.get_or_insert_with(Mips::default);
-    drain_sent(m);
+    let retired = drain_sent(m);
     let r = f(m);
     sync_kept_bytes(m);
+    drop(g);
+    drop(retired);
     r
 }
 
@@ -777,14 +851,22 @@ fn record_in(slots: &mut [Slot], handle: u64) -> Result<&mut Record, usize> {
 
 /// Opens a change of `r` to the levels from `first` on, bringing `new`:
 /// with the store's texture of its name if it has one (no read), else a
-/// texture of its own.
-fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
-    let shape = crate::texevents::handle_shape(&r.key, first);
+/// texture of its own. Returns any `Hosted` that should be pre-created via
+/// [`made_ahead`] after `MIPS` is released.
+fn open_change(
+    store: &mut Store,
+    r: &mut Record,
+    first: u32,
+    new: (u32, u32),
+    shape: Option<Arc<Shape>>,
+) -> Option<Arc<Hosted>> {
+    let shape = shape.or_else(|| crate::texevents::handle_shape(&r.key, first));
     let name = r.range.content.filter(|_| !r.range.cpu_read).map(|c| Name { path: c.path, index: c.index, first });
     let found = match (&shape, name) {
         (Some(_), Some(name)) => store.find(name, &r.key, r.range.texinfo),
         _ => None,
     };
+    let mut early = None;
     let (hosted, found, found_hashes) = match found {
         Some((hosted, hashes)) => (Some(hosted), true, hashes),
         None => {
@@ -795,7 +877,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
             // A drop has no reads to overlap. Queue only its mandatory
             // confirmation at issue time so it never needs two queue slots.
             if new.0 < new.1 && let Some(ref hosted) = h {
-                made_ahead(hosted);
+                early = Some(hosted.clone());
             }
             (h, false, None)
         }
@@ -826,6 +908,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         found_hashes,
         hashes: Hashes::new(),
     });
+    early
 }
 
 /// The levels of `r`'s description.
@@ -856,11 +939,21 @@ pub fn hand_out(range: &Range) -> u64 {
         cpu_image: None,
         loaded: None,
     };
-    let mips = levels_of(&record);
-    with_mips(|m| {
-        open_change(&mut m.store, &mut record, range.first, (range.first, mips.max(range.first)));
-        insert(m, record)
-    })
+    let shape = crate::texevents::handle_shape(&record.key, range.first);
+    let mips = if range.first == 0 {
+        shape.as_deref().map_or_else(|| levels_of(&record), |s| s.layout().desc.mips)
+    } else {
+        levels_of(&record)
+    };
+    let (handle, early) = with_mips(|m| {
+        let early = open_change(&mut m.store, &mut record, range.first, (range.first, mips.max(range.first)), shape);
+        let handle = insert(m, record);
+        (handle, (handle != HANDLE).then_some(early).flatten())
+    });
+    if let Some(hosted) = early {
+        made_ahead(&hosted);
+    }
+    handle
 }
 
 /// `record` under a handle of its own: [`HANDLE`] (no record's) when every
@@ -1014,15 +1107,21 @@ fn record_pieces(c: &mut Change, new: (u32, u32), slices: u32, pieces: Vec<(u32,
 /// opened while an earlier one of the handle still waits for its reads: they
 /// complete in the order they were opened.
 pub fn set_levels(handle: u64, first: u32) {
-    with_mips(|m| {
+    let key = with_mips_read(|m| m.and_then(|m| mip_record_ref(m, handle).ok().map(|r| r.key)));
+    let shape = key.and_then(|k| crate::texevents::handle_shape(&k, first));
+    let early = with_mips(|m| {
         if let Err(kind) = mip_record(m, handle).map(|_| ()) {
-            return premise(kind, || format!("set_levels({handle:#x}, {first})"));
+            premise(kind, || format!("set_levels({handle:#x}, {first})"));
+            return None;
         }
-        let Ok(r) = record_in(&mut m.slots, handle) else { return };
+        let Ok(r) = record_in(&mut m.slots, handle) else { return None };
         add(if first < r.target { GROWN } else { SHRUNK }, 1);
         let new = level_delta(r, first);
-        open_change(&mut m.store, r, first, new);
+        open_change(&mut m.store, r, first, new, shape)
     });
+    if let Some(hosted) = early {
+        made_ahead(&hosted);
+    }
 }
 
 /// Whether the front end makes the storage reads of the handle's open
@@ -1057,7 +1156,7 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     add(READ_BYTES, len);
     // Made before the handles' lock is taken: other threads wait for that.
     let memory = Memory::for_read(len as usize);
-    with_mips(|m| {
+    let (change, check) = with_mips(|m| {
         let mut check = None;
         let change = match mip_record(m, handle) {
             Err(kind) => {
@@ -1108,14 +1207,25 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
                 }
             }
         };
-        let at = memory.at;
-        m.buffers.insert(
+        (change, check)
+    });
+    let at = memory.at;
+    let progress = Arc::new(Mutex::new(LandState {
+        handle,
+        landed: smallvec::SmallVec::new(),
+        covered: 0,
+        failed: false,
+        done: false,
+    }));
+    {
+        let mut buffers = BUFFERS_MAP.write().unwrap_or_else(|e| e.into_inner());
+        buffers.insert(
             at as usize,
-            Buffer { handle, change, offset, memory, landed: BTreeMap::new(), covered: 0, failed: false, check },
+            Buffer { handle, change, offset, memory, progress, check },
         );
-        BUFFERS.fetch_add(1, Relaxed);
-        at
-    })
+    }
+    BUFFERS.fetch_add(1, std::sync::atomic::Ordering::Release);
+    at
 }
 
 /// Every read of the handle's open change has been asked for
@@ -1136,9 +1246,10 @@ pub fn issued(handle: u64) {
     });
     if let Some(job) = pending {
         // An in-place drop is issued immediately, without a storage read
-        // to hide resource creation. Keep that work off the title thread.
+        // to hide resource creation. Keep that work off the title thread,
+        // using the priority lane so speculative Early jobs cannot starve it.
         if job.drop_only && texture_maker().is_some_and(|maker| {
-            maker.give(TextureJob::Confirm(job.clone())) == Given::Queued
+            maker.give_priority(TextureJob::Confirm(job.clone())) == Given::Queued
         }) {
             return;
         }
@@ -1220,10 +1331,11 @@ pub(crate) fn view_of(resource: &[u32; 14], desc: &[u32; 16], slot: u64, via_dev
     let handle = u64::from(desc[10]) | u64::from(desc[11]) << 32;
     add(if via_device { VIEWS_DEVICE } else { VIEWS }, 1);
     let first = crate::resource::first_mip(desc);
+    let desc_key = crate::resource::placed_desc_key(resource);
     with_mips_read(|m| match m.map_or(Err(UNKNOWN), |m| record_ref(m, handle)) {
         Err(kind) => premise(kind, || format!("a view of {handle:#x} at slot {slot:#x}")),
         Ok(r) => {
-            if crate::resource::placed_desc_key(resource) != r.key {
+            if desc_key != r.key {
                 let (texinfo, class) = (r.range.texinfo, r.range.class);
                 premise(OTHER_DESC, || {
                     format!(
@@ -1272,45 +1384,70 @@ pub fn destination(at: usize, len: usize) -> Destination {
         premise(OUTSIDE, || format!("a read names {at:#x}+{len:#x}: a handle, as its destination"));
         return Destination::Refused;
     }
-    if BUFFERS.load(Relaxed) == 0 {
+    if BUFFERS.load(std::sync::atomic::Ordering::Acquire) == 0 {
         return Destination::Title;
     }
     let end = at.saturating_add(len);
-    let found = with_mips_read(|m| {
-        let Some(m) = m else {
-            return Some(Destination::Title);
-        };
-        let before = m.buffers.range(..=at).next_back().filter(|&(&a, b)| a + b.memory.len > at);
-        let after = m.buffers.range(at..end).next().filter(|&(&a, _)| a > at);
-        match (before, after) {
-            (Some((&a, b)), None) if end <= a + b.memory.len => {
-                Some(Destination::Buffer(Hold { memory: b.memory.clone(), from: at - a, len }))
-            }
-            (None, None) => Some(Destination::Title),
-            _ => None,
+    let found = {
+        let buffers = BUFFERS_MAP.read().unwrap_or_else(|e| e.into_inner());
+        if let Some((&a, b)) = buffers.range(..=at).next_back().filter(|&(&a, b)| a + b.memory.len > at) {
+            // Live read buffers are disjoint allocations, so a match in `before`
+            // cannot overlap a distinct buffer in `at..end`.
+            (end <= a + b.memory.len).then(|| {
+                Destination::Buffer(Hold {
+                    memory: b.memory.clone(),
+                    progress: b.progress.clone(),
+                    from: at - a,
+                    len,
+                })
+            })
+        } else if buffers.range(at..end).next().is_some() {
+            None
+        } else {
+            Some(Destination::Title)
         }
-    });
+    };
     found.unwrap_or_else(|| {
         premise(OUTSIDE, || format!("a read into {at:#x}+{len:#x} runs past a mip handle's buffer"));
         Destination::Refused
     })
 }
 
-/// Adds `[from, to)` to `landed` (a buffer's pieces landed: disjoint ranges,
-/// start to end), joined with those it meets or touches: the bytes it adds
-/// to those covered, and whether it meets bytes already landed.
-fn cover(landed: &mut BTreeMap<usize, usize>, from: usize, to: usize) -> (usize, bool) {
-    let joined: smallvec::SmallVec<[(usize, usize); 4]> =
-        landed.range(..=to).rev().take_while(|&(_, &end)| end >= from).map(|(&s, &e)| (s, e)).collect();
-    let (mut start, mut end, mut before, mut twice) = (from, to, 0, false);
-    for (s, e) in joined {
-        landed.remove(&s);
+/// Adds `[from, to)` to `landed` (sorted disjoint `(start, end)` intervals),
+/// joining any that meet or touch: returns the newly covered bytes and whether
+/// `[from, to)` overlapped bytes already landed.
+fn cover_small(landed: &mut smallvec::SmallVec<[(usize, usize); 4]>, from: usize, to: usize) -> (usize, bool) {
+    let mut start = from;
+    let mut end = to;
+    let mut before = 0usize;
+    let mut twice = false;
+    let mut first_overlap = landed.len();
+    let mut last_overlap = 0usize;
+    for (i, &(s, e)) in landed.iter().enumerate() {
+        if e < from {
+            continue;
+        }
+        if s > to {
+            break;
+        }
+        if first_overlap == landed.len() {
+            first_overlap = i;
+        }
+        last_overlap = i + 1;
         twice |= s < to && e > from;
         before += e - s;
         start = start.min(s);
         end = end.max(e);
     }
-    landed.insert(start, end);
+    if first_overlap < last_overlap {
+        landed[first_overlap] = (start, end);
+        if first_overlap + 1 < last_overlap {
+            landed.drain(first_overlap + 1..last_overlap);
+        }
+    } else {
+        let insert_at = landed.partition_point(|&(s, _)| s < from);
+        landed.insert(insert_at, (start, end));
+    }
     (end - start - before, twice)
 }
 
@@ -1333,39 +1470,45 @@ pub fn landed(into: Destination, ok: bool) {
     }
     type Image = Option<(Option<victory_formats::texture::Layout>, u32)>;
     let mut pending = None;
-    let complete = with_mips(|m| {
-        // The hold keeps the memory, so no other buffer starts at its
-        // address: the entry there, if any, is the hold's buffer. None: every
-        // byte of it had landed before, all this request's among them.
+    let (mut completed_buf, failed) = {
         let start = hold.memory.at as usize;
+        let size = hold.memory.len;
         let (from, len) = (hold.from, hold.len);
-        let Some(b) = m.buffers.get_mut(&start) else {
-            premise(OUTSIDE, || {
-                format!("a request of {len:#x} bytes at {from:#x} of a buffer at {start:#x} landed after all its bytes had")
-            });
-            return None;
+        let (handle, twice, finished, failed) = {
+            let mut state = hold.progress.lock().unwrap_or_else(|e| e.into_inner());
+            if state.done {
+                drop(state);
+                premise(OUTSIDE, || {
+                    format!("a request of {len:#x} bytes at {from:#x} of a buffer at {start:#x} landed after all its bytes had")
+                });
+                return;
+            }
+            let handle = state.handle;
+            if from + len > size {
+                // (Not by `destination`, which refuses it: its bytes are not
+                // counted.)
+                drop(state);
+                premise(OUTSIDE, || {
+                    format!("a request of {len:#x} bytes at {from:#x} of handle {handle:#x}'s buffer of {size:#x} runs past it")
+                });
+                return;
+            }
+            let twice = if state.landed.is_empty() && from == 0 && len == size {
+                state.covered = size;
+                false
+            } else {
+                let (added, twice) = cover_small(&mut state.landed, from, from + len);
+                state.covered += added;
+                twice
+            };
+            state.failed |= !ok;
+            let finished = state.covered >= size;
+            if finished {
+                state.done = true;
+            }
+            (handle, twice, finished, state.failed)
         };
-        let size = b.memory.len;
-        if from + len > size {
-            // (Not by `destination`, which refuses it: its bytes are not
-            // counted.)
-            let handle = b.handle;
-            premise(OUTSIDE, || {
-                format!("a request of {len:#x} bytes at {from:#x} of handle {handle:#x}'s buffer of {size:#x} runs past it")
-            });
-            return None;
-        }
-        let twice = if b.landed.is_empty() && from == 0 && len == size {
-            b.covered = size;
-            false
-        } else {
-            let (added, twice) = cover(&mut b.landed, from, from + len);
-            b.covered += added;
-            twice
-        };
-        b.failed |= !ok;
         if twice {
-            let handle = b.handle;
             premise(OUTSIDE, || {
                 format!(
                     "a request of {len:#x} bytes at {from:#x} of handle {handle:#x}'s buffer of {size:#x} brings bytes \
@@ -1373,40 +1516,72 @@ pub fn landed(into: Destination, ok: bool) {
                 )
             });
         }
-        if b.covered < size {
-            return None;
+        if !finished {
+            return;
         }
-        let mut b = m.buffers.remove(&start)?;
-        BUFFERS.fetch_sub(1, Relaxed);
-        let handle = b.handle;
-        if b.failed {
-            premise(UNLANDED, || format!("a read into handle {handle:#x}'s buffer failed: its levels are not uploaded"));
-        }
-        // A read for the check alone: compared whether the handle lives or
-        // not, with no change to wait for it.
-        if let Some(check) = b.check.take() {
-            if b.failed {
-                return None;
-            }
+        let removed = {
+            let mut buffers = BUFFERS_MAP.write().unwrap_or_else(|e| e.into_inner());
+            buffers.remove(&start)
+        };
+        let Some(b) = removed else { return };
+        BUFFERS.fetch_sub(1, std::sync::atomic::Ordering::Release);
+        (b, failed)
+    };
+    let handle = completed_buf.handle;
+    if failed {
+        premise(UNLANDED, || format!("a read into handle {handle:#x}'s buffer failed: its levels are not uploaded"));
+    }
+    let complete = if let Some(check) = completed_buf.check.take() {
+        // A read for the check alone: compared without touching `MIPS`.
+        if failed {
+            None
+        } else {
             let image = (check.shifted && check.first > 0).then(|| (shifted_layout(&check.key, check.first), check.first));
-            return Some((b, Work::Check(check, image)));
+            Some((completed_buf, Work::Check(check, image)))
         }
-        let Ok(r) = record_in(&mut m.slots, handle) else { return None };
-        let id = b.change?;
-        let cpu = r.range.cpu_read;
-        let origin = (r.range.kind, r.range.shifted);
-        let pos = r.changes.iter().position(|c| c.id == id)?;
-        let c = &r.changes[pos];
-        if let (Some(shape), Some(hosted), false) = (c.shape.clone(), c.hosted.clone(), b.failed) {
-            let image = (r.range.shifted && c.first > 0).then(|| (shifted_layout(&r.key, c.first), c.first));
-            let new = read_levels(r, c, &shape, b.offset, b.memory.len);
-            return Some((b, Work::Change { id, shape, hosted, new, cpu, image, origin }));
-        }
-        // (Nothing to detile: the change goes on without it.)
-        r.changes[pos].open -= 1;
-        pending = advance_ready(&mut m.store, handle, r);
+    } else if let Some(id) = completed_buf.change {
+        let offset = completed_buf.offset;
+        let mem_len = completed_buf.memory.len;
+        let work_meta = if !failed {
+            with_mips_read(|m| {
+                let r = record_ref(m?, handle).ok()?;
+                let c = r.changes.iter().find(|c| c.id == id)?;
+                let (Some(shape), Some(hosted)) = (c.shape.clone(), c.hosted.clone()) else {
+                    return None;
+                };
+                let shift_req = (r.range.shifted && c.first > 0).then_some((r.key, c.first));
+                let new = read_levels(r, c, &shape, offset, mem_len);
+                Some((shape, hosted, new, r.range.cpu_read, shift_req, (r.range.kind, r.range.shifted)))
+            })
+        } else {
+            None
+        };
+        let work_meta = match work_meta {
+            Some(meta) => Some(meta),
+            None => with_mips(|m| {
+                let Ok(r) = record_in(&mut m.slots, handle) else { return None };
+                let cpu = r.range.cpu_read;
+                let origin = (r.range.kind, r.range.shifted);
+                let pos = r.changes.iter().position(|c| c.id == id)?;
+                let c = &r.changes[pos];
+                if let (Some(shape), Some(hosted), false) = (c.shape.clone(), c.hosted.clone(), failed) {
+                    let shift_req = (r.range.shifted && c.first > 0).then_some((r.key, c.first));
+                    let new = read_levels(r, c, &shape, offset, mem_len);
+                    return Some((shape, hosted, new, cpu, shift_req, origin));
+                }
+                // (Nothing to detile: the change goes on without it.)
+                r.changes[pos].open -= 1;
+                pending = advance_ready(&mut m.store, handle, r);
+                None
+            }),
+        };
+        work_meta.map(|(shape, hosted, new, cpu, shift_req, origin)| {
+            let image = shift_req.map(|(key, first)| (shifted_layout(&key, first), first));
+            (completed_buf, Work::Change { id, shape, hosted, new, cpu, image, origin })
+        })
+    } else {
         None
-    });
+    };
     confirm_allocations(pending);
     let Some((b, work)) = complete else { return };
     let handle = b.handle;
@@ -1574,6 +1749,15 @@ impl WorkQueue<TextureJob> {
         }
         self.try_push(job).map_or_else(|(why, _)| why, |_| Given::Queued)
     }
+
+    fn give_priority(&self, job: TextureJob) -> Given {
+        #[cfg(test)]
+        if let TextureJob::Hold(release) = job {
+            *CREATION_HOLD.lock().unwrap_or_else(|e| e.into_inner()) = Some(release);
+            return Given::Queued;
+        }
+        self.try_push_priority(job).map_or_else(|(why, _)| why, |_| Given::Queued)
+    }
 }
 
 fn texture_maker() -> Option<&'static WorkQueue<TextureJob>> {
@@ -1667,6 +1851,8 @@ pub(crate) fn pool_workers(logical: usize) -> usize {
     if logical <= 16 { 2 } else { (logical / 6).clamp(3, 4) }
 }
 
+const PRIORITY_MOST: usize = 64;
+
 struct WorkQueue<T> {
     capacity: usize,
     state: Mutex<QueueState<T>>,
@@ -1674,7 +1860,9 @@ struct WorkQueue<T> {
 }
 
 struct QueueState<T> {
+    priority: VecDeque<(T, crate::list::DetileQueued)>,
     jobs: VecDeque<(T, crate::list::DetileQueued)>,
+    priority_streak: u8,
     closed: bool,
 }
 
@@ -1682,7 +1870,12 @@ impl<T> WorkQueue<T> {
     fn new(capacity: usize) -> Self {
         Self {
             capacity,
-            state: Mutex::new(QueueState { jobs: VecDeque::new(), closed: false }),
+            state: Mutex::new(QueueState {
+                priority: VecDeque::new(),
+                jobs: VecDeque::new(),
+                priority_streak: 0,
+                closed: false,
+            }),
             ready: Condvar::new(),
         }
     }
@@ -1703,11 +1896,34 @@ impl<T> WorkQueue<T> {
         Ok(())
     }
 
+    fn try_push_priority(&self, job: T) -> Result<(), (Given, T)> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return Err((Given::Stopped, job));
+        }
+        if state.priority.len() >= PRIORITY_MOST {
+            return Err((Given::Full, job));
+        }
+        state.priority.push_back((job, crate::list::DetileQueued::new()));
+        drop(state);
+        self.ready.notify_one();
+        Ok(())
+    }
+
     fn pop(&self) -> Option<T> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let mut state = self.ready.wait_while(state, |s| s.jobs.is_empty() && !s.closed)
+        let mut state = self
+            .ready
+            .wait_while(state, |s| s.priority.is_empty() && s.jobs.is_empty() && !s.closed)
             .unwrap_or_else(|e| e.into_inner());
-        state.jobs.pop_front().map(|(job, _)| job)
+        let next = if !state.priority.is_empty() && (state.jobs.is_empty() || state.priority_streak < 8) {
+            state.priority_streak += 1;
+            state.priority.pop_front()
+        } else {
+            state.priority_streak = 0;
+            state.jobs.pop_front().or_else(|| state.priority.pop_front())
+        };
+        next.map(|(job, _)| job)
     }
 
     fn close(&self) {
@@ -3512,12 +3728,23 @@ impl<T, U> Readback<T, U> {
         Ok(self)
     }
 
-    fn submitted(&mut self, shown: &Arc<T>) {
-        match self {
-            Self::Unavailable => {}
-            Self::Upload(_, partial) => *self = Self::Card(shown.clone(), partial.take()),
-            Self::Card(source, _) => *source = shown.clone(),
+    fn take_submitted(&mut self, shown: &Arc<T>) -> Option<Self> {
+        match std::mem::replace(self, Self::Unavailable) {
+            Self::Unavailable => None,
+            Self::Upload(upload, partial) => {
+                *self = Self::Card(shown.clone(), partial);
+                Some(Self::Upload(upload, None))
+            }
+            Self::Card(old, partial) => {
+                *self = Self::Card(shown.clone(), partial);
+                Some(Self::Card(old, None))
+            }
         }
+    }
+
+    #[cfg(test)]
+    fn submitted(&mut self, shown: &Arc<T>) {
+        drop(self.take_submitted(shown));
     }
 
     fn on_card(&self, shown: &Arc<T>) -> bool {
@@ -3819,6 +4046,9 @@ fn remove_pending(hosted: &Arc<Hosted>, landing: &Arc<Landing>) -> Option<Arc<Lo
 pub(crate) fn needed(hosted: &Arc<Hosted>) {
     let job = PENDING_LOADED.lock().unwrap_or_else(|e| e.into_inner()).get(&(Arc::as_ptr(hosted) as usize)).cloned();
     let Some(job) = job else { return };
+    if job.landing.needed.load(Relaxed) {
+        return;
+    }
     let mut jobs = NEEDED.lock().unwrap_or_else(|e| e.into_inner());
     if !job.landing.needed.swap(true, Relaxed) {
         jobs.push(job);
@@ -4180,26 +4410,34 @@ thread_local! {
 }
 
 /// Only under MIPS.write(), including before any CPU read of a loaded
-/// level. Detach the submitted prefix before dropping any D3D resources.
-fn drain_sent(m: &mut Mips) {
+/// level. Returns retired upload/card resources so callers drop D3D12 COM
+/// handles outside `MIPS.write()`.
+fn drain_sent(m: &mut Mips) -> Vec<Readback<Hosted, Unsent>> {
     let end = SENT.load(Acquire);
     let start = APPLIED.load(Relaxed);
     if start == end {
-        return;
+        return Vec::new();
     }
     let ready = {
         let mut q = OPS.lock().unwrap_or_else(|e| e.into_inner());
         let n = q.loaded.partition_point(|&(serial, ..)| serial <= end);
-        q.loaded.drain(..n).collect::<Vec<_>>()
+        if n == 0 {
+            Vec::new()
+        } else {
+            q.loaded.drain(..n).collect::<Vec<_>>()
+        }
     };
+    let mut retired = Vec::with_capacity(ready.len());
     for (_, handle, hosted) in ready {
         if let Ok(r) = record(m, handle)
             && let Some(l) = r.loaded.as_mut()
+            && let Some(old) = l.readback.take_submitted(&hosted)
         {
-            l.readback.submitted(&hosted);
+            retired.push(old);
         }
     }
     APPLIED.store(end, Relaxed);
+    retired
 }
 
 fn try_drain_sent() -> bool {
@@ -4208,7 +4446,9 @@ fn try_drain_sent() -> bool {
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => return false,
     };
-    drain_sent(guard.get_or_insert_with(Mips::default));
+    let retired = drain_sent(guard.get_or_insert_with(Mips::default));
+    drop(guard);
+    drop(retired);
     true
 }
 
@@ -4220,10 +4460,10 @@ pub(crate) fn sent(handles: &[u64]) {
         return;
     }
     let end = TAKEN.load(Relaxed);
-    if SENT.load(Relaxed) == end {
+    if SENT.load(Relaxed) >= end {
         return;
     }
-    SENT.store(end, Release);
+    SENT.fetch_max(end, Release);
     if try_drain_sent() {
         return;
     }
@@ -4523,7 +4763,7 @@ unsafe fn tight_upload_avx2(
     rows: u32,
     row_bytes: u32,
 ) -> Vec<u8> {
-    use std::arch::x86_64::{_mm_mfence, _mm256_storeu_si256, _mm256_stream_load_si256};
+    use std::arch::x86_64::{_mm_lfence, _mm_mfence, _mm256_storeu_si256, _mm256_stream_load_si256};
 
     let (rows, row_bytes) = (rows as usize, row_bytes as usize);
     let capacity = parts
@@ -4532,7 +4772,8 @@ unsafe fn tight_upload_avx2(
         .sum();
     let mut out = Vec::with_capacity(capacity);
 
-    // SAFETY: MFENCE drains pending write-combined stores before MOVNTDQA reads.
+    // SAFETY: MFENCE drains pending write-combined stores before MOVNTDQA reads;
+    // LFENCE orders the weakly-ordered MOVNTDQA loads before returning/unmapping `base`.
     // Each aligned 32-byte vector stays within its row; scalar copy handles the tail.
     unsafe {
         _mm_mfence();
@@ -4552,7 +4793,7 @@ unsafe fn tight_upload_avx2(
                 out.set_len(out.len() + row_bytes);
             }
         }
-        _mm_mfence();
+        _mm_lfence();
     }
     out
 }
@@ -4861,9 +5102,10 @@ pub(crate) fn line(frames: f64) {
         let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);
         let mb = |i: usize| c[i] / 1e6;
         if c.iter().any(|&n| n > 0.0) {
-            let (live, buffers) = with_mips_read(|m| {
-                m.map_or((0, 0), |m| (m.slots.iter().filter(|s| s.record.is_some()).count(), m.buffers.len()))
+            let live = with_mips_read(|m| {
+                m.map_or(0, |m| m.slots.iter().filter(|s| s.record.is_some()).count())
             });
+            let buffers = BUFFERS.load(Relaxed);
             tracing::debug!(
                 "mip handles per frame: handed out {:.2} whole, {:.2} in place; level sets grown {:.2}, shrunk {:.2}; \
                  released {:.2}; reads into transient buffers {:.2}, {:.2} MB; detiled {:.2} MB (reads with no upload \

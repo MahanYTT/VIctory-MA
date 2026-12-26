@@ -95,11 +95,20 @@ struct Blocks {
     completed: Condvar,
 }
 
-#[derive(Default)]
 struct BlockState {
     in_flight: u32,
     waiters: u32,
-    spare: Option<Vec<f32>>,
+    spare: Vec<Vec<f32>>,
+}
+
+impl Default for BlockState {
+    fn default() -> Self {
+        Self {
+            in_flight: 0,
+            waiters: 0,
+            spare: Vec::with_capacity(MAX_IN_FLIGHT as usize),
+        }
+    }
 }
 
 impl Blocks {
@@ -116,7 +125,7 @@ impl Blocks {
         }
         let late = state.in_flight != 0;
         state.in_flight += 1;
-        let input = copy.then(|| state.spare.take().unwrap_or_default());
+        let input = copy.then(|| state.spare.pop().unwrap_or_else(|| Vec::with_capacity(conv::BLOCK)));
         drop(state);
         if full && FULL.fetch_add(1, Ordering::Relaxed) == 0 {
             tracing::warn!(
@@ -136,8 +145,10 @@ impl Blocks {
     /// free the condition variable before this worker has finished using it.
     fn complete(&self, input: Option<Vec<f32>>) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.spare.is_none() {
-            state.spare = input;
+        if let Some(buf) = input
+            && state.spare.len() < MAX_IN_FLIGHT as usize
+        {
+            state.spare.push(buf);
         }
         state.in_flight -= 1;
         if state.waiters != 0 {
@@ -541,6 +552,89 @@ pub mod conv {
         }
 
         #[target_feature(enable = "avx2,fma")]
+        unsafe fn fft_tail_avx2<const INVERSE: bool>(
+            re: &mut [f32; N],
+            im: &mut [f32; N],
+            plan: &FftPlan,
+            tw_re: &[f32],
+            tw_im: &[f32],
+        ) {
+            // Stage 2 (4-wide butterfly): vectorized SSE/FMA over 8-float chunks
+            // instead of scalar slice-clamped `fft_butterfly_block`.
+            // SAFETY: `tw_re`/`tw_im` have length `N - 1 = 2047 >= 7`, so loading
+            // 4 floats at offset 3 is in-bounds and caller enabled `avx2,fma`.
+            let (wr, wi) = unsafe {
+                (
+                    _mm_loadu_ps(tw_re.as_ptr().add(3)),
+                    _mm_loadu_ps(tw_im.as_ptr().add(3)),
+                )
+            };
+            for base in (0..N).step_by(8) {
+                // SAFETY: `N = 2048` is a multiple of 8; `base + 4 + 4 <= N`.
+                unsafe {
+                    let ar = _mm_loadu_ps(re.as_ptr().add(base));
+                    let ai = _mm_loadu_ps(im.as_ptr().add(base));
+                    let br = _mm_loadu_ps(re.as_ptr().add(base + 4));
+                    let bi = _mm_loadu_ps(im.as_ptr().add(base + 4));
+                    let tr = _mm_fmsub_ps(br, wr, _mm_mul_ps(bi, wi));
+                    let ti = _mm_fmadd_ps(br, wi, _mm_mul_ps(bi, wr));
+                    _mm_storeu_ps(re.as_mut_ptr().add(base), _mm_add_ps(ar, tr));
+                    _mm_storeu_ps(im.as_mut_ptr().add(base), _mm_add_ps(ai, ti));
+                    _mm_storeu_ps(re.as_mut_ptr().add(base + 4), _mm_sub_ps(ar, tr));
+                    _mm_storeu_ps(im.as_mut_ptr().add(base + 4), _mm_sub_ps(ai, ti));
+                }
+            }
+            // Stages 3..11 (8 radix-2 stages) run as 4 fused AVX2+FMA radix-4 passes,
+            // halving full-array memory passes compared to radix-2.
+            let twiddles = if INVERSE { &plan.r4_inv } else { &plan.r4_fwd };
+            for tw in twiddles {
+                // SAFETY: caller enabled `avx2,fma`.
+                unsafe { radix4_stage_avx2::<INVERSE>(re, im, tw) };
+            }
+        }
+
+        #[target_feature(enable = "avx2,fma")]
+        pub(super) unsafe fn fft_forward_from_real(
+            input: &[f32; BLOCK],
+            out_re: &mut [f32; N],
+            out_im: &mut [f32; N],
+            plan: &FftPlan,
+        ) {
+            for i in (0..N).step_by(4) {
+                let j = plan.bit_rev[i] as usize;
+                let (a, b) = (input[j], input[j + BLOCK / 2]);
+                out_re[i..i + 4].copy_from_slice(&[a + b, a, a - b, a]);
+                out_im[i..i + 4].copy_from_slice(&[0.0, -b, 0.0, b]);
+            }
+            // SAFETY: caller enabled `avx2,fma`.
+            unsafe { fft_tail_avx2::<false>(out_re, out_im, plan, &plan.fwd_re, &plan.fwd_im) };
+        }
+
+        #[target_feature(enable = "avx2,fma")]
+        pub(super) unsafe fn fft_inverse_out_of_place(
+            src_re: &[f32; N],
+            src_im: &[f32; N],
+            out_re: &mut [f32; N],
+            out_im: &mut [f32; N],
+            plan: &FftPlan,
+        ) {
+            for i in (0..N).step_by(4) {
+                let a = plan.bit_rev[i] as usize;
+                let b = a + BLOCK;
+                let c = a + BLOCK / 2;
+                let d = c + BLOCK;
+                let (r0, r1) = (src_re[a] + src_re[b], src_re[a] - src_re[b]);
+                let (i0, i1) = (src_im[a] + src_im[b], src_im[a] - src_im[b]);
+                let (r2, r3) = (src_re[c] + src_re[d], src_re[c] - src_re[d]);
+                let (i2, i3) = (src_im[c] + src_im[d], src_im[c] - src_im[d]);
+                out_re[i..i + 4].copy_from_slice(&[r0 + r2, r1 - i3, r0 - r2, r1 + i3]);
+                out_im[i..i + 4].copy_from_slice(&[i0 + i2, i1 + r3, i0 - i2, i1 - r3]);
+            }
+            // SAFETY: caller enabled `avx2,fma`.
+            unsafe { fft_tail_avx2::<true>(out_re, out_im, plan, &plan.inv_re, &plan.inv_im) };
+        }
+
+        #[target_feature(enable = "avx2,fma")]
         pub(super) unsafe fn fft_stages(
             re: &mut [f32; N],
             im: &mut [f32; N],
@@ -565,6 +659,8 @@ pub mod conv {
                     re[i..i + 4].copy_from_slice(&[r0 + r2, r1 - i3, r0 - r2, r1 + i3]);
                     im[i..i + 4].copy_from_slice(&[i0 + i2, i1 + r3, i0 - i2, i1 - r3]);
                 }
+                // SAFETY: caller enabled `avx2,fma`.
+                unsafe { fft_tail_avx2::<true>(re, im, plan, tw_re, tw_im) };
             } else {
                 // Real, zero-padded forward input: each group is [a, 0, b, 0].
                 let input: [f32; BLOCK] = re[..BLOCK].try_into().unwrap();
@@ -574,66 +670,65 @@ pub mod conv {
                     re[i..i + 4].copy_from_slice(&[a + b, a, a - b, a]);
                     im[i..i + 4].copy_from_slice(&[0.0, -b, 0.0, b]);
                 }
-            }
-            for (r, i) in re.chunks_exact_mut(8).zip(im.chunks_exact_mut(8)) {
-                let (ar, br) = r.split_at_mut(4);
-                let (ai, bi) = i.split_at_mut(4);
-                fft_butterfly_block(ar, ai, br, bi, &tw_re[3..7], &tw_im[3..7]);
-            }
-            // Stages 3..11 (8 radix-2 stages) run as 4 fused AVX2+FMA radix-4 passes,
-            // halving full-array memory passes compared to radix-2.
-            if inverse {
-                for tw in &plan.r4_inv {
-                    // SAFETY: caller enabled `avx2,fma`.
-                    unsafe { radix4_stage_avx2::<true>(re, im, tw) };
-                }
-            } else {
-                for tw in &plan.r4_fwd {
-                    // SAFETY: caller enabled `avx2,fma`.
-                    unsafe { radix4_stage_avx2::<false>(re, im, tw) };
-                }
-            }
-        }
-
-        #[target_feature(enable = "avx2,fma")]
-        fn group<const P: usize>(
-            re: &mut [f32; N],
-            im: &mut [f32; N],
-            pairs: [(&Spectrum, &Spectrum); P],
-        ) {
-            for b in (0..BLOCK).step_by(8) {
-                // SAFETY: each spectrum and accumulator holds at least BLOCK
-                // floats per plane. BLOCK is a multiple of eight.
-                unsafe {
-                    let mut ar = _mm256_loadu_ps(re.as_ptr().add(b));
-                    let mut ai = _mm256_loadu_ps(im.as_ptr().add(b));
-                    for &(x, h) in &pairs {
-                        let xr = _mm256_loadu_ps(x.re.as_ptr().add(b));
-                        let xi = _mm256_loadu_ps(x.im.as_ptr().add(b));
-                        let hr = _mm256_loadu_ps(h.re.as_ptr().add(b));
-                        let hi = _mm256_loadu_ps(h.im.as_ptr().add(b));
-                        ar = _mm256_fmadd_ps(xr, hr, ar);
-                        ar = _mm256_fnmadd_ps(xi, hi, ar);
-                        ai = _mm256_fmadd_ps(xr, hi, ai);
-                        ai = _mm256_fmadd_ps(xi, hr, ai);
-                    }
-                    _mm256_storeu_ps(re.as_mut_ptr().add(b), ar);
-                    _mm256_storeu_ps(im.as_mut_ptr().add(b), ai);
-                }
+                // SAFETY: caller enabled `avx2,fma`.
+                unsafe { fft_tail_avx2::<false>(re, im, plan, tw_re, tw_im) };
             }
         }
 
         #[target_feature(enable = "avx2,fma")]
         pub(super) unsafe fn accumulate(c: &mut Convolver) {
-            // Walk four contiguous streams together, keeping both sums in
-            // registers. Do not stride across the entire ring for each bin.
-            let (groups, tail) = c.active.as_chunks::<4>();
-            for group_indices in groups {
-                let pairs = group_indices.map(|(r, p)| (&c.ring[r], &c.ir[p]));
-                group(&mut c.fft_re, &mut c.fft_im, pairs);
+            let Some((&(r0, p0), rest)) = c.active.split_first() else {
+                return;
+            };
+            // Partition-outer traversal streams each 8 KiB `Spectrum` sequentially
+            // (unit 64B stride, ~100% HW prefetcher hit rate) into the L1D-resident
+            // 8 KiB `fft_re`/`fft_im` accumulator, eliminating 8 KiB power-of-two
+            // L1D set-conflict thrashing on 32-64 partition reverbs while keeping
+            // bitwise-identical left-fold summation order.
+            for g in (0..GROUPS).step_by(2) {
+                // SAFETY: `Bin8` is `#[repr(C, align(64))]`, `GROUPS` is even (128),
+                // and `GROUPS * 8 == BLOCK`.
+                unsafe {
+                    for k in [g, g + 1] {
+                        let x0 = &c.ring[r0].bins[k];
+                        let h0 = &c.ir[p0].bins[k];
+                        let x0r = _mm256_load_ps(x0.re.as_ptr());
+                        let x0i = _mm256_load_ps(x0.im.as_ptr());
+                        let h0r = _mm256_load_ps(h0.re.as_ptr());
+                        let h0i = _mm256_load_ps(h0.im.as_ptr());
+                        let ar = _mm256_fmsub_ps(x0r, h0r, _mm256_mul_ps(x0i, h0i));
+                        let ai = _mm256_fmadd_ps(x0r, h0i, _mm256_mul_ps(x0i, h0r));
+                        _mm256_storeu_ps(c.fft_re.as_mut_ptr().add(k * 8), ar);
+                        _mm256_storeu_ps(c.fft_im.as_mut_ptr().add(k * 8), ai);
+                    }
+                }
             }
-            for &(r, p) in tail {
-                group(&mut c.fft_re, &mut c.fft_im, [(&c.ring[r], &c.ir[p])]);
+            for &(r, p) in rest {
+                let xr_part = &c.ring[r];
+                let hr_part = &c.ir[p];
+                for g in (0..GROUPS).step_by(2) {
+                    // SAFETY: same layout and bounds as above; unrolling by 2 hides FMA latency.
+                    unsafe {
+                        for k in [g, g + 1] {
+                            let x = &xr_part.bins[k];
+                            let h = &hr_part.bins[k];
+                            let re_ptr = c.fft_re.as_mut_ptr().add(k * 8);
+                            let im_ptr = c.fft_im.as_mut_ptr().add(k * 8);
+                            let mut ar = _mm256_loadu_ps(re_ptr);
+                            let mut ai = _mm256_loadu_ps(im_ptr);
+                            let xr = _mm256_load_ps(x.re.as_ptr());
+                            let xi = _mm256_load_ps(x.im.as_ptr());
+                            let hr = _mm256_load_ps(h.re.as_ptr());
+                            let hi = _mm256_load_ps(h.im.as_ptr());
+                            ar = _mm256_fmadd_ps(xr, hr, ar);
+                            ar = _mm256_fnmadd_ps(xi, hi, ar);
+                            ai = _mm256_fmadd_ps(xr, hi, ai);
+                            ai = _mm256_fmadd_ps(xi, hr, ai);
+                            _mm256_storeu_ps(re_ptr, ar);
+                            _mm256_storeu_ps(im_ptr, ai);
+                        }
+                    }
+                }
             }
         }
 
@@ -658,30 +753,42 @@ pub mod conv {
         }
     }
 
+    /// One 64-byte cache line holding 8 interleaved complex bins: eliminates
+    /// 4K-aliasing between `re`/`im` and aligns every AVX2 load on 64 bytes.
+    #[derive(Clone, Copy)]
+    #[repr(C, align(64))]
+    struct Bin8 {
+        re: [f32; 8],
+        im: [f32; 8],
+    }
+
+    const GROUPS: usize = BLOCK / 8;
+    const _: () = assert!(size_of::<Bin8>() == 64 && GROUPS * 8 == BLOCK);
+
     #[derive(Clone)]
-    #[repr(align(32))]
+    #[repr(align(64))]
     struct Spectrum {
-        re: [f32; BLOCK],
-        im: [f32; BLOCK],
-        nonzero: bool,
+        bins: [Bin8; GROUPS],
     }
 
     impl Spectrum {
         const ZERO: Self = Self {
-            re: [0.0; BLOCK],
-            im: [0.0; BLOCK],
-            nonzero: false,
+            bins: [Bin8 { re: [0.0; 8], im: [0.0; 8] }; GROUPS],
         };
     }
 
     pub struct Convolver {
         ir: Vec<Spectrum>,
+        ir_nonzero: Vec<bool>,
         ring: Vec<Spectrum>,
+        ring_nonzero: Vec<bool>,
         ring_head: usize,
         active: Vec<(usize, usize)>,
         kernels: DspKernels,
         fft_re: Box<[f32; N]>,
         fft_im: Box<[f32; N]>,
+        scratch_re: Box<[f32; N]>,
+        scratch_im: Box<[f32; N]>,
     }
 
     impl Convolver {
@@ -695,21 +802,30 @@ pub mod conv {
                 return None;
             }
             let mut ir = vec![Spectrum::ZERO; num_partitions];
-            for (part, src) in ir.iter_mut().zip(ir_slice.chunks_exact(N)) {
+            let mut ir_nonzero = vec![false; num_partitions];
+            for ((part, nz), src) in ir
+                .iter_mut()
+                .zip(&mut ir_nonzero)
+                .zip(ir_slice.chunks_exact(N))
+            {
                 for (b, bin) in src.chunks_exact(2).enumerate() {
-                    part.re[b] = bin[0];
-                    part.im[b] = bin[1];
-                    part.nonzero |= bin[0] != 0.0 || bin[1] != 0.0;
+                    part.bins[b >> 3].re[b & 7] = bin[0];
+                    part.bins[b >> 3].im[b & 7] = bin[1];
+                    *nz |= bin[0] != 0.0 || bin[1] != 0.0;
                 }
             }
             Some(Self {
                 ir,
+                ir_nonzero,
                 ring: vec![Spectrum::ZERO; num_partitions],
+                ring_nonzero: vec![false; num_partitions],
                 ring_head: 0,
                 active: Vec::with_capacity(num_partitions),
                 kernels: DspKernels::configured(),
                 fft_re: Box::new([0.0; N]),
                 fft_im: Box::new([0.0; N]),
+                scratch_re: Box::new([0.0; N]),
+                scratch_im: Box::new([0.0; N]),
             })
         }
 
@@ -719,11 +835,17 @@ pub mod conv {
                 // SAFETY: DspKernels::select checked both CPU features.
                 return unsafe { simd::accumulate(self) };
             }
+            self.fft_re[..BLOCK].fill(0.0);
+            self.fft_im[..BLOCK].fill(0.0);
             for &(r, p) in &self.active {
                 let (x, h) = (&self.ring[r], &self.ir[p]);
-                for b in 0..BLOCK {
-                    self.fft_re[b] += x.re[b] * h.re[b] - x.im[b] * h.im[b];
-                    self.fft_im[b] += x.re[b] * h.im[b] + x.im[b] * h.re[b];
+                for g in 0..GROUPS {
+                    let base = g * 8;
+                    let (xb, hb) = (&x.bins[g], &h.bins[g]);
+                    for k in 0..8 {
+                        self.fft_re[base + k] += xb.re[k] * hb.re[k] - xb.im[k] * hb.im[k];
+                        self.fft_im[base + k] += xb.re[k] * hb.im[k] + xb.im[k] * hb.re[k];
+                    }
                 }
             }
         }
@@ -732,22 +854,54 @@ pub mod conv {
             // A single NaN or infinity would contaminate every bin and stay
             // in the ring for the entire response (upstream #5132).
             let mut nonzero = false;
-            for (dst, &sample) in self.fft_re[..BLOCK].iter_mut().zip(input) {
+            #[cfg(target_arch = "x86_64")]
+            let use_avx2 = self.kernels.avx2_fma;
+            #[cfg(not(target_arch = "x86_64"))]
+            let use_avx2 = false;
+            let sanitize_dst = if use_avx2 {
+                &mut self.scratch_re[..BLOCK]
+            } else {
+                &mut self.fft_re[..BLOCK]
+            };
+            for (dst, &sample) in sanitize_dst.iter_mut().zip(input) {
                 *dst = if sample.is_finite() { sample } else { 0.0 };
                 nonzero |= *dst != 0.0;
             }
             let head = self.ring_head;
-            let slot = &mut self.ring[head];
-            slot.nonzero = nonzero;
+            let was_nonzero = self.ring_nonzero[head];
+            self.ring_nonzero[head] = nonzero;
             if nonzero {
-                self.fft_re[BLOCK..].fill(0.0);
-                self.fft_im.fill(0.0);
-                fft(&mut self.fft_re, &mut self.fft_im, false, self.kernels);
-                slot.re.copy_from_slice(&self.fft_re[..BLOCK]);
-                slot.im.copy_from_slice(&self.fft_im[..BLOCK]);
-            } else {
-                slot.re.fill(0.0);
-                slot.im.fill(0.0);
+                #[cfg(target_arch = "x86_64")]
+                if use_avx2 {
+                    let clean: &[f32; BLOCK] = self.scratch_re[..BLOCK].try_into().unwrap();
+                    // SAFETY: `DspKernels::select` checked both AVX2 and FMA.
+                    unsafe {
+                        simd::fft_forward_from_real(
+                            clean,
+                            &mut self.fft_re,
+                            &mut self.fft_im,
+                            fft_plan(),
+                        );
+                    }
+                } else {
+                    self.fft_re[BLOCK..].fill(0.0);
+                    self.fft_im.fill(0.0);
+                    fft(&mut self.fft_re, &mut self.fft_im, false, self.kernels);
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    self.fft_re[BLOCK..].fill(0.0);
+                    self.fft_im.fill(0.0);
+                    fft(&mut self.fft_re, &mut self.fft_im, false, self.kernels);
+                }
+                let slot = &mut self.ring[head];
+                for g in 0..GROUPS {
+                    let base = g * 8;
+                    slot.bins[g].re.copy_from_slice(&self.fft_re[base..base + 8]);
+                    slot.bins[g].im.copy_from_slice(&self.fft_im[base..base + 8]);
+                }
+            } else if was_nonzero {
+                self.ring[head] = Spectrum::ZERO;
             }
 
             // Even a silent block advances the ring. Older spectra may
@@ -755,7 +909,7 @@ pub mod conv {
             self.active.clear();
             let history = (0..=head).rev().chain((head + 1..self.ring.len()).rev());
             for (p, r) in history.enumerate() {
-                if self.ir[p].nonzero && self.ring[r].nonzero {
+                if self.ir_nonzero[p] && self.ring_nonzero[r] {
                     self.active.push((r, p));
                 }
             }
@@ -768,8 +922,6 @@ pub mod conv {
                 output[..BLOCK].fill(0.0);
                 return;
             }
-            self.fft_re[..BLOCK].fill(0.0);
-            self.fft_im[..BLOCK].fill(0.0);
             self.accumulate();
 
             self.fft_re[BLOCK] = 0.0;
@@ -779,15 +931,24 @@ pub mod conv {
                 self.fft_im[N - b] = -self.fft_im[b];
             }
 
-            fft(&mut self.fft_re, &mut self.fft_im, true, self.kernels);
-
             let gain_start = gains[0];
             let gain_step = (gains[1] - gains[0]) / (BLOCK as f32);
             #[cfg(target_arch = "x86_64")]
-            if self.kernels.avx2_fma {
-                // SAFETY: DspKernels::select checked both CPU features.
-                return unsafe { simd::ramp(&self.fft_re, output, gain_start, gain_step) };
+            if use_avx2 {
+                // SAFETY: `DspKernels::select` checked both AVX2 and FMA.
+                unsafe {
+                    simd::fft_inverse_out_of_place(
+                        &self.fft_re,
+                        &self.fft_im,
+                        &mut self.scratch_re,
+                        &mut self.scratch_im,
+                        fft_plan(),
+                    );
+                    simd::ramp(&self.scratch_re, output, gain_start, gain_step);
+                }
+                return;
             }
+            fft(&mut self.fft_re, &mut self.fft_im, true, self.kernels);
             for (i, (dst, &re)) in output[..BLOCK]
                 .iter_mut()
                 .zip(&self.fft_re[BLOCK..N])
@@ -834,7 +995,11 @@ pub mod conv {
                     assert!(output[..BLOCK].iter().all(|&v| v == 0.0));
                 }
             }
-            assert!(c.ring[0].re.iter().chain(&c.ring[0].im).all(|&v| v == 0.0));
+            assert!(c.ring[0]
+                .bins
+                .iter()
+                .flat_map(|b| b.re.iter().chain(&b.im))
+                .all(|&v| v == 0.0));
         }
     }
 

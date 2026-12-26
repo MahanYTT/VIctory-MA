@@ -184,11 +184,29 @@ uint raw_u(Raw r, uint off)
     return b.Load((min(a < r.shift ? off : a, MAX_BYTE) >> 2u) << 2u);
 }
 float raw_f(Raw r, uint off) { return asfloat(raw_u(r, off)); }
+uint4 raw_u4(Raw r, uint off)
+{
+    uint a = off + r.shift;
+    ByteAddressBuffer b = ResourceDescriptorHeap[r.slot];
+    if (a >= r.shift && a <= (MAX_BYTE - 12u))
+        return b.Load4(a & ~3u);
+    return uint4(raw_u(r, off), raw_u(r, off + 4u), raw_u(r, off + 8u), raw_u(r, off + 12u));
+}
+float4 raw_f4(Raw r, uint off) { return asfloat(raw_u4(r, off)); }
+float4 cbv_f4(Cbv c, uint off)
+{
+    uint a = c.base + off;
+    ByteAddressBuffer b = ResourceDescriptorHeap[c.slot];
+    if (a >= c.base && a <= (MAX_BYTE - 12u))
+        return asfloat(b.Load4(a & ~3u));
+    return float4(cbv_f(c, off), cbv_f(c, off + 4u), cbv_f(c, off + 8u), cbv_f(c, off + 12u));
+}
 
 uint heap_index(uint w) { return min((w << 5u) >> 5u, TITLE_LIMIT); }   // s_load_dwordx8 s[6:7] + (w << 5)
 
 // ---- the console's arithmetic ----
 float lmul(float a, float b) { P float r = a * b; return (a == 0.0f || b == 0.0f) ? 0.0f : r; }   // v_mul_legacy_f32
+float pow_m15(float q) { P float r = rsqrt(q); return lmul(lmul(r, r), r); }
 float fmin_c(float a, float b) { uint o = asuint(a) | asuint(b); P float r = min(a, b); return (o & 0x7fffffffu) == 0u ? asfloat(o) : r; }
 float fmax_c(float a, float b) { uint o = asuint(a) | asuint(b); P float r = max(a, b); return (o & 0x7fffffffu) == 0u ? asfloat(asuint(a) & asuint(b)) : r; }
 float med3(float a, float b, float c) { P float lo = min(a, b); P float r = isnan(a) ? min(lo, c) : max(lo, min(max(a, b), c)); return r; }
@@ -296,7 +314,16 @@ static uint sB_200;
 static uint sB_220;
 static uint sB_240;
 static uint sB_260;
-void views_init()
+void views_init_entry()
+{
+    cB_2c0 = cbv(tbl_b(0x2c0u));
+    sB_100 = min(tbl_b(0x100u), NULL_SLOT);
+    sB_160 = min(tbl_b(0x160u), NULL_SLOT);
+    sB_1c0 = min(tbl_b(0x1c0u), NULL_SLOT);
+    sB_240 = min(tbl_b(0x240u), NULL_SLOT);
+    sB_260 = min(tbl_b(0x260u), NULL_SLOT);
+}
+void views_init_march()
 {
     rA_0 = raw(tbl_a(0x0u));
     rA_20 = raw(tbl_a(0x20u));
@@ -315,7 +342,6 @@ void views_init()
     cA_9e0 = cbv(tbl_a(0x9e0u));
     cB_280 = cbv(tbl_b(0x280u));
     cB_2a0 = cbv(tbl_b(0x2a0u));
-    cB_2c0 = cbv(tbl_b(0x2c0u));
     cB_2e0 = cbv(tbl_b(0x2e0u));
     sA_c0 = min(tbl_a(0xc0u), NULL_SLOT);
     sA_2c0 = min(tbl_a(0x2c0u), NULL_SLOT);
@@ -341,28 +367,21 @@ void views_init()
     sB_a0 = min(tbl_b(0xa0u), NULL_SLOT);
     sB_c0 = min(tbl_b(0xc0u), NULL_SLOT);
     sB_e0 = min(tbl_b(0xe0u), NULL_SLOT);
-    sB_100 = min(tbl_b(0x100u), NULL_SLOT);
     sB_120 = min(tbl_b(0x120u), NULL_SLOT);
     sB_140 = min(tbl_b(0x140u), NULL_SLOT);
-    sB_160 = min(tbl_b(0x160u), NULL_SLOT);
     sB_180 = min(tbl_b(0x180u), NULL_SLOT);
     sB_1a0 = min(tbl_b(0x1a0u), NULL_SLOT);
-    sB_1c0 = min(tbl_b(0x1c0u), NULL_SLOT);
     sB_1e0 = min(tbl_b(0x1e0u), NULL_SLOT);
     sB_200 = min(tbl_b(0x200u), NULL_SLOT);
     sB_220 = min(tbl_b(0x220u), NULL_SLOT);
-    sB_240 = min(tbl_b(0x240u), NULL_SLOT);
-    sB_260 = min(tbl_b(0x260u), NULL_SLOT);
 }
 
 // ---- group memory ----
-// g_lds: the console's LDS dwords 0 (the greatest key) and 1 (the least key).
 // g_meet: the meetings through which a wave-wide value of the console's wave of 64 is made from the host
 // waves' own: each host wave writes its parts into its own dwords, one barrier, every thread reads them all.
 // The two sets alternate, so a meeting's dwords are written again only after the next meeting's barrier,
 // which every thread passes after its reads: no barrier after the reads. Every meeting is called by every
 // thread of the group, in the same order.
-groupshared uint g_lds[2];
 static const uint MAX_WAVES = 16u;                                // 64 threads, waves of 4 lanes or more
 groupshared uint g_meet[2][MAX_WAVES][8];
 groupshared uint g_count;
@@ -375,30 +394,50 @@ uint meet_get(uint w, uint k) { return g_meet[meet_set][w][k]; }
 
 bool group_any(bool b)
 {
-    meet_put(0u, WaveActiveAnyTrue(b) ? 1u : 0u);
+    bool wb = WaveActiveAnyTrue(b);
+    if (wave_n == 1u) return wb;
+    meet_put(0u, wb ? 1u : 0u);
     GroupMemoryBarrierWithGroupSync();
     uint r = 0u;
-    for (uint k = 0u; k < wave_n; k++) r |= meet_get(k, 0u);
+    if (wave_n == 2u) {
+        r = meet_get(0u, 0u) | meet_get(1u, 0u);
+    } else {
+        for (uint k = 0u; k < wave_n; k++) r |= meet_get(k, 0u);
+    }
     meet_set ^= 1u;
     return r != 0u;
 }
 uint group_count(bool act)
 {
-    meet_put(0u, WaveActiveCountBits(act));
+    uint wc = WaveActiveCountBits(act);
+    if (wave_n == 1u) return wc;
+    meet_put(0u, wc);
     GroupMemoryBarrierWithGroupSync();
     uint r = 0u;
-    for (uint k = 0u; k < wave_n; k++) r += meet_get(k, 0u);
+    if (wave_n == 2u) {
+        r = meet_get(0u, 0u) + meet_get(1u, 0u);
+    } else {
+        for (uint k = 0u; k < wave_n; k++) r += meet_get(k, 0u);
+    }
     meet_set ^= 1u;
     return r;
 }
 // The least of lo and the greatest of hi over the lanes in act.
 uint2 group_min_max(bool act, uint lo, uint hi)
 {
-    meet_put(0u, WaveActiveMin(act ? lo : 0xffffffffu));
-    meet_put(1u, WaveActiveMax(act ? hi : 0u));
+    uint wlo = WaveActiveMin(act ? lo : 0xffffffffu);
+    uint whi = WaveActiveMax(act ? hi : 0u);
+    if (wave_n == 1u) return uint2(wlo, whi);
+    meet_put(0u, wlo);
+    meet_put(1u, whi);
     GroupMemoryBarrierWithGroupSync();
-    uint2 r = uint2(0xffffffffu, 0u);
-    for (uint k = 0u; k < wave_n; k++) r = uint2(min(r.x, meet_get(k, 0u)), max(r.y, meet_get(k, 1u)));
+    uint2 r;
+    if (wave_n == 2u) {
+        r = uint2(min(meet_get(0u, 0u), meet_get(1u, 0u)), max(meet_get(0u, 1u), meet_get(1u, 1u)));
+    } else {
+        r = uint2(0xffffffffu, 0u);
+        for (uint k = 0u; k < wave_n; k++) r = uint2(min(r.x, meet_get(k, 0u)), max(r.y, meet_get(k, 1u)));
+    }
     meet_set ^= 1u;
     return r;
 }
@@ -406,21 +445,35 @@ uint2 group_min_max(bool act, uint lo, uint hi)
 struct Sums { float3 s, t; float n; };
 Sums group_sums(bool act, float3 s, float3 t)
 {
-    meet_put(0u, asuint(WaveActiveSum(act ? s.x : 0.0f)));
-    meet_put(1u, asuint(WaveActiveSum(act ? s.y : 0.0f)));
-    meet_put(2u, asuint(WaveActiveSum(act ? s.z : 0.0f)));
-    meet_put(3u, asuint(WaveActiveSum(act ? t.x : 0.0f)));
-    meet_put(4u, asuint(WaveActiveSum(act ? t.y : 0.0f)));
-    meet_put(5u, asuint(WaveActiveSum(act ? t.z : 0.0f)));
-    meet_put(6u, WaveActiveCountBits(act));
+    P float3 ws = float3(WaveActiveSum(act ? s.x : 0.0f), WaveActiveSum(act ? s.y : 0.0f), WaveActiveSum(act ? s.z : 0.0f));
+    P float3 wt = float3(WaveActiveSum(act ? t.x : 0.0f), WaveActiveSum(act ? t.y : 0.0f), WaveActiveSum(act ? t.z : 0.0f));
+    uint wn = WaveActiveCountBits(act);
+    if (wave_n == 1u) {
+        Sums r;
+        r.s = ws; r.t = wt; r.n = float(wn);
+        return r;
+    }
+    meet_put(0u, asuint(ws.x));
+    meet_put(1u, asuint(ws.y));
+    meet_put(2u, asuint(ws.z));
+    meet_put(3u, asuint(wt.x));
+    meet_put(4u, asuint(wt.y));
+    meet_put(5u, asuint(wt.z));
+    meet_put(6u, wn);
     GroupMemoryBarrierWithGroupSync();
     P float3 rs = float3(asfloat(meet_get(0u, 0u)), asfloat(meet_get(0u, 1u)), asfloat(meet_get(0u, 2u)));
     P float3 rt = float3(asfloat(meet_get(0u, 3u)), asfloat(meet_get(0u, 4u)), asfloat(meet_get(0u, 5u)));
     uint n = meet_get(0u, 6u);
-    for (uint k = 1u; k < wave_n; k++) {
-        rs = rs + float3(asfloat(meet_get(k, 0u)), asfloat(meet_get(k, 1u)), asfloat(meet_get(k, 2u)));
-        rt = rt + float3(asfloat(meet_get(k, 3u)), asfloat(meet_get(k, 4u)), asfloat(meet_get(k, 5u)));
-        n += meet_get(k, 6u);
+    if (wave_n == 2u) {
+        rs = rs + float3(asfloat(meet_get(1u, 0u)), asfloat(meet_get(1u, 1u)), asfloat(meet_get(1u, 2u)));
+        rt = rt + float3(asfloat(meet_get(1u, 3u)), asfloat(meet_get(1u, 4u)), asfloat(meet_get(1u, 5u)));
+        n += meet_get(1u, 6u);
+    } else {
+        for (uint k = 1u; k < wave_n; k++) {
+            rs = rs + float3(asfloat(meet_get(k, 0u)), asfloat(meet_get(k, 1u)), asfloat(meet_get(k, 2u)));
+            rt = rt + float3(asfloat(meet_get(k, 3u)), asfloat(meet_get(k, 4u)), asfloat(meet_get(k, 5u)));
+            n += meet_get(k, 6u);
+        }
     }
     meet_set ^= 1u;
     Sums r;
@@ -481,7 +534,7 @@ struct Setup
     bool fog, f3c, fc8, f1c4, f88, casc3, f3c3, f778;
 };
 
-Setup setup(uint lx, uint ly, uint3 gid)
+Setup setup_wet(uint px, uint py, float u, float v, float4 g160, float4 g100, bool front, float m18)
 {
     Setup k;
     Cbv b2c0 = cB_2c0;
@@ -490,24 +543,15 @@ Setup setup(uint lx, uint ly, uint3 gid)
     Raw a1e0 = rA_1e0;
     Cbv a980 = cA_980;
 
-    k.px = (gid.x << 3u) + lx;                                    // 0x2c
-    k.py = (gid.y << 3u) + ly;                                    // 0x3c
-    P float fx0 = float(k.px) + 0.5f;                             // 0x84, 0xa0
-    P float fy0 = float(k.py) + 0.5f;
-    k.u = fx0 * cbv_f(b2c0, 0x18u);                               // 0xac v_mul_f32
-    k.v = fy0 * cbv_f(b2c0, 0x1cu);                               // 0xb0
-    Texture2D<float4> t160 = ResourceDescriptorHeap[sB_160];
-    Texture2D<float4> t100 = ResourceDescriptorHeap[sB_100];
-    float4 g160 = t160.GatherRed(samp_a, float2(k.u, k.v));      // 0xc0
-    float4 g100 = t100.GatherRed(samp_a, float2(k.u, k.v));      // 0xc8
-    P float m18 = fmax_c(fmax_c(fmax_c(g160.x, g160.y), g160.z), g160.w);   // 0x194, 0x1b0
-    P float m19 = fmax_c(fmax_c(fmax_c(g100.x, g100.y), g100.z), g100.w);   // 0x19c, 0x1b4
-    bool front = m18 > m19;                                       // 0x1b8: B+0x160 lies in front of B+0x100
+    k.px = px;
+    k.py = py;
+    k.u = u;
+    k.v = v;
     float4 g = front ? g160 : g100;                               // 0x1d8-0x1f0
 
 #ifdef TV_TILED_LOCAL_LIGHTS
     k.front = front;
-    k.dry = all(g == 0.0f);
+    k.dry = false;
 #endif
 
     // 0x200-0x274: the least of the four depths (0 taken as 1) and its texel's offset.
@@ -620,15 +664,12 @@ Setup setup(uint lx, uint ly, uint3 gid)
         idx49 = int(m & 63u);                                     // 0x934
     }
     k.mskv = mv;
-    P float v2 = lmul(ny, ny);                                    // 0x974
-    v2 = mad(nx, nx, v2);                                         // 0x9d0
-    v2 = mad(nzz, nzz, v2);                                       // 0x9dc
-    P float vl = rsqrt(v2);                                       // 0x9e8
+    // k.n is already unit-length (rl = rsqrt(l2) above); avoid redundant rsqrt.
     float4 a0a = float4(cbv_f(b2a0, 0xa0u), cbv_f(b2a0, 0xa4u), cbv_f(b2a0, 0xa8u), 0.0f);
     k.sun_dir = float3(raw_f(a180, 0xecu), raw_f(a180, 0xf0u), raw_f(a180, 0xf4u));
     float4 sb0 = float4(raw_f(b0, 0x12cu), raw_f(b0, 0x130u), raw_f(b0, 0x134u), 0.0f);
     float s55 = cbv_f(b2c0, 0xe8u);
-    P float vy = lmul(vl, ny);                                    // 0xa50
+    P float vx = nx, vy = ny, vz = nzz;
     P float fogt = lmul(asfloat(0xb903126fu), c0.z);              // 0x9ec
     fogt = log2(fogt);                                            // 0xa0c
     uint s53 = cbv_u(a980, 0x73cu);
@@ -640,9 +681,7 @@ Setup setup(uint lx, uint ly, uint3 gid)
     P float cs = lmul(k.sun_dir.y, vy);                           // 0xa68
     P float omg = 1.0f - gph;                                     // 0xa5c
     fogt = lmul(0.25f, fogt);                                     // 0xa48
-    P float vx = lmul(vl, nx);                                    // 0xa38
     d37 = mad(k.posx, -a0a.x, -d37);                              // 0xa54
-    P float vz = lmul(vl, nzz);                                   // 0xa60
     k.view = float3(vx, vy, vz);
     P float omg2 = lmul(omg, omg);                                // 0xa74
     fogt = exp2(fogt);                                            // 0xa64
@@ -855,100 +894,29 @@ Setup setup(uint lx, uint ly, uint3 gid)
     k.c760y = c760.y; k.c760z = c760.z; k.c760w = c760.w;
     float g1 = c750.y, g2 = c750.z;
     P float h51 = lmul(0.5f, k.g750);                             // 0x1284
-    P float q49 = mad(g1, g1, 1.0f);                              // 0x1288
     P float h35 = lmul(0.5f, g1);                                 // 0x1290
     P float h52 = lmul(0.5f, g2);                                 // 0x1294
-    P float q50 = mad(g2, g2, 1.0f);                              // 0x1298
-    P float q53 = mad(h51, h51, 1.0f);                            // 0x12a0
-    q49 = mad(-cs, g1, q49);                                      // 0x12a8
-    P float q53b = mad(h35, h35, 1.0f);                           // 0x12b0
-    P float q53c = mad(h52, h52, 1.0f);                           // 0x12b8
-    q50 = mad(-cs, g2, q50);                                      // 0x12c0
-    q53 = mad(-cs, h51, q53);                                     // 0x12c8
-    q49 = log2(q49);                                              // 0x12d0
-    q53b = mad(-cs, h35, q53b);                                   // 0x12e0
-    q53c = mad(-cs, h52, q53c);                                   // 0x12e8
-    P float o51 = mad(-h51, h51, 1.0f);                           // 0x12f0
-    q53 = log2(q53);                                              // 0x12f8
-    P float q48 = mad(k.g750, k.g750, 1.0f);                      // 0x12fc
-    P float o35 = mad(-h35, h35, 1.0f);                           // 0x1304
-    P float o52 = mad(-h52, h52, 1.0f);                           // 0x130c
-    q53b = log2(q53b);                                            // 0x131c
-    q49 = lmul(1.5f, q49);                                        // 0x1320
-    q48 = mad(-cs, k.g750, q48);                                  // 0x1328
-    q53 = lmul(1.5f, q53);                                        // 0x1340
-    q53c = log2(q53c);                                            // 0x1348
-    q53b = lmul(1.5f, q53b);                                      // 0x1354
-    P float ux4 = mad(asfloat(0x3dcbb7e4u), s29, k.p0.x);         // 0x1360
-    P float uy4 = mad(asfloat(0x3dcbb7e4u), s29, k.p0.y);         // 0x136c
-    q53 = exp2(q53);                                              // 0x1378
-    ux4 = lmul(asfloat(0x3c5a740eu), ux4);                        // 0x137c
-    uy4 = lmul(asfloat(0x3c5a740eu), uy4);                        // 0x1384
-    q49 = exp2(q49);                                              // 0x138c
-    q53c = lmul(1.5f, q53c);                                      // 0x1390
+    P float q53d = lmul(0.25f, k.g750);                           // 0x13a8
+    P float q54 = lmul(0.25f, g1);                                // 0x13c4
+    P float q35 = lmul(0.25f, g2);                                // 0x1410
+    P float ux4 = lmul(asfloat(0x3c5a740eu), mad(asfloat(0x3dcbb7e4u), s29, k.p0.x));
+    P float uy4 = lmul(asfloat(0x3c5a740eu), mad(asfloat(0x3dcbb7e4u), s29, k.p0.y));
     Texture2D<float4> t4a0 = ResourceDescriptorHeap[sA_4a0];
     float swy = t4a0.SampleLevel(samp_e, float2(ux4, uy4), 0.0f).y;   // 0x1398
-    q53 = rcp_c(q53);                                             // 0x13a4
-    P float q53d = lmul(0.25f, k.g750);                           // 0x13a8
     cy = lmul(c760.y, cy);                                        // 0x13b0
     cx = lmul(c760.y, cx);                                        // 0x13b4
-    q53b = exp2(q53b);                                            // 0x13b8
-    q53c = exp2(q53c);                                            // 0x13bc
-    P float p51 = lmul(o51, q53);                                 // 0x13c0
-    P float q54 = lmul(0.25f, g1);                                // 0x13c4
-    P float o44 = mad(-g1, g1, 1.0f);                             // 0x13cc
-    q49 = rcp_c(q49);                                             // 0x13d4
-    q50 = log2(q50);                                              // 0x13d8
-    q53b = rcp_c(q53b);                                           // 0x13dc
-    P float p44 = lmul(o44, q49);                                 // 0x13e0
-    P float q30 = mad(q54, q54, 1.0f);                            // 0x13e4
-    q53c = rcp_c(q53c);                                           // 0x13ec
-    q50 = lmul(1.5f, q50);                                        // 0x13f0
-    q30 = mad(-cs, q54, q30);                                     // 0x13f8
-    P float o54 = mad(-q54, q54, 1.0f);                           // 0x1400
-    q48 = log2(q48);                                              // 0x1408
-    P float p35 = lmul(o35, q53b);                                // 0x140c
-    P float q35 = lmul(0.25f, g2);                                // 0x1410
-    P float o45 = mad(-g2, g2, 1.0f);                             // 0x1418
-    q50 = exp2(q50);                                              // 0x1420
-    P float p52 = lmul(o52, q53c);                                // 0x1424
-    P float q49b = mad(q53d, q53d, 1.0f);                         // 0x1428
-    P float q50b = mad(q35, q35, 1.0f);                           // 0x1430
-    q30 = log2(q30);                                              // 0x1438
-    q48 = lmul(1.5f, q48);                                        // 0x143c
-    q49b = mad(-cs, q53d, q49b);                                  // 0x1444
-    q50b = mad(-cs, q35, q50b);                                   // 0x144c
-    q50 = rcp_c(q50);                                             // 0x1454
-    q49b = log2(q49b);                                            // 0x1458
-    q30 = lmul(1.5f, q30);                                        // 0x145c
-    P float o50 = mad(-q53d, q53d, 1.0f);                         // 0x1464
-    q48 = exp2(q48);                                              // 0x146c
-    P float p45 = lmul(o45, q50);                                 // 0x1470
-    p44 = lmul(asfloat(0x3da2f983u), p44);                        // 0x1474
-    q30 = exp2(q30);                                              // 0x147c
-    q49b = lmul(1.5f, q49b);                                      // 0x1480
-    p45 = lmul(asfloat(0x3da2f983u), p45);                        // 0x1488
-    P float o40 = mad(-k.g750, k.g750, 1.0f);                     // 0x1490
-    p44 = mad(asfloat(0x3d22f983u), p35, p44);                    // 0x1498
-    q48 = rcp_c(q48);                                             // 0x14a0
-    p45 = mad(asfloat(0x3d22f983u), p52, p45);                    // 0x14a4
-    q50b = log2(q50b);                                            // 0x14ac
-    q49b = exp2(q49b);                                            // 0x14b0
-    P float p48 = lmul(o40, q48);                                 // 0x14b4
-    P float o35b = mad(-q35, q35, 1.0f);                          // 0x14b8
-    q30 = rcp_c(q30);                                             // 0x14c0
-    q50b = lmul(1.5f, q50b);                                      // 0x14c4
-    p48 = lmul(asfloat(0x3da2f983u), p48);                        // 0x14cc
-    q49b = rcp_c(q49b);                                           // 0x14d4
-    p48 = mad(asfloat(0x3d22f983u), p51, p48);                    // 0x14d8
-    q50b = exp2(q50b);                                            // 0x14e0
-    P float p29 = lmul(o54, q30);                                 // 0x14e4
-    P float p49 = lmul(o50, q49b);                                // 0x14e8
-    p44 = mad(asfloat(0x3ca2f983u), p29, p44);                    // 0x14ec
-    q50b = rcp_c(q50b);                                           // 0x14f4
-    p48 = mad(asfloat(0x3ca2f983u), p49, p48);                    // 0x14f8
-    P float p30 = lmul(o35b, q50b);                               // 0x1500
-    p45 = mad(asfloat(0x3ca2f983u), p30, p45);                    // 0x1504
+    P float p48 = lmul(asfloat(0x3da2f983u), lmul(mad(-k.g750, k.g750, 1.0f), pow_m15(mad(-cs, k.g750, mad(k.g750, k.g750, 1.0f)))));
+    P float p51 = lmul(mad(-h51, h51, 1.0f), pow_m15(mad(-cs, h51, mad(h51, h51, 1.0f))));
+    P float p49 = lmul(mad(-q53d, q53d, 1.0f), pow_m15(mad(-cs, q53d, mad(q53d, q53d, 1.0f))));
+    p48 = mad(asfloat(0x3ca2f983u), p49, mad(asfloat(0x3d22f983u), p51, p48));
+    P float p44 = lmul(asfloat(0x3da2f983u), lmul(mad(-g1, g1, 1.0f), pow_m15(mad(-cs, g1, mad(g1, g1, 1.0f)))));
+    P float p35 = lmul(mad(-h35, h35, 1.0f), pow_m15(mad(-cs, h35, mad(h35, h35, 1.0f))));
+    P float p29 = lmul(mad(-q54, q54, 1.0f), pow_m15(mad(-cs, q54, mad(q54, q54, 1.0f))));
+    p44 = mad(asfloat(0x3ca2f983u), p29, mad(asfloat(0x3d22f983u), p35, p44));
+    P float p45 = lmul(asfloat(0x3da2f983u), lmul(mad(-g2, g2, 1.0f), pow_m15(mad(-cs, g2, mad(g2, g2, 1.0f)))));
+    P float p52 = lmul(mad(-h52, h52, 1.0f), pow_m15(mad(-cs, h52, mad(h52, h52, 1.0f))));
+    P float p30 = lmul(mad(-q35, q35, 1.0f), pow_m15(mad(-cs, q35, mad(q35, q35, 1.0f))));
+    p45 = mad(asfloat(0x3ca2f983u), p30, mad(asfloat(0x3d22f983u), p52, p45));
     k.ph_a = p48; k.ph_b = p44; k.ph_c = p45;
     P float wv5 = mad(swy, 2.0f, -1.0f);                          // 0x1510
     wv5 = mad(s29, 0.15915494f, wv5);                             // 0x1518
@@ -1223,15 +1191,19 @@ static float3 accP;           // the lights' in-scatter, with the phase
 static float3 ek;             // (0x2a0c-0x2a20): -log2(e) * extinction
 
 // One light of the cluster (0x3118-0x4968).
-void light_one(uint L)
+void light_one(uint L, bool a1e0_70c_bit)
 {
     Raw a200 = rA_200;
-    Raw a1e0 = rA_1e0;
     uint base = L << 9u;                                          // 0x3128
     uint b16 = base | 16u;                                        // 0x312c
-    uint r10 = raw_u(a200, b16), r14 = raw_u(a200, b16 + 4u), r18 = raw_u(a200, b16 + 8u), r1c = raw_u(a200, b16 + 12u);
-    uint r20 = raw_u(a200, b16 + 16u), r24 = raw_u(a200, b16 + 20u), r28 = raw_u(a200, b16 + 24u), r2c = raw_u(a200, b16 + 28u);
-    float lpx = raw_f(a200, base), lpy = raw_f(a200, base + 4u), lpz = raw_f(a200, base + 8u);
+    uint4 r10_1c = raw_u4(a200, b16);
+    uint r10 = r10_1c.x, r14 = r10_1c.y, r18 = r10_1c.z, r1c = r10_1c.w;
+    // Fast skip before basis normalization / rsqrt / sqrt when bit 17 disables the light.
+    if ((r18 & 0x20000u) != 0u) return;
+    uint4 r20_2c = raw_u4(a200, b16 + 16u);
+    uint r20 = r20_2c.x, r24 = r20_2c.y, r28 = r20_2c.z, r2c = r20_2c.w;
+    float3 lp = raw_f4(a200, base).xyz;
+    float lpx = lp.x, lpy = lp.y, lpz = lp.z;
     P float qb = mad(h_hi(r14), h_hi(r14), 0.0f);                 // 0x3148
     P float qa = mad(h_hi(r20), h_hi(r20), 0.0f);                 // 0x3150
     P float dy = lpy - rp.y;                                      // 0x3158
@@ -1258,7 +1230,7 @@ void light_one(uint L)
     P float rd = rsqrt(d2);                                       // 0x31c0
     P float t96 = lmul(Ax, By);
     P float t85 = lmul(Ay, Bz);
-    P float dl = sqrt(d2);                                        // 0x31ec
+    P float dl = (d2 > 0.0f) ? lmul(d2, rd) : 0.0f;               // 0x31ec (avoids separate sqrt SFU)
     P float t89 = lmul(Az, Bx);
     P float Cx = mad(Az, By, -t85);
     P float Cz = mad(Ay, Bx, -t96);
@@ -1269,20 +1241,18 @@ void light_one(uint L)
 
     // 0x3218-0x3420: the light's strength.
     P float inten = 0.0f;
-    if ((r18 & 0x20000u) == 0u) {
+    {
         P float en = 1.0f;
-        if ((raw_u(a1e0, 0x70cu) & 0x200000u) != 0u) {
-            uint f = raw_u(a200, b16 + 8u);
-            bool b22 = ((f >> 22u) & 1u) == 1u;
-            bool n23 = (f & 0x800000u) == 0u;
+        if (a1e0_70c_bit) {
+            bool b22 = ((r18 >> 22u) & 1u) == 1u;
+            bool n23 = (r18 & 0x800000u) == 0u;
             en = (n23 && b22) ? 0.0f : 1.0f;                      // 0x3290
         }
-        uint f = raw_u(a200, b16 + 8u);
         P float e94 = lmul(en, K.bitf);                           // 0x32a4
-        e94 = ((f >> 20u) & 1u) == 1u ? e94 : en;                 // 0x32cc
+        e94 = ((r18 >> 20u) & 1u) == 1u ? e94 : en;               // 0x32cc
         P float e90 = lmul(e94, K.bitn);                          // 0x32dc
-        e90 = ((f >> 21u) & 1u) == 1u ? e90 : e94;                // 0x32f0
-        if ((f & 0x1000000u) != 0u) {
+        e90 = ((r18 >> 21u) & 1u) == 1u ? e90 : e94;              // 0x32f0
+        if ((r18 & 0x1000000u) != 0u) {
             uint w3c = raw_u(a200, base + 60u);                   // 0x331c
             P float occ = 1.0f;
             if (w3c > 0xffffffu) {
@@ -1291,7 +1261,7 @@ void light_one(uint L)
                 do {                                              // 0x3340-0x3398: n planes, at most 255
                     uint off = base + ((((kk << 5u) | 16u) + 0x90u));
                     kk++;
-                    float4 pl = float4(raw_f(a200, off), raw_f(a200, off + 4u), raw_f(a200, off + 8u), raw_f(a200, off + 12u));
+                    float4 pl = raw_f4(a200, off);
                     P float o = lmul(-dy, pl.y);
                     o = mad(-dx, pl.x, o);
                     o = mad(-dz, pl.z, o);
@@ -1301,28 +1271,32 @@ void light_one(uint L)
                 } while (kk < n);
             }
             P float om = 1.0f - occ;
-            occ = ((raw_u(a200, b16 + 8u) >> 27u) & 1u) == 1u ? om : occ;
+            occ = ((r18 >> 27u) & 1u) == 1u ? om : occ;
             e90 = lmul(occ, e90);
         }
-        inten = mad(h_lo((raw_u(a200, b16) >> 17u) & 0x7fe0u), e90, 0.0f);
+        inten = mad(h_lo((r10 >> 17u) & 0x7fe0u), e90, 0.0f);
     }
 
-    uint type = raw_u(a200, b16 + 8u) >> 30u;
+    uint type = r18 >> 30u;
     if (!(inten < 0.0f || inten > 0.0f)) return;                  // v_cmpx_lg: the light has no strength
 
     // The light's own shadow.
-    uint si = (raw_u(a200, b16) >> 9u) & 0x1ffu;
+    uint si = (r10 >> 9u) & 0x1ffu;
     P float shd = 1.0f;
-    uint off60 = base + 0x60u;
+    uint w60 = raw_u(a200, base + 0x60u);
+    P float w60_b3 = ubyte(w60, 3u);
     if (si != 0x1ffu) {
         Raw a0 = rA_0;
         Raw a180 = rA_180;
         uint sb = si * 0x88u;
         uint w0 = raw_u(a0, sb);
         float3 dc = float3(raw_f(a180, 0xdcu), raw_f(a180, 0xe0u), raw_f(a180, 0xe4u));
-        float m10 = raw_f(a0, sb + 16u), m14 = raw_f(a0, sb + 20u), m18 = raw_f(a0, sb + 24u), m1c = raw_f(a0, sb + 28u);
-        float m20 = raw_f(a0, sb + 32u), m24 = raw_f(a0, sb + 36u), m28 = raw_f(a0, sb + 40u), m2c = raw_f(a0, sb + 44u);
-        float m30 = raw_f(a0, sb + 48u), m34 = raw_f(a0, sb + 52u), m38 = raw_f(a0, sb + 56u), m3c = raw_f(a0, sb + 60u);
+        float4 m1 = raw_f4(a0, sb + 16u);
+        float4 m2 = raw_f4(a0, sb + 32u);
+        float4 m3 = raw_f4(a0, sb + 48u);
+        float m10 = m1.x, m14 = m1.y, m18 = m1.z, m1c = m1.w;
+        float m20 = m2.x, m24 = m2.y, m28 = m2.z, m2c = m2.w;
+        float m30 = m3.x, m34 = m3.y, m38 = m3.z, m3c = m3.w;
         uint hw = raw_u(a0, sb + 4u);
         float k5c = raw_f(a0, sb + 0x5cu), k64 = raw_f(a0, sb + 0x64u);
         P float py = m38 + rp.y;
@@ -1331,6 +1305,7 @@ void light_one(uint L)
         py = dc.y + py;
         px = dc.x + px;
         pz = dc.z + pz;
+        uint st_idx = heap_index(hw);
         if ((w0 & 3u) == 3u) {
             // A projected map.
             P float w = lmul(m2c, py);
@@ -1352,8 +1327,13 @@ void light_one(uint L)
             u = mad(u, -0.5f, 0.5f);
             v = mad(v, 0.5f, 0.5f);
             P float dref = mad(k5c, pl, -k64);
-            Texture2D<float4> st = ResourceDescriptorHeap[NonUniformResourceIndex(heap_index(hw))];
-            shd = st.SampleCmpLevelZero(samp_f, float2(u, v), dref);
+            if (WaveActiveAllEqual(st_idx)) {
+                Texture2D<float4> st = ResourceDescriptorHeap[WaveReadLaneFirst(st_idx)];
+                shd = st.SampleCmpLevelZero(samp_f, float2(u, v), dref);
+            } else {
+                Texture2D<float4> st = ResourceDescriptorHeap[NonUniformResourceIndex(st_idx)];
+                shd = st.SampleCmpLevelZero(samp_f, float2(u, v), dref);
+            }
         } else {
             // A cube of faces in a 2D array.
             P float a = lmul(m14, py);
@@ -1369,23 +1349,27 @@ void light_one(uint L)
             l2 = mad(b, b, l2);
             l2 = mad(c, c, l2);
             P float rl = rsqrt(l2);
-            P float pl = sqrt(l2);
+            P float pl = (l2 > 0.0f) ? lmul(l2, rl) : 0.0f;
             P float z = lmul(-c, rl);
             P float y = lmul(-b, rl);
             P float x = lmul(-a, rl);
             P float dref = mad(k5c, pl, -k64);
             float3 f = cube_face(x, y, z, (w0 >> 6u) & 1u);
-            Texture2DArray<float4> st = ResourceDescriptorHeap[NonUniformResourceIndex(heap_index(hw))];
-            shd = st.SampleCmpLevelZero(samp_f, f, dref);
+            if (WaveActiveAllEqual(st_idx)) {
+                Texture2DArray<float4> st = ResourceDescriptorHeap[WaveReadLaneFirst(st_idx)];
+                shd = st.SampleCmpLevelZero(samp_f, f, dref);
+            } else {
+                Texture2DArray<float4> st = ResourceDescriptorHeap[NonUniformResourceIndex(st_idx)];
+                shd = st.SampleCmpLevelZero(samp_f, f, dref);
+            }
         }
         P float s = shd + -1.0f;
         s = lmul(asfloat(0x3b808081u), s);
-        shd = mad(s, ubyte(raw_u(a200, off60), 3u), 1.0f);
+        shd = mad(s, w60_b3, 1.0f);
     }
     P float s2 = shd + -1.0f;
     s2 = lmul(asfloat(0x3b808081u), s2);
-    uint w60 = raw_u(a200, off60);
-    shd = mad(s2, ubyte(w60, 3u), 1.0f);
+    shd = mad(s2, w60_b3, 1.0f);
     P float str = lmul(shd, inten);
     if (!(str < 0.0f || str > 0.0f)) return;
 
@@ -1393,18 +1377,21 @@ void light_one(uint L)
     P float dB = lmul(dy, By);
     dB = mad(dx, Bx, dB);
     dB = mad(dz, Bz, dB);
-    uint w30 = raw_u(a200, base + 48u), w3c = raw_u(a200, base + 60u);
-    uint w4c = raw_u(a200, base + 0x4cu);
-    uint w40 = raw_u(a200, base + 64u), w44 = raw_u(a200, base + 68u);
-    float w50 = raw_f(a200, base + 0x50u), w54 = raw_f(a200, base + 0x54u), w58 = raw_f(a200, base + 0x58u);
-    uint w50u = raw_u(a200, base + 0x50u), w5c = raw_u(a200, base + 0x5cu);
-    float w38 = raw_f(a200, base + 0x38u);
-    uint w70 = raw_u(a200, base + 0x70u), w74 = raw_u(a200, base + 0x74u), w78 = raw_u(a200, base + 0x78u), w7c = raw_u(a200, base + 0x7cu);
+    uint4 w30_3c = raw_u4(a200, base + 48u);
+    uint4 w40_4c = raw_u4(a200, base + 64u);
+    uint4 w50_5c = raw_u4(a200, base + 0x50u);
+    uint4 w70_7c = raw_u4(a200, base + 0x70u);
+    uint w30 = w30_3c.x, w34 = w30_3c.y, w3c = w30_3c.w;
+    float w38 = asfloat(w30_3c.z);
+    uint w40 = w40_4c.x, w44 = w40_4c.y, w4c = w40_4c.w;
+    uint w50u = w50_5c.x, w54u = w50_5c.y, w5c = w50_5c.w;
+    float w58 = asfloat(w50_5c.z);
+    uint w70 = w70_7c.x, w74 = w70_7c.y, w78 = w70_7c.z, w7c = w70_7c.w;
     uint gobo = w30 & 0xffffffu;
     float h3c = h_lo(w3c);
-    P float hh = mad(h_lo(r2c), h_lo(r2c), 0.0f);
+    P float hh = mad(hs_lo, hs_lo, 0.0f);
     uint proj = w4c & 0xffffffu;
-    P float lod = float((raw_u(a200, b16) >> 18u) & 15u);
+    P float lod = float((r10 >> 18u) & 15u);
     P float g78x = h_lo(w78);
     P float g78y = h_hi(w78);
     float3 gc = 1.0f;
@@ -1478,7 +1465,7 @@ void light_one(uint L)
         Ln.y = lmul(p99, rn);
         Ln.x = lmul(p100, rn);
         att = lmul(a90, s104);
-        if (gobo != 0u) {
+        if (0.0f < att && gobo != 0u) {
             P float b106 = mad(Bx, Lx, t106);
             P float g98 = lmul(Ay, Ly);
             P float g89 = lmul(Cy, Ly);
@@ -1500,7 +1487,7 @@ void light_one(uint L)
             Texture2D<float4> gt = ResourceDescriptorHeap[NonUniformResourceIndex(heap_index(gobo))];
             gc = gt.SampleLevel(samp_d, float2(gu, gv), 0.0f).xyz;
         }
-        if (proj != 0u) {
+        if (0.0f < att && proj != 0u) {
             P float p88 = lmul(p99, Cy);
             P float p89 = lmul(Ay, p99);
             P float p98 = 1.0f + m97;
@@ -1565,55 +1552,53 @@ void light_one(uint L)
         Ln.z = lmul(tz, rq);
         s98 = lmul(s98, f101);
         att = lmul(a90, s98);
-        P float k = lmul(asfloat(0x3b808081u), ubyte(w30, 3u));
-        ty = mad(k, uy, ty);
-        tx = mad(k, ux, tx);
-        tz = mad(k, uz, tz);
-        P float gz = lmul(By, ty);
-        P float gx = lmul(Cy, ty);
-        P float gy = lmul(Ay, ty);
-        gz = mad(Bx, tx, gz);
-        gx = mad(Cx, tx, gx);
-        gy = mad(Ax, tx, gy);
-        gz = mad(Bz, tz, gz);
-        gx = mad(Cz, tz, gx);
-        gy = mad(-Az, tz, -gy);
-        if (gobo != 0u) {
-            TextureCube<float4> gt = ResourceDescriptorHeap[NonUniformResourceIndex(heap_index(gobo))];
-            gc = gt.SampleLevel(samp_b, float3(gx, gy, gz), 0.0f).xyz;
-        }
-        if (proj != 0u) {
-            TextureCube<float4> pt = ResourceDescriptorHeap[NonUniformResourceIndex(heap_index(proj))];
-            pc = pt.SampleLevel(samp_e, float3(gx, gy, gz), mad(40.0f, h_lo(r2c), 0.0f)).xyz;
+        if (0.0f < att && (gobo != 0u || proj != 0u)) {
+            P float k = lmul(asfloat(0x3b808081u), ubyte(w30, 3u));
+            ty = mad(k, uy, ty);
+            tx = mad(k, ux, tx);
+            tz = mad(k, uz, tz);
+            P float gz = lmul(By, ty);
+            P float gx = lmul(Cy, ty);
+            P float gy = lmul(Ay, ty);
+            gz = mad(Bx, tx, gz);
+            gx = mad(Cx, tx, gx);
+            gy = mad(Ax, tx, gy);
+            gz = mad(Bz, tz, gz);
+            gx = mad(Cz, tz, gx);
+            gy = mad(-Az, tz, -gy);
+            if (gobo != 0u) {
+                TextureCube<float4> gt = ResourceDescriptorHeap[NonUniformResourceIndex(heap_index(gobo))];
+                gc = gt.SampleLevel(samp_b, float3(gx, gy, gz), 0.0f).xyz;
+            }
+            if (proj != 0u) {
+                TextureCube<float4> pt = ResourceDescriptorHeap[NonUniformResourceIndex(heap_index(proj))];
+                pc = pt.SampleLevel(samp_e, float3(gx, gy, gz), mad(40.0f, h_lo(r2c), 0.0f)).xyz;
+            }
         }
     } else if (type == 0u) {
         // A point.
         P float f91 = mad(h_hi(w7c), d2, 0.0f);
         P float f92 = sat(mad(d2, h3c, w38));
-        P float bl = lmul(By, Ly);
         f91 = sat(mad(-f91, f91, 1.0f));
-        bl = mad(Bx, Lx, bl);
         f91 = lmul(f91, f91);
-        bl = mad(Bz, Lz, bl);
         f91 = lmul(f91, str);
         f91 = lmul(f91, f92);
         P float r92 = rcp_c(d2);
         P float a90 = lmul(r92, hh);
-        P float ay = lmul(Ay, Ly);
         a90 = lmul(w58, a90);
-        ay = mad(Ax, Lx, ay);
         att = lmul(a90, f91);
-        P float cl = lmul(Cy, Ly);
-        ay = mad(-Az, Lz, -ay);
-        cl = mad(Cx, Lx, cl);
-        cl = mad(Cz, Lz, cl);
-        if (gobo != 0u) {
-            TextureCube<float4> gt = ResourceDescriptorHeap[NonUniformResourceIndex(heap_index(gobo))];
-            gc = gt.SampleLevel(samp_b, float3(cl, ay, bl), 0.0f).xyz;
-        }
-        if (proj != 0u) {
-            TextureCube<float4> pt = ResourceDescriptorHeap[NonUniformResourceIndex(heap_index(proj))];
-            pc = pt.SampleLevel(samp_e, float3(cl, ay, bl), mad(40.0f, h_lo(r2c), 0.0f)).xyz;
+        if (0.0f < att && (gobo != 0u || proj != 0u)) {
+            P float bl = mad(Bz, Lz, mad(Bx, Lx, lmul(By, Ly)));
+            P float ay = mad(-Az, Lz, -mad(Ax, Lx, lmul(Ay, Ly)));
+            P float cl = mad(Cz, Lz, mad(Cx, Lx, lmul(Cy, Ly)));
+            if (gobo != 0u) {
+                TextureCube<float4> gt = ResourceDescriptorHeap[NonUniformResourceIndex(heap_index(gobo))];
+                gc = gt.SampleLevel(samp_b, float3(cl, ay, bl), 0.0f).xyz;
+            }
+            if (proj != 0u) {
+                TextureCube<float4> pt = ResourceDescriptorHeap[NonUniformResourceIndex(heap_index(proj))];
+                pc = pt.SampleLevel(samp_e, float3(cl, ay, bl), mad(40.0f, h_lo(r2c), 0.0f)).xyz;
+            }
         }
         Ln = float3(Lx, Ly, Lz);
     } else {
@@ -1847,7 +1832,7 @@ void light_one(uint L)
             sum = fmax_c(0.0f, sum);
             t91 = lmul(w58, t91);
             att = lmul(t91, sum);                                 // the rectangle's solid angle, scaled
-            if (gobo != 0u) {
+            if (0.0f < att && gobo != 0u) {
                 P float g91 = 1.0f - dB;
                 P float g92 = mad(c100, h_hi(w50u), 0.0f);
                 P float g93 = mad(n99, h_lo(w50u), 0.0f);
@@ -1859,7 +1844,7 @@ void light_one(uint L)
                 Texture2D<float4> gt = ResourceDescriptorHeap[NonUniformResourceIndex(heap_index(gobo))];
                 gc = gt.SampleLevel(samp_b, float2(g92, g91), 0.0f).xyz;
             }
-            if (proj != 0u) {
+            if (0.0f < att && proj != 0u) {
                 P float g91 = 1.0f - dB;
                 P float g93 = lmul(-0.5f, dB);
                 P float g92 = mad(h_hi(w50u), 1.0f, h_lo(w50u));
@@ -1876,20 +1861,19 @@ void light_one(uint L)
         }
         Ln = float3(Lx, Ly, Lz);
     }
+    if (!(0.0f < att)) return;
     // 0x4670-0x4968: colour, the gobo's and the projection's weights, the transmittance to the light.
     Raw a240 = rA_240;
-    uint w34 = raw_u(a200, base + 0x34u);
-    uint w54u = raw_u(a200, base + 0x54u);
-    uint w64 = raw_u(a200, base + 0x64u);
-    P float pxm = -1.0f + pc.x;
-    P float pym = -1.0f + pc.y;
-    P float pzm = -1.0f + pc.z;
-    P float kp = lmul(asfloat(0x3b808081u), float((w54u >> 9u) & 0xffu));
-    P float3 pw = float3(mad(kp, pxm, 1.0f), mad(kp, pym, 1.0f), mad(kp, pzm, 1.0f));
-    uint ci = (raw_u(a200, b16) & 0x1ffu) << 4u;                  // 0x46d4, 0x46d8
-    float4 c4 = float4(raw_f(a240, ci), raw_f(a240, ci + 4u), raw_f(a240, ci + 8u), raw_f(a240, ci + 12u));
+    P float3 pw = 1.0f;
+    if (proj != 0u) {
+        P float kp = lmul(asfloat(0x3b808081u), float((w54u >> 9u) & 0xffu));
+        pw = float3(mad(kp, -1.0f + pc.x, 1.0f), mad(kp, -1.0f + pc.y, 1.0f), mad(kp, -1.0f + pc.z, 1.0f));
+    }
+    uint ci = (r10 & 0x1ffu) << 4u;                               // 0x46d4, 0x46d8
+    float4 c4 = raw_f4(a240, ci);
     P float3 col = float3(lmul(c4.x, c4.w), lmul(c4.y, c4.w), lmul(c4.z, c4.w));   // 0x46e8-0x46f8
     if (gobo != 0u) {
+        uint w64 = raw_u(a200, base + 0x64u);
         uint tint = w40 & 0xffffffu;                              // 0x4710
         if (tint != 0u) {
             P float o = 1.0f - gc.y;                              // 0x4720
@@ -1905,7 +1889,7 @@ void light_one(uint L)
         gc = float3(mad(gt, ogx, gc.x), mad(gt, ogy, gc.y), mad(gt, ogz, gc.z));
         col = float3(lmul(gc.x, col.x), lmul(gc.y, col.y), lmul(gc.z, col.z));
     }
-    bool b18 = ((raw_u(a200, b16 + 8u) >> 18u) & 1u) == 1u;       // 0x47bc-0x47c8
+    bool b18 = ((r18 >> 18u) & 1u) == 1u;                         // 0x47bc-0x47c8
     bool wet = 0.0f < dep;                                        // 0x2f9c
     P float pl = dl;
     if (wet) {
@@ -1948,28 +1932,19 @@ void light_one(uint L)
     P float tcz = lmul(trz, col.z);
     cv = mad(-K.view.x, Ln.x, cv);
     P float kg = float((w34 >> 25u) & 0xffu);                     // 0x48a8, 0x48b4
-    P float tpx = lmul(tcx, pw.x);
-    P float tpy = lmul(tcy, pw.y);
-    P float tpz = lmul(tcz, pw.z);
     P float cs = mad(-Ln.z, -K.view.z, -cv);                      // 0x48c4
     P float k100 = lmul(asfloat(0x3c010204u), kg);
-    P float fx = proj != 0u ? tpx : tcx;                          // 0x48d4-0x48e4
-    P float fy = proj != 0u ? tpy : tcy;
-    P float fz = proj != 0u ? tpz : tcz;
-    if (0.0f < att) {                                             // 0x48f8
+    P float fx = proj != 0u ? lmul(tcx, pw.x) : tcx;              // 0x48d4-0x48e4
+    P float fy = proj != 0u ? lmul(tcy, pw.y) : tcy;
+    P float fz = proj != 0u ? lmul(tcz, pw.z) : tcz;
+    {                                                             // 0x48f8 (0.0f < att already checked)
         P float g = mad(phk, -k100, phk);
         P float m2 = lmul(-2.0f, cs);
         P float hy = lmul(fy, att);
         P float hz = lmul(fz, att);
-        P float q = mad(g, g, 1.0f);
-        q = mad(m2, g, q);
-        P float og = mad(-g, g, 1.0f);
-        q = log2(q);
+        P float q = mad(m2, g, mad(g, g, 1.0f));
+        P float og = lmul(mad(-g, g, 1.0f), pow_m15(q));
         P float hx = lmul(fx, att);
-        q = lmul(1.5f, q);
-        q = exp2(q);
-        q = rcp_c(q);
-        og = lmul(og, q);
         P float ia = lmul(asfloat(0x3da2f983u), att);             // 0x4944
         og = lmul(asfloat(0x3da2f983u), og);
         accI.x = mad(ia, fx, accI.x);                             // 0x4954
@@ -1982,16 +1957,22 @@ void light_one(uint L)
 }
 
 // The froxel volumes' slice of a distance (0x714-0x73c, 0x4df0-0x4e34, 0x5224-0x526c, 0x56c0-0x5708).
-int slice_of(float t)
+struct SliceParams { float r_d240; float k_d250; float d254; };
+SliceParams load_slice_params()
 {
     Raw a180 = rA_180;
-    float d240 = raw_f(a180, 0x240u), d250 = raw_f(a180, 0x250u), d254 = raw_f(a180, 0x254u);
-    P float r = rcp_c(d240);
-    P float k = lmul(asfloat(0x42880000u), d250);
-    P float x = sat(lmul(t, r));
-    x = mad(x, d254, 1.0f);
+    SliceParams sp;
+    sp.r_d240 = rcp_c(raw_f(a180, 0x240u));
+    sp.k_d250 = lmul(asfloat(0x42880000u), raw_f(a180, 0x250u));
+    sp.d254 = raw_f(a180, 0x254u);
+    return sp;
+}
+int slice_of(float t, SliceParams sp)
+{
+    P float x = sat(lmul(t, sp.r_d240));
+    x = mad(x, sp.d254, 1.0f);
     x = log2(x);
-    x = lmul(k, x);
+    x = lmul(sp.k_d250, x);
     return int(x);
 }
 
@@ -2020,21 +2001,18 @@ void run_copy(bool inc, uint lx, uint ly)
 {
     if (!group_any(inc)) return;                                  // s_cbranch_execz before each copy
 
-    // 0x1b8-0x1d4, 0x3c0-0x4b4: LDS dword 1 keeps the least (f16 near distance, y, x) of the copy's lanes,
-    // dword 0 the greatest (f16 far distance, y, x); both start from their identities (by_hash's values).
-    if (lx == 0u && ly == 0u) { g_lds[0] = 0u; g_lds[1] = 0xffffffffu; }
-    GroupMemoryBarrierWithGroupSync();
+    // 0x1b8-0x1d4, 0x3c0-0x4b4: least (f16 near distance, y, x) and greatest (f16 far distance, y, x)
+    // of the copy's lanes, pre-reduced per wave via group_min_max (0 atomics, 0 barriers on Wave64).
     uint key = (ly << 8u) | lx;                                   // 0x36c
-    if (inc) {
-        InterlockedMin(g_lds[1], (f16_bits(K.z21) << 16u) | key); // 0x3c0
-        InterlockedMax(g_lds[0], (f16_bits(K.dist) << 16u) | key);// 0x414
-    }
-    GroupMemoryBarrierWithGroupSync();
-    uint kmax = g_lds[0], kmin = g_lds[1];                        // 0x4b4
-    // LDS is written again only by the next copy, after that copy's first meeting.
+    uint key_min = inc ? ((f16_bits(K.z21) << 16u) | key) : 0xffffffffu;
+    uint key_max = inc ? ((f16_bits(K.dist) << 16u) | key) : 0u;
+    uint2 kmm = group_min_max(inc, key_min, key_max);
+    uint kmin = kmm.x, kmax = kmm.y;                              // 0x4b4
     bool go = inc && K.go;                                        // the lanes that march
     bool chosen = go && lx == (kmax & 0xffu) && ly == ((kmax >> 8u) & 0xffu);   // 0x4f4, 0x4fc, 0x524
     bool first = go && lx == (kmin & 0xffu) && ly == ((kmin >> 8u) & 0xffu);   // 0x534, 0x50c, 0x544
+
+    SliceParams sp = load_slice_params();
 
     // 0x564-0x80c: over the copy's lanes the sums of 0 and of 1 and the count; the least lane writes them
     // into the slices from 0 to its near distance's.
@@ -2043,7 +2021,7 @@ void run_copy(bool inc, uint lx, uint ly)
         float cnt = float(group_count(go));                      // 0x5b8-0x67c (f64 sum of 1.0)
         P float s0 = 0.0f;                                       // 0x564-0x5ac
         P float s1 = cnt;                                        // 0x690-0x6dc
-        if (first) store_slices(0, min(slice_of(K.z21) + 1, 67), s0, s1, cnt, K.fx, K.fy);
+        if (first) store_slices(0, min(slice_of(K.z21, sp) + 1, 67), s0, s1, cnt, K.fx, K.fy);
     }
 
     // 0x1bb0-0x1c00: the detail shadow's tests, averaged over the quad (quad_perm [3,2,1,0], then [2,3,0,1],
@@ -2066,7 +2044,57 @@ void run_copy(bool inc, uint lx, uint ly)
     Cbv b280 = cB_280;
     Raw a180 = rA_180;
     Raw a1e0 = rA_1e0;
-    float3 cam = float3(cbv_f(b2a0, 0xc0u), cbv_f(b2a0, 0xc4u), cbv_f(b2a0, 0xc8u));
+    Raw a120 = rA_120;
+    float3 cam = cbv_f4(b2a0, 0xc0u).xyz;
+    // Hoist loop-invariant CBV/buffer/cluster values across the 6 march steps.
+    bool a1e0_70c_bit = (raw_u(a1e0, 0x70cu) & 0x200000u) != 0u;
+    float4 sun_cd0 = 0.0f, sun_m210 = 0.0f, sun_m220 = 0.0f;
+    float3 sun_m00 = 0.0f, sun_m10 = 0.0f;
+    float3 sun_scl[4] = { float3(0.0f, 0.0f, 0.0f), float3(0.0f, 0.0f, 0.0f), float3(0.0f, 0.0f, 0.0f), float3(0.0f, 0.0f, 0.0f) };
+    float3 sun_off[4] = { float3(0.0f, 0.0f, 0.0f), float3(0.0f, 0.0f, 0.0f), float3(0.0f, 0.0f, 0.0f), float3(0.0f, 0.0f, 0.0f) };
+    float sun_lox = 0.0f, sun_loy = 0.0f, sun_a244 = 0.0f, sun_a248 = 0.0f;
+    bool sun_a52c_one = false;
+    if (K.f3c) {
+        sun_cd0 = cbv_f4(b2a0, 0xd0u);
+        uint cdc = asuint(sun_cd0.w);
+        sun_lox = float(int(cdc << 16u) >> 16);
+        sun_loy = float(int(cdc) >> 16);
+        sun_m210 = cbv_f4(b280, 0x210u);
+        sun_m220 = cbv_f4(b280, 0x220u);
+        sun_a244 = raw_f(a180, 0x244u);
+        sun_a248 = raw_f(a180, 0x248u);
+        sun_m00 = cbv_f4(b280, 0x0u).xyz;
+        sun_m10 = cbv_f4(b280, 0x10u).xyz;
+        [unroll] for (uint c = 0u; c < 4u; c++) {
+            uint o = c << 4u;
+            sun_scl[c] = cbv_f4(b280, 0x90u + o).xyz;
+            sun_off[c] = cbv_f4(b280, 0xd0u + o).xyz;
+        }
+        sun_a52c_one = raw_u(a1e0, 0x52cu) == 0x3f800000u;
+    }
+    P float plen0 = go ? sqrt(K.pl2) : 0.0f;
+    P float sz4_rcp = rcp_c(max(asfloat(0x38d1b717u), K.sun_dir.z));
+    float amb_a400 = raw_f(a180, 0x400u), amb_a404 = raw_f(a180, 0x404u);
+    float a120_0 = raw_f(a120, 0x0u), a120_4 = raw_f(a120, 0x4u), a120_8 = raw_f(a120, 0x8u);
+    float3 amb_a7cc = float3(raw_f(a180, 0x7ccu), raw_f(a180, 0x7d0u), raw_f(a180, 0x7d4u));
+    Buffer<float4> tc0 = ResourceDescriptorHeap[sA_c0];
+    P float tc0_maxd = h_lo(asuint(tc0.Load(1024).x) & 0xffffu);
+    P float tc0_rcp_maxd = rcp_c(tc0_maxd);
+    uint cl_d514 = 0u, cl_xy_base = 0u;
+    P float cl_rcp_zr = 0.0f;
+    if (go) {
+        Raw b40 = rB_40;
+        uint d518 = raw_u(a1e0, 0x518u);
+        cl_d514 = raw_u(a1e0, 0x514u);
+        uint d510 = raw_u(a1e0, 0x510u);
+        float b44 = raw_f(b40, 0x44u), b48 = raw_f(b40, 0x48u), b34 = raw_f(b40, 0x34u);
+        uint qy = udiv_c(uint(lmul(b48, K.v)), d518);
+        uint qx = udiv_c(uint(lmul(b44, K.u)), d518);
+        Texture2D<float4> t5a0 = ResourceDescriptorHeap[sA_5a0];
+        float zf = t5a0.Load(int3(qx, qy, 0)).y;
+        cl_xy_base = cl_d514 * qy + (cl_d514 * qx) * d510;
+        cl_rcp_zr = rcp_c(med3(zf, b34, tc0_maxd));
+    }
 
     P float3 T = 1.0f;
     P float3 S = 0.0f;
@@ -2176,32 +2204,26 @@ void run_copy(bool inc, uint lx, uint ly)
             if (K.f3c) {
                 P float tx = trunc(lmul(asfloat(0x3d000000u), px));
                 P float ty = trunc(lmul(asfloat(0x3d000000u), py));
-                float4 cd0 = float4(cbv_f(b2a0, 0xd0u), cbv_f(b2a0, 0xd4u), cbv_f(b2a0, 0xd8u), cbv_f(b2a0, 0xdcu));
-                uint cdc = asuint(cd0.w);
-                P float lox = float(int(cdc << 16u) >> 16);       // 0x2294
-                P float loy = float(int(cdc) >> 16);              // 0x22a4
-                P float sx = px - cd0.x;                          // 0x229c
-                P float sy = py - cd0.y;                          // 0x22ac
+                P float sx = px - sun_cd0.x;                      // 0x229c
+                P float sy = py - sun_cd0.y;                      // 0x22ac
                 sx = mad(asfloat(0xc2000000u), tx, sx);
-                tx = tx - lox;
+                tx = tx - sun_lox;
                 sy = mad(asfloat(0xc2000000u), ty, sy);
                 sx = mad(asfloat(0x42000000u), tx, sx);
-                ty = ty - loy;
-                P float sz = pz - cd0.z;                          // 0x22dc
-                float4 m210 = float4(cbv_f(b280, 0x210u), cbv_f(b280, 0x214u), cbv_f(b280, 0x218u), cbv_f(b280, 0x21cu));
-                float4 m220 = float4(cbv_f(b280, 0x220u), cbv_f(b280, 0x224u), cbv_f(b280, 0x228u), cbv_f(b280, 0x22cu));
-                P float cu = lmul(m210.x, sx);
+                ty = ty - sun_loy;
+                P float sz = pz - sun_cd0.z;                      // 0x22dc
+                P float cu = lmul(sun_m210.x, sx);
                 sy = mad(asfloat(0x42000000u), ty, sy);
-                P float cv = lmul(m220.x, sx);
+                P float cv = lmul(sun_m220.x, sx);
                 P float cw = lmul(K.a230.x, sx);
-                cu = mad(m210.y, sy, cu);
-                cv = mad(m220.y, sy, cv);
+                cu = mad(sun_m210.y, sy, cu);
+                cv = mad(sun_m220.y, sy, cv);
                 cw = mad(K.a230.y, sy, cw);
-                cu = mad(m210.z, sz, cu);
-                cv = mad(m220.z, sz, cv);
+                cu = mad(sun_m210.z, sz, cu);
+                cv = mad(sun_m220.z, sz, cv);
                 cw = mad(K.a230.z, sz, cw);
-                cu = m210.w + cu;                                 // 0x2330
-                cv = m220.w + cv;
+                cu = sun_m210.w + cu;                             // 0x2330
+                cv = sun_m220.w + cv;
                 cw = K.a230.w + cw;
                 P float ux = mad(cu, 2.0f, -1.0f);
                 P float uy = mad(cv, 2.0f, -1.0f);
@@ -2219,17 +2241,14 @@ void run_copy(bool inc, uint lx, uint ly)
                 cl = fmin_c(cs3.z, cl);
                 cl = lmul(asfloat(0xbfb8aa3bu), cl);
                 cl = exp2(cl);
-                float a244 = raw_f(a180, 0x244u), a248 = raw_f(a180, 0x248u);
-                cl = sat(cl + a248);                              // 0x243c
-                P float d108 = a244 - cl;
-                float4 m00 = float4(cbv_f(b280, 0x0u), cbv_f(b280, 0x4u), cbv_f(b280, 0x8u), 0.0f);
-                float4 m10 = float4(cbv_f(b280, 0x10u), cbv_f(b280, 0x14u), cbv_f(b280, 0x18u), 0.0f);
-                P float qx3 = lmul(m00.x, sx);
-                P float qy3 = lmul(m00.y, sx);
-                P float qz3 = lmul(m00.z, sx);
-                qx3 = mad(m10.x, sy, qx3);
-                qy3 = mad(m10.y, sy, qy3);
-                qz3 = mad(m10.z, sy, qz3);
+                cl = sat(cl + sun_a248);                          // 0x243c
+                P float d108 = sun_a244 - cl;
+                P float qx3 = lmul(sun_m00.x, sx);
+                P float qy3 = lmul(sun_m00.y, sx);
+                P float qz3 = lmul(sun_m00.z, sx);
+                qx3 = mad(sun_m10.x, sy, qx3);
+                qy3 = mad(sun_m10.y, sy, qy3);
+                qz3 = mad(sun_m10.z, sy, qz3);
                 qx3 = mad(K.a20.x, sz, qx3);
                 qy3 = mad(K.a20.y, sz, qy3);
                 cl = mad(d108, cf, cl);                           // 0x248c
@@ -2238,12 +2257,9 @@ void run_copy(bool inc, uint lx, uint ly)
                 bool fade_on = K.fc8 ? K.f88 : true;              // first lane 0x2494
                 P float cx[4], cy[4], cz[4], cr[4];
                 [unroll] for (uint c = 0u; c < 4u; c++) {
-                    uint o = c << 4u;
-                    float3 scl = float3(cbv_f(b280, 0x90u + o), cbv_f(b280, 0x94u + o), cbv_f(b280, 0x98u + o));
-                    float3 off = float3(cbv_f(b280, 0xd0u + o), cbv_f(b280, 0xd4u + o), cbv_f(b280, 0xd8u + o));
-                    cx[c] = mad(scl.x, qx3, off.x);
-                    cy[c] = mad(scl.y, qy3, off.y);
-                    cz[c] = mad(scl.z, qz3, off.z);
+                    cx[c] = mad(sun_scl[c].x, qx3, sun_off[c].x);
+                    cy[c] = mad(sun_scl[c].y, qy3, sun_off[c].y);
+                    cz[c] = mad(sun_scl[c].z, qz3, sun_off[c].z);
                     cr[c] = fmax_c(abs(cx[c]), abs(cy[c]));
                     if (depthc) {
                         P float e = -0.5f + cz[c];
@@ -2254,7 +2270,7 @@ void run_copy(bool inc, uint lx, uint ly)
                     }
                 }
                 uint bits = 8u;                                   // 0x24f0
-                if (K.s75 > cr[0]) bits = raw_u(a1e0, 0x52cu) == 0x3f800000u ? 9u : 8u;
+                if (K.s75 > cr[0]) bits = sun_a52c_one ? 9u : 8u;
                 bits = K.s75 > cr[1] ? (bits | 2u) : bits;
                 bits = K.s75 > cr[2] ? (bits | 4u) : bits;
                 int ci = int(firstbitlow(bits));                  // 0x2690
@@ -2289,7 +2305,7 @@ void run_copy(bool inc, uint lx, uint ly)
                     P float w93 = fmax_c(0.0f, v93);
                     P float f005 = lmul(asfloat(0x3d4ccccdu), fc);
                     P float bias = w93 < f01 ? f005 : 0.0f;
-                    float bw = cbv_f(b280, (((uint(ci) + 9u) * 16u) + 8u) & 0xfffffffcu);   // 0x27d4 idxen, offset 8
+                    float bw = c3 ? sun_scl[3].z : (c2 ? sun_scl[2].z : (c1 ? sun_scl[1].z : sun_scl[0].z));
                     zz = mad(-bias, bw, zz);
                     Texture2D<float4> ta0 = ResourceDescriptorHeap[sB_a0];
                     shv = ta0.SampleCmpLevelZero(samp_f, float2(xx, vv), zz);        // 0x27f8
@@ -2301,15 +2317,12 @@ void run_copy(bool inc, uint lx, uint ly)
             }
 
             // 0x2820-0x2a08: the caustics.
-            P float plen0 = sqrt(K.pl2);                          // 0x2820
-            P float sz4 = max(asfloat(0x38d1b717u), K.sun_dir.z);
             P float3 cau = 1.0f;
             P float v84c = sat(lmul(K.s49, mx3));                 // 0x2834
             P float dt = plen0 + tt;                              // 0x2844
-            sz4 = rcp_c(sz4);
             P float fd = dt + asfloat(0xc1c80000u);
             fd = sat(lmul(asfloat(0x3d23d70au), fd));
-            P float plen = lmul(dep, sz4);                        // 0x2860
+            P float plen = lmul(dep, sz4_rcp);                    // 0x2860
             fd = fmax_c(fd, v84c);                                // 0x2864
             if (1.0f > fd) {
                 P float ox2 = lmul(K.sun_dir.x, plen);
@@ -2402,13 +2415,10 @@ void run_copy(bool inc, uint lx, uint ly)
             // 0x2aa8-0x2c40: the ambient.
             P float ar = 0.0f, ag = 0.0f, ab = 0.0f;
             if (1.0f > sm) {
-                Raw a120 = rA_120;
                 P float om = 1.0f - sm;
-                float a400 = raw_f(a180, 0x400u), a404 = raw_f(a180, 0x404u);
-                float a120_0 = raw_f(a120, 0x0u);
-                P float w = mad(a404, wd, 1.0f);
+                P float w = mad(amb_a404, wd, 1.0f);
                 w = log2(w);
-                w = lmul(a400, w);
+                w = lmul(amb_a400, w);
                 w = fmax_c(0.0f, w);
                 Texture3D<float4> t800 = ResourceDescriptorHeap[sA_800];
                 float3 s3 = t800.SampleLevel(samp_b, float3(K.u, K.v, w), 0.0f).xyz;  // 0x2b10
@@ -2426,7 +2436,6 @@ void run_copy(bool inc, uint lx, uint ly)
                 ab = lmul(a120_0, b);
             }
             if (K.below && 0.0f < sm) {
-                Raw a120 = rA_120;
                 P float e = lmul(asfloat(0xbfb8aa3bu), dep);
                 P float ws = lmul(asfloat(0x3f62dfcfu), sm);
                 P float eb = lmul(e, ext.z);
@@ -2434,11 +2443,9 @@ void run_copy(bool inc, uint lx, uint ly)
                 P float er = lmul(e, ext.x);
                 eb = exp2(eb);
                 er = exp2(er);
-                float4 a7cc = float4(raw_f(a180, 0x7ccu), raw_f(a180, 0x7d0u), raw_f(a180, 0x7d4u), 0.0f);
-                float a120_8 = raw_f(a120, 0x8u);
                 eg = exp2(eg);
-                P float tu = mad(a7cc.z, K.posx, a7cc.x);         // 0x2be8
-                P float tv = mad(a7cc.z, K.posy, a7cc.y);         // 0x2bf0
+                P float tu = mad(amb_a7cc.z, K.posx, amb_a7cc.x); // 0x2be8
+                P float tv = mad(amb_a7cc.z, K.posy, amb_a7cc.y); // 0x2bf0
                 Texture2DArray<float4> t4e0 = ResourceDescriptorHeap[sA_4e0];
                 float3 s3 = t4e0.SampleLevel(samp_b, float3(tu, tv, 0.0f), 0.0f).xyz;   // 0x2c0c
                 P float sb_ = lmul(ws, s3.z);
@@ -2453,36 +2460,23 @@ void run_copy(bool inc, uint lx, uint ly)
             }
 
             // 0x2c44-0x2e50: the cluster of the sample, for samples within the clusters' range.
-            Buffer<float4> tc0 = ResourceDescriptorHeap[sA_c0];
             P float ib = lmul(asfloat(0x3ea2f983u), ab);
             P float ir = lmul(asfloat(0x3ea2f983u), ar);
             P float ig = lmul(asfloat(0x3ea2f983u), ag);
             amb = float3(lmul(K.amb, ir), lmul(K.amb, ig), lmul(K.amb, ib));   // 0x2c78-0x2ca8
-            maxd = h_lo(asuint(tc0.Load(1024).x) & 0xffffu);   // 0x2c88, 0x2cb0
+            maxd = tc0_maxd;
             inr = wd <= maxd;                                     // 0x2cb8
             if (inr) {
-                Raw b40 = rB_40;
-                P float f = rcp_c(maxd);
-                f = sat(lmul(wd, f));
+                P float f = sat(lmul(wd, tc0_rcp_maxd));
                 f = lmul(asfloat(0x44800000u), f);
                 uint kf = min(uint(f), 0x3ffu);
                 float2 lh = tc0.Load(int(kf)).xy;   // 0x2e78
                 lo = asuint(lh.x);
                 hi = asuint(lh.y);
-                uint d518 = raw_u(a1e0, 0x518u), d514 = raw_u(a1e0, 0x514u), d510 = raw_u(a1e0, 0x510u);
-                float b44 = raw_f(b40, 0x44u), b48 = raw_f(b40, 0x48u), b34 = raw_f(b40, 0x34u);
-                uint qy = udiv_c(uint(lmul(b48, K.v)), d518);    // 0x2d3c-0x2dec
-                uint qx = udiv_c(uint(lmul(b44, K.u)), d518);    // 0x2d30-0x2db0
-                uint y105 = d514 * qy;                            // 0x2e04
-                Texture2D<float4> t5a0 = ResourceDescriptorHeap[sA_5a0];
-                float zf = t5a0.Load(int3(qx, qy, 0)).y;          // 0x2df0
-                uint x106 = (d514 * qx) * d510;                   // 0x2dfc, 0x2e14
-                P float zr = med3(zf, b34, maxd);
-                zr = rcp_c(zr);
-                zr = sat(lmul(wd, zr));
-                zr = lmul(float(d514), zr);
-                uint zi = min(uint(zr), d514 - 1u);               // 0x2e3c
-                uint cidx = y105 + zi + x106;                     // 0x2e40
+                P float zr = sat(lmul(wd, cl_rcp_zr));
+                zr = lmul(float(cl_d514), zr);
+                uint zi = min(uint(zr), cl_d514 - 1u);            // 0x2e3c
+                uint cidx = cl_xy_base + zi;                      // 0x2e40
                 c13 = cidx * 13u;                                 // 0x2e48, 0x2e50
             }
         }
@@ -2499,17 +2493,13 @@ void run_copy(bool inc, uint lx, uint ly)
             lw = minw <= maxw && w0 != 0u;                        // 0x2f4c-0x2f7c
         }
         if (lw) rp = rp + cam;                                    // 0x2ff4-0x2ffc: the camera added back
-        // The console walks the bits of the OR over the wave of the lanes' words (0x304c-0x309c) and a lane
-        // takes those in its own word, lowest first; here each lane walks its own word's bits of the same
-        // mask, lowest first: the same lights in the same order. The skip over the wave (0x2f80) is then
-        // the lane's own test: nothing else between it and its target passes data between lanes.
         if (lw) {
+            Buffer<float4> t2c0 = ResourceDescriptorHeap[sA_2c0];
             uint s74 = (1u - mn) + mx;                            // 0x2fcc, 0x2fd0
             uint w = minw;
             for (;;) {                                            // the words, 0x3008-0x4984
                 uint my = 0u;
                 if ((w0 & (1u << (w & 31u))) != 0u) {
-                    Buffer<float4> t2c0 = ResourceDescriptorHeap[sA_2c0];
                     my = asuint(t2c0.Load(int(min(w + c13 + 1u, MAX_ELEMENT))).x);   // 0x3040
                 }
                 uint s79 = w << 5u;
@@ -2519,7 +2509,7 @@ void run_copy(bool inc, uint lx, uint ly)
                 uint bits = mask & my;
                 while (bits != 0u) {                              // the bits, 0x30f0-0x497c
                     uint b = firstbitlow(bits);
-                    light_one(b + s79);
+                    light_one(b + s79, a1e0_70c_bit);
                     bits ^= 1u << b;
                 }
                 if (w == maxw) break;                             // 0x4980
@@ -2579,7 +2569,7 @@ void run_copy(bool inc, uint lx, uint ly)
 
         // 0x4af8-0x4dc4: the sums over the samples that took the step; 0x4dc8-0x4ed4: the chosen lane's slices.
         Sums sa = group_sums(alive, Sn, Tn);
-        if (alive && chosen) store_slices(slice_of(a0), min(slice_of(a1) + 1, 67), sa.s, sa.t, sa.n, K.fx, K.fy);
+        if (alive && chosen) store_slices(slice_of(a0, sp), min(slice_of(a1, sp) + 1, 67), sa.s, sa.t, sa.n, K.fx, K.fy);
         if (alive) { S = Sn; T = Tn; F = Fn; D = Dn; }
     }
 
@@ -2587,13 +2577,11 @@ void run_copy(bool inc, uint lx, uint ly)
     // No skip over the wave (0x4f14): with no lane that left, the block stores nothing.
     {
         Sums se = group_sums(exited, S, T);
-        if (exited && chosen) store_slices(slice_of(a0x), min(slice_of(lmul(asfloat(0x3e7851ebu), e1x)) + 1, 67), se.s, se.t, se.n, K.fx, K.fy);
+        if (exited && chosen) store_slices(slice_of(a0x, sp), min(slice_of(lmul(asfloat(0x3e7851ebu), e1x), sp) + 1, 67), se.s, se.t, se.n, K.fx, K.fy);
     }
 
     // 0x5344-0x57ac: what lies past the march, over all the copy's lanes, and the chosen lane's slices from its
     // far distance to the one B+0x180 holds for its 8 x 8 tile.
-    Raw a120 = rA_120;
-    float a120_0 = raw_f(a120, 0x0u), a120_4 = raw_f(a120, 0x4u);
     if (go) {
         Texture2D<float4> t120 = ResourceDescriptorHeap[sB_120];
         float3 far = t120.SampleLevel(samp_c, float2(K.u, K.v), 0.0f).xyz;    // 0x5368
@@ -2606,7 +2594,7 @@ void run_copy(bool inc, uint lx, uint ly)
         if (chosen) {
             Texture2D<float4> t180 = ResourceDescriptorHeap[sB_180];
             float tile = t180.Load(int3(K.px >> 3u, K.py >> 3u, 0)).x;     // 0x5690
-            store_slices(slice_of(K.dist), min(slice_of(tile) + 1, 67), sg.s, sg.t, sg.n, K.fx, K.fy);
+            store_slices(slice_of(K.dist, sp), min(slice_of(tile, sp) + 1, 67), sg.s, sg.t, sg.n, K.fx, K.fy);
         }
     }
 
@@ -2628,15 +2616,18 @@ void run_copy(bool inc, uint lx, uint ly)
 void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
 {
     uint lx = idx & 7u, ly = (idx >> 3u) & 7u;                    // console thread
-    if (idx == 0u) g_count = 0u;
-    GroupMemoryBarrierWithGroupSync();
-    // Each host wave's own dword of the meetings: its number in the order the waves take one.
-    uint first = 0u;
-    if (WaveIsFirstLane()) InterlockedAdd(g_count, 1u, first);
-    wave_id = WaveReadLaneFirst(first);
     wave_n = (64u + WaveGetLaneCount() - 1u) / WaveGetLaneCount();
+    if (wave_n == 1u) {
+        wave_id = 0u;
+    } else {
+        if (idx == 0u) g_count = 0u;
+        GroupMemoryBarrierWithGroupSync();
+        uint first = 0u;
+        if (WaveIsFirstLane()) InterlockedAdd(g_count, 1u, first);
+        wave_id = WaveReadLaneFirst(first);
+    }
     meet_set = 0u;
-    views_init();
+    views_init_entry();
 
 #ifdef TV_TILED_LOCAL_LIGHTS
     // 0x30-0x8c. The list grows backwards. Its entries are pixel origins,
@@ -2646,35 +2637,61 @@ void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
     uint slot = cbv_u(frame, 0xbcu) - 1u - (gid.x + ud[2].x);
     uint origin = asuint(tiles.Load(int(min(slot, MAX_ELEMENT))).x);
     uint2 block = uint2(origin & 0xffffu, origin >> 16u) >> 3u;
-    K = setup(lx, ly, uint3(block, 0u));
-
-    // 0x90-0x13c. Dword 6 selects the side of the depth comparison to write.
-    bool live = K.px < uint(cbv_f(frame, 0x10u)) && K.py < uint(cbv_f(frame, 0x14u));
-    bool selected = live && (K.front == (ud[1].z == 0u));
-    if (selected && K.dry) {
-        // 0x1e4-0x1f4. A dry lane in this pass also clears the depth target.
-        RWTexture2D<float4> scatter = ResourceDescriptorHeap[sB_260];
-        RWTexture2D<float4> transmittance = ResourceDescriptorHeap[sB_240];
-        RWTexture2D<float4> depth = ResourceDescriptorHeap[sB_1c0];
-        uint2 p = uint2(K.px, K.py);
-        scatter[p] = 0.0f;
-        transmittance[p] = float4(1.0f, 1.0f, 1.0f, 0.0f);
-        depth[p] = 0.0f;
+    uint px = (block.x << 3u) + lx, py = (block.y << 3u) + ly;
+    uint w = uint(cbv_f(frame, 0x10u)), h = uint(cbv_f(frame, 0x14u));
+    bool live = px < w && py < h;
+    float u = (float(px) + 0.5f) * cbv_f(frame, 0x18u);
+    float v = (float(py) + 0.5f) * cbv_f(frame, 0x1cu);
+    float4 g160 = 0.0f, g100 = 0.0f;
+    P float m18 = 0.0f, m19 = 0.0f;
+    bool front = false;
+    bool selected = false;
+    bool wet = false;
+    if (live) {
+        Texture2D<float4> t160 = ResourceDescriptorHeap[sB_160];
+        Texture2D<float4> t100 = ResourceDescriptorHeap[sB_100];
+        g160 = t160.GatherRed(samp_a, float2(u, v));
+        g100 = t100.GatherRed(samp_a, float2(u, v));
+        m18 = fmax_c(fmax_c(fmax_c(g160.x, g160.y), g160.z), g160.w);
+        m19 = fmax_c(fmax_c(fmax_c(g100.x, g100.y), g100.z), g100.w);
+        front = m18 > m19;
+        float4 g = front ? g160 : g100;
+        bool dry = all(g == 0.0f);
+        selected = (front == (ud[1].z == 0u));
+        if (selected && dry) {
+            // 0x1e4-0x1f4. A dry lane in this pass also clears the depth target.
+            RWTexture2D<float4> scatter = ResourceDescriptorHeap[sB_260];
+            RWTexture2D<float4> transmittance = ResourceDescriptorHeap[sB_240];
+            RWTexture2D<float4> depth = ResourceDescriptorHeap[sB_1c0];
+            uint2 p = uint2(px, py);
+            scatter[p] = 0.0f;
+            transmittance[p] = float4(1.0f, 1.0f, 1.0f, 0.0f);
+            depth[p] = 0.0f;
+        }
+        wet = selected && !dry;
     }
-    run_copy(selected && !K.dry, lx, ly);
+    if (!group_any(wet)) return;
+    views_init_march();
+    K = (Setup)0;
+    if (wet) K = setup_wet(px, py, u, v, g160, g100, front, m18);
+    run_copy(wet, lx, ly);
 #else
     // 0x0-0x190: the pixel, its depths, and which copy takes it.
     Cbv b2c0 = cB_2c0;
     uint px = (gid.x << 3u) + lx, py = (gid.y << 3u) + ly;
     uint w = uint(cbv_f(b2c0, 0x10u)), h = uint(cbv_f(b2c0, 0x14u));   // 0x54, 0x58
     bool live = !(w <= px || h <= py);                            // 0x5c-0x74
-    K = setup(lx, ly, gid);
+    float u = (float(px) + 0.5f) * cbv_f(b2c0, 0x18u);
+    float v = (float(py) + 0.5f) * cbv_f(b2c0, 0x1cu);
+    float4 g160 = 0.0f, g100 = 0.0f;
+    P float m18 = 0.0f, m19 = 0.0f;
+    bool front = false;
     bool copy1 = false, copy2 = false;
     if (live) {
         Texture2D<float4> t160 = ResourceDescriptorHeap[sB_160];
         Texture2D<float4> t100 = ResourceDescriptorHeap[sB_100];
-        float4 g160 = t160.GatherRed(samp_a, float2(K.u, K.v));   // 0xc0
-        float4 g100 = t100.GatherRed(samp_a, float2(K.u, K.v));   // 0xc8
+        g160 = t160.GatherRed(samp_a, float2(u, v));              // 0xc0
+        g100 = t100.GatherRed(samp_a, float2(u, v));              // 0xc8
         bool dry160 = g160.x == 0.0f && g160.y == 0.0f && g160.z == 0.0f && g160.w == 0.0f;   // 0xd4-0x100
         bool dry100 = g100.x == 0.0f && g100.y == 0.0f && g100.z == 0.0f && g100.w == 0.0f;   // 0x10c-0x134
         if (dry160 && dry100) {
@@ -2682,11 +2699,22 @@ void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
             RWTexture2D<float4> o240 = ResourceDescriptorHeap[sB_240];
             o260[uint2(px, py)] = float4(0.0f, 0.0f, 0.0f, 0.0f);   // 0x178
             o240[uint2(px, py)] = float4(1.0f, 1.0f, 1.0f, 0.0f);   // 0x180
+        } else {
+            m18 = fmax_c(fmax_c(fmax_c(g160.x, g160.y), g160.z), g160.w);
+            m19 = fmax_c(fmax_c(fmax_c(g100.x, g100.y), g100.z), g100.w);
+            front = m18 > m19;
+            copy1 = dry160 && !dry100;
+            copy2 = !dry160;
         }
-        copy1 = dry160 && !dry100;
-        copy2 = !dry160;
     }
-    run_copy(copy1, lx, ly);                                      // 0x194-0x587c
-    run_copy(copy2, lx, ly);                                      // 0x5888-0xaef0
+    bool any_wet = copy1 || copy2;
+    if (!group_any(any_wet)) return;
+    views_init_march();
+    K = (Setup)0;
+    if (any_wet) K = setup_wet(px, py, u, v, g160, g100, front, m18);
+    [loop]
+    for (uint ci = 0u; ci < 2u; ci++) {
+        run_copy(ci == 0u ? copy1 : copy2, lx, ly);
+    }
 #endif
 }

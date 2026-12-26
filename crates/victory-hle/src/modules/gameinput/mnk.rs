@@ -124,7 +124,13 @@ impl MouseButtons {
     }
 
     fn take(&self, shift: u32, now: u64) -> u32 {
-        let bits = self.bits.fetch_and(!(0xff << shift), Acquire);
+        // Avoid an unconditional LOCK AND when no click edge is pending (99%+ of polls).
+        let observed = self.bits.load(Acquire);
+        let bits = if (observed >> shift) & 0xff != 0 {
+            self.bits.fetch_and(!(0xff << shift), Acquire)
+        } else {
+            observed
+        };
         let mut held = bits & 0xff;
         let mut pending = (bits >> shift) & 0xff & !held;
         while pending != 0 {
@@ -574,29 +580,31 @@ LookRight = L
 
 /// The native look's settings; `None` while mouse and keyboard is off.
 pub(crate) fn aim_settings() -> Option<AimSettings> {
-    load_bindings().map(|b| b.aim)
+    with_bindings(|b| b.aim)
 }
 
 /// Vehicle driving and camera auto-center settings; `None` while mouse and keyboard is off.
 pub(crate) fn vehicle_settings() -> Option<VehicleSettings> {
-    load_bindings().map(|b| b.vehicle)
+    with_bindings(|b| b.vehicle)
 }
 
 /// Surgical native-action bridge settings; `None` while mouse and keyboard is off.
 pub(crate) fn native_action_settings() -> Option<NativeActionSettings> {
-    load_bindings().map(|b| b.native_actions)
+    with_bindings(|b| b.native_actions)
 }
 
 /// The native slots poll independently from the virtual pad. Apply the
 /// same pilot overrides there so G cannot toggle gear and QuickThrow together.
 pub(crate) fn pilot_native_actions(cfg: NativeActionSettings, held: impl Fn(u8) -> bool) -> NativeActionSettings {
-    let Some(b) = load_bindings() else { return cfg };
-    let manual = manual_stick_held(&b, user_unlocked(), &held);
-    let seat = control_seat(
-        Seat::AircraftPilot, crate::vehicle::keyboard_driving(), force_on_foot_mode() || manual,
-        crate::native_actions::right_stick_context(|| Seat::AircraftPilot),
-    );
-    if seat == Seat::AircraftPilot { b.flight.native(cfg) } else { cfg }
+    with_bindings(|b| {
+        let manual = manual_stick_held(b, user_unlocked(), &held);
+        let seat = control_seat(
+            Seat::AircraftPilot, crate::vehicle::keyboard_driving(), force_on_foot_mode() || manual,
+            crate::native_actions::right_stick_context(|| Seat::AircraftPilot),
+        );
+        if seat == Seat::AircraftPilot { b.flight.native(cfg) } else { cfg }
+    })
+    .unwrap_or(cfg)
 }
 
 fn flag(input: &str) -> Option<bool> {
@@ -1400,27 +1408,37 @@ fn store() -> Option<&'static LiveStore> {
         .as_ref()
 }
 
-/// Thread-local cached bindings snapshot (never locks `store()` on the 8 ms poll
-/// unless the file or in-game controls changed).
-fn load_bindings() -> Option<Arc<Bindings>> {
+/// Borrows the thread-local cached `Arc<Bindings>` snapshot without touching
+/// the shared mutex or refcount unless the config revision changed.
+fn with_bindings_arc<R>(f: impl FnOnce(&Arc<Bindings>) -> R) -> Option<R> {
     let live = store()?;
     thread_local! {
         static CACHE: std::cell::RefCell<Option<(u64, Arc<Bindings>)>> = const { std::cell::RefCell::new(None) };
     }
     let rev = CONFIG_REV.load(Acquire);
     CACHE.with(|cell| {
-        if let Some((cached_rev, ref b)) = *cell.borrow()
-            && cached_rev == rev
-        {
-            return Some(Arc::clone(b));
+        let needs_refresh = !matches!(&*cell.borrow(), Some((cached_rev, _)) if *cached_rev == rev);
+        if needs_refresh {
+            let guard = live.bindings.lock().unwrap_or_else(|e| e.into_inner());
+            let b = Arc::clone(&guard);
+            let cur_rev = CONFIG_REV.load(Acquire);
+            drop(guard);
+            *cell.borrow_mut() = Some((cur_rev, b));
         }
-        let guard = live.bindings.lock().unwrap_or_else(|e| e.into_inner());
-        let b = Arc::clone(&guard);
-        let cur_rev = CONFIG_REV.load(Acquire);
-        drop(guard);
-        *cell.borrow_mut() = Some((cur_rev, Arc::clone(&b)));
-        Some(b)
+        cell.borrow().as_ref().map(|(_, b)| f(b))
     })
+}
+
+/// Borrows the thread-local cached bindings snapshot without cloning/dropping
+/// the shared `Arc<Bindings>` refcount across cores on every hot poll.
+fn with_bindings<R>(f: impl FnOnce(&Bindings) -> R) -> Option<R> {
+    with_bindings_arc(|b| f(b))
+}
+
+/// Thread-local cached bindings snapshot (never locks `store()` on the 8 ms poll
+/// unless the file or in-game controls changed).
+fn load_bindings() -> Option<Arc<Bindings>> {
+    with_bindings_arc(Arc::clone)
 }
 
 impl LiveStore {

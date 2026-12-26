@@ -185,6 +185,17 @@ impl NativeProgram {
         }
         code
     }
+
+    /// Borrowed view of [`Self::patched_code`] when neither PS export patches
+    /// nor host-active `by_hash` code replacements apply, avoiding a full
+    /// shader-binary clone on every `spill::build`.
+    pub fn patched_code_cow(&self) -> std::borrow::Cow<'_, [u8]> {
+        let has_ps_patches = matches!(&self.io, StageIo::Ps { patches, .. } if !patches.is_empty());
+        if !has_ps_patches && !crate::emit::by_hash::needs_code_replacement(&self.code) {
+            return std::borrow::Cow::Borrowed(&self.code);
+        }
+        std::borrow::Cow::Owned(self.patched_code())
+    }
 }
 
 /// What a semantic is, as the stage data names it.
@@ -482,7 +493,7 @@ fn inflate_zlib_exact(source: &[u8], expected: usize) -> Option<Vec<u8>> {
         }
         if out_pos == out.len() {
             let next_len = if out.is_empty() {
-                expected.min(source.len().saturating_mul(4).max(4096))
+                expected.min(source.len().saturating_mul(6).max(8192))
             } else {
                 out.len().saturating_mul(2).min(expected)
             };
@@ -651,9 +662,17 @@ fn ps_io(data: &[u8], code_len: usize) -> Result<StageIo, ShaderError> {
             return Err(Malformed("export patch outside the code"));
         }
         let full = at + 4 + PATCH_FULL * PATCH_SLOT_DWORDS * 4;
-        let code = (0..size)
-            .map(|i| u32_at(data, full + 4 * i))
-            .collect::<Result<_, _>>()?;
+        let end = size
+            .checked_mul(4)
+            .and_then(|n| full.checked_add(n))
+            .ok_or(Malformed("truncated"))?;
+        let patch_bytes = data.get(full..end).ok_or(Malformed("truncated"))?;
+        let code = patch_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&b| u32::from_le_bytes(b))
+            .collect();
         patches.push(ExportPatch {
             mrt: mrt as u8,
             offset,

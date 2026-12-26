@@ -162,10 +162,6 @@ struct SPIRV_Cross_Input
     uint gl_LocalInvocationIndex : SV_GroupIndex;
 };
 
-groupshared uint _50[512];
-static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1538;
-static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1868;
-static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1956;
 
 void comp_main()
 {
@@ -833,86 +829,18 @@ void comp_main()
                                         float _1519 = mad(9.9999997473787516355514526367188e-05f, _767, _1337);
                                         float _1521 = mad(9.9999997473787516355514526367188e-05f, _757, _1333);
                                         uint _1522 = asuint(_1521);
-                                        _50[(countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u] = 4294967295u;
                                         float _1535 = asfloat(_1316);
                                         bool _1569 = ((((((0.0f <= _1535) && (!(isnan(_1521) || isnan(_1521)))) && (!(isnan(_1519) || isnan(_1519)))) && (!(isnan(_1517) || isnan(_1517)))) && (!(isnan(_757) || isnan(_757)))) && (!(isnan(_767) || isnan(_767)))) && (!(isnan(_773) || isnan(_773)));
+                                        RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1538;
                                         if (_1569)
                                         {
                                             RayDesc _6ident = {float3(_1521, _1519, _1517), 0.0f, float3(_757, _767, _773), _1535};
                                             // Site 1 (console entry 0xb98): structure view 0, flags RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0xd8; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
                                             _1538.TraceRayInline(_35, force_opaque(16u), 216u, _6ident);
+                                            _1538.Proceed();
                                         }
                                         uint site1_count = 0u;
                                         uint site1_cap = 0u;
-                                        for (;;)
-                                        {
-                                            bool _1576;
-                                            if (_1569)
-                                            {
-                                                bool _1575 = _1538.Proceed();
-                                                _1576 = _1575;
-                                            }
-                                            else
-                                            {
-                                                _1576 = false;
-                                            }
-                                            if (!(0u != uint(_1576)))
-                                            {
-                                                break;
-                                            }
-                                            // The title's stop (console 0xd54 counts, 0xd5c compares with the cap): the
-                                            // count reaching the cap ends the walk with the cap flag all ones (0xd7c).
-                                            site1_count = site1_count + 1u;
-                                            if (walk_cap <= site1_count)
-                                            {
-                                                _1538.Abort();
-                                                site1_cap = 4294967295u;
-                                                break;
-                                            }
-                                            uint _1623 = _1538.CandidateInstanceContributionToHitGroupIndex();
-                                            uint _1624 = _1538.CandidateGeometryIndex();
-                                            uint _1629 = (((_1624 << 8u) >> 8u) + (16777215u & _1623)) * 116u;
-                                            uint _1635 = asuint(asfloat(table_lists.Load<uint>((_1248 >> 2u) * 4 + 0)));
-                                            uint _1643 = asuint(asfloat(view_shifts.Load<uint>((min((min(_1635, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-                                            uint _1644 = _1629 + _1643;
-                                            uint _1647 = min(_1635, 999999u);
-                                            uint _1654 = asuint(asfloat(heap_ByteAddressBuffer(_1647).Load<uint>((min(((_1644 < _1643) ? _1629 : _1644), 2147483584u) >> 2u) * 4 + 0)));
-                                            uint _1674;
-                                            if (0u == (4096u & _1654))
-                                            {
-                                                uint _1658 = 2048u & _1654;
-                                                bool _1660 = 0u == _1658;
-                                                uint _1671;
-                                                if (_1660)
-                                                {
-                                                    uint _1661 = 245760u & _1654;
-                                                    bool _1663 = 0u == _1661;
-                                                    uint _2863;
-                                                    if (_1663)
-                                                    {
-                                                        _2863 = _1663 ? ((_1663 && (0u == (_1663 ? (512u & _1654) : _1654))) ? 4294967295u : 0u) : _1661;
-                                                    }
-                                                    else
-                                                    {
-                                                        _2863 = 0u;
-                                                    }
-                                                    _1671 = _2863;
-                                                }
-                                                else
-                                                {
-                                                    _1671 = _1658;
-                                                }
-                                                _1674 = (!_1660) ? 0u : _1671;
-                                            }
-                                            else
-                                            {
-                                                _1674 = 0u;
-                                            }
-                                            if (_1674 == 4294967295u)
-                                            {
-                                                _1538.CommitNonOpaqueTriangleHit();
-                                            }
-                                        }
                                         uint _2822;
                                         uint _2828;
                                         uint _2834;
@@ -1170,88 +1098,20 @@ void comp_main()
                                             uint _1854 = uint(_1852);
                                             uint _1856 = uint(_1852 >> 32ull);
                                             uint _1865 = (countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u;
-                                            _50[_1865] = 4294967295u;
                                             float _1867 = asfloat(_1687);
                                             bool _1888 = !(isnan(_757) || isnan(_757));
                                             bool _1893 = !(isnan(_767) || isnan(_767));
                                             bool _1898 = !(isnan(_773) || isnan(_773));
                                             bool _1899 = ((((((0.0f <= _1867) && (!(isnan(_1845) || isnan(_1845)))) && (!(isnan(_1844) || isnan(_1844)))) && (!(isnan(_1843) || isnan(_1843)))) && _1888) && _1893) && _1898;
+                                            RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1868;
                                             if (_1899)
                                             {
                                                 RayDesc _7ident = {float3(_1845, _1844, _1843), 0.0f, float3(_757, _767, _773), _1867};
                                                 // Site 2 (console entry 0x1728): structure view 1, flags RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0xd8; its candidate body runs in the Proceed() loop.
                                                 _1868.TraceRayInline(_36, force_opaque(16u), 216u, _7ident);
+                                                _1868.Proceed();
                                             }
                                             uint site23_count = 0u;
-                                            for (;;)
-                                            {
-                                                bool _1905;
-                                                if (_1899)
-                                                {
-                                                    bool _1904 = _1868.Proceed();
-                                                    _1905 = _1904;
-                                                }
-                                                else
-                                                {
-                                                    _1905 = false;
-                                                }
-                                                if (!(0u != uint(_1905)))
-                                                {
-                                                    break;
-                                                }
-                                                // The title's stop (console 0x1728 counts, 0x18ec compares with the
-                                                // cap): the walk goes on while the count is below the cap; the count is
-                                                // read after site 2 or 3 (0x29dc).
-                                                site23_count = site23_count + 1u;
-                                                if (!(walk_cap > site23_count))
-                                                {
-                                                    _1868.Abort();
-                                                    break;
-                                                }
-                                                uint _2085 = _1868.CandidateInstanceContributionToHitGroupIndex();
-                                                uint _2086 = _1868.CandidateGeometryIndex();
-                                                uint _2091 = (((_2086 << 8u) >> 8u) + (16777215u & _2085)) * 116u;
-                                                uint _2096 = asuint(asfloat(table_lists.Load<uint>((_1248 >> 2u) * 4 + 0)));
-                                                uint _2104 = asuint(asfloat(view_shifts.Load<uint>((min((min(_2096, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-                                                uint _2105 = _2091 + _2104;
-                                                uint _2108 = min(_2096, 999999u);
-                                                uint _2115 = asuint(asfloat(heap_ByteAddressBuffer(_2108).Load<uint>((min(((_2105 < _2104) ? _2091 : _2105), 2147483584u) >> 2u) * 4 + 0)));
-                                                uint _2132;
-                                                if (0u == (4096u & _2115))
-                                                {
-                                                    uint _2118 = 2048u & _2115;
-                                                    bool _2119 = 0u == _2118;
-                                                    uint _2129;
-                                                    if (_2119)
-                                                    {
-                                                        uint _2120 = 245760u & _2115;
-                                                        bool _2121 = 0u == _2120;
-                                                        uint _2807;
-                                                        if (_2121)
-                                                        {
-                                                            _2807 = _2121 ? ((_2121 && (0u == (_2121 ? (512u & _2115) : _2115))) ? 4294967295u : 0u) : _2120;
-                                                        }
-                                                        else
-                                                        {
-                                                            _2807 = 0u;
-                                                        }
-                                                        _2129 = _2807;
-                                                    }
-                                                    else
-                                                    {
-                                                        _2129 = _2118;
-                                                    }
-                                                    _2132 = (!_2119) ? 0u : _2129;
-                                                }
-                                                else
-                                                {
-                                                    _2132 = 0u;
-                                                }
-                                                if (_2132 == 4294967295u)
-                                                {
-                                                    _1868.CommitNonOpaqueTriangleHit();
-                                                }
-                                            }
                                             uint _2788;
                                             uint _2795;
                                             uint _2802;
@@ -1315,83 +1175,16 @@ void comp_main()
                                                         float _1945 = mad(_1940, _767, _1844);
                                                         float _1946 = mad(_1940, _773, _1843);
                                                         uint64_t _1952 = (uint64_t(_133) | (uint64_t(_134 & 65535u) << 32ull)) >> 8ull;
-                                                        _50[_1865] = 4294967295u;
                                                         bool _1975 = ((((((0.0f <= _1941) && (!(isnan(_1944) || isnan(_1944)))) && (!(isnan(_1945) || isnan(_1945)))) && (!(isnan(_1946) || isnan(_1946)))) && _1888) && _1893) && _1898;
+                                                        RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1956;
                                                         if (_1975)
                                                         {
                                                             RayDesc _8ident = {float3(_1944, _1945, _1946), 0.0f, float3(_757, _767, _773), _1941};
                                                             // Site 3 (console entry 0x2108): structure view 0, flags RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0xd8; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
                                                             _1956.TraceRayInline(_35, force_opaque(16u), 216u, _8ident);
+                                                            _1956.Proceed();
                                                         }
                                                         site23_count = 0u;
-                                                        for (;;)
-                                                        {
-                                                            bool _1981;
-                                                            if (_1975)
-                                                            {
-                                                                bool _1980 = _1956.Proceed();
-                                                                _1981 = _1980;
-                                                            }
-                                                            else
-                                                            {
-                                                                _1981 = false;
-                                                            }
-                                                            if (!(0u != uint(_1981)))
-                                                            {
-                                                                break;
-                                                            }
-                                                            // The title's stop (console 0x2108 counts, 0x22cc compares with the cap): as site 2's, from 0 again
-                                                            // (0x20e4).
-                                                            site23_count = site23_count + 1u;
-                                                            if (!(walk_cap > site23_count))
-                                                            {
-                                                                _1956.Abort();
-                                                                break;
-                                                            }
-                                                            uint _2035 = _1956.CandidateInstanceContributionToHitGroupIndex();
-                                                            uint _2036 = _1956.CandidateGeometryIndex();
-                                                            uint _2041 = (((_2036 << 8u) >> 8u) + (16777215u & _2035)) * 116u;
-                                                            uint _2046 = asuint(asfloat(table_lists.Load<uint>((_1248 >> 2u) * 4 + 0)));
-                                                            uint _2054 = asuint(asfloat(view_shifts.Load<uint>((min((min(_2046, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-                                                            uint _2055 = _2041 + _2054;
-                                                            uint _2058 = min(_2046, 999999u);
-                                                            uint _2065 = asuint(asfloat(heap_ByteAddressBuffer(_2058).Load<uint>((min(((_2055 < _2054) ? _2041 : _2055), 2147483584u) >> 2u) * 4 + 0)));
-                                                            uint _2082;
-                                                            if (0u == (4096u & _2065))
-                                                            {
-                                                                uint _2068 = 2048u & _2065;
-                                                                bool _2069 = 0u == _2068;
-                                                                uint _2079;
-                                                                if (_2069)
-                                                                {
-                                                                    uint _2070 = 245760u & _2065;
-                                                                    bool _2071 = 0u == _2070;
-                                                                    uint _2808;
-                                                                    if (_2071)
-                                                                    {
-                                                                        _2808 = _2071 ? ((_2071 && (0u == (_2071 ? (512u & _2065) : _2065))) ? 4294967295u : 0u) : _2070;
-                                                                    }
-                                                                    else
-                                                                    {
-                                                                        _2808 = 0u;
-                                                                    }
-                                                                    _2079 = _2808;
-                                                                }
-                                                                else
-                                                                {
-                                                                    _2079 = _2068;
-                                                                }
-                                                                _2082 = (!_2069) ? 0u : _2079;
-                                                            }
-                                                            else
-                                                            {
-                                                                _2082 = 0u;
-                                                            }
-                                                            if (_2082 == 4294967295u)
-                                                            {
-                                                                _1956.CommitNonOpaqueTriangleHit();
-                                                            }
-                                                        }
                                                         uint _2809;
                                                         uint _2811;
                                                         uint _2813;

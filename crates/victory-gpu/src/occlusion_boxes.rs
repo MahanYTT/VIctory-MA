@@ -343,16 +343,20 @@ struct PSIn {
 [earlydepthstencil]
 void main(PSIn input) {
     uint inst = input.inst_id & 0xFFu;
-    uint2 tile = uint2(input.pos.xy) >> 3u;
-    uint stripe = (tile.x + tile.y * 5u) & 15u;
-    uint slot = (stripe << 8u) + inst;
-    uint prev;
     if ((input.inst_id & 0x80000000u) != 0u) {
+        // Binary mode only checks non-zero: pin to one canonical stripe per
+        // instance so the first visible pixel silences all later tiles via L1/L2.
+        uint slot = (((inst * 7u) & 15u) << 8u) + inst;
         if (g_counters[slot] == 0u) {
-            InterlockedOr(g_counters[slot], 1u, prev);
+            InterlockedOr(g_counters[slot], 1u);
         }
     } else {
-        InterlockedAdd(g_counters[slot], 1u, prev);
+        uint2 tile = uint2(input.pos.xy) >> 3u;
+        // Permute stripe by odd multiplier `7u` per instance so overlapping boxes
+        // in the same 8x8 tile hit distinct 64B cache lines instead of contending.
+        uint stripe = (tile.x + tile.y * 5u + inst * 7u) & 15u;
+        uint slot = (stripe << 8u) + inst;
+        InterlockedAdd(g_counters[slot], 1u);
     }
 }
 "#;
@@ -392,18 +396,25 @@ void main(uint3 id : SV_DispatchThreadID) {
         }
         return;
     }
+    uint vals[16];
     uint sum_lo = 0u;
     uint sum_hi = 0u;
     [unroll]
     for (uint s = 0u; s < 16u; ++s) {
-        uint slot = (s << 8u) + inst;
-        uint val = g_counters[slot];
-        g_counters[slot] = 0u;
+        uint val = g_counters[(s << 8u) + inst];
+        vals[s] = val;
         uint next_lo = sum_lo + val;
         if (next_lo < sum_lo) {
             sum_hi += 1u;
         }
         sum_lo = next_lo;
+    }
+    // Only clear non-zero stripes so occluded/binary boxes avoid 15-16 dirty L2 writes.
+    [unroll]
+    for (uint s = 0u; s < 16u; ++s) {
+        if (vals[s] != 0u) {
+            g_counters[(s << 8u) + inst] = 0u;
+        }
     }
     if (is_binary_instance(inst)) {
         sum_lo = (sum_lo != 0u || sum_hi != 0u) ? 1u : 0u;
@@ -1107,8 +1118,9 @@ pub(crate) struct Batcher {
     state: Option<BatchState>,
     open_pso: Option<ID3D12PipelineState>,
     active_list_id: u64,
-    counter: Option<Arc<CounterLease>>,
-    counter_used_on_list: bool,
+    counters: [Option<Arc<CounterLease>>; 2],
+    counter_used_on_list: [bool; 2],
+    counter_next: usize,
     upload: Option<ActiveUpload>,
     readback: Option<ActiveReadback>,
 }
@@ -1264,24 +1276,27 @@ impl Batcher {
         let id = list.id();
         if self.active_list_id != id {
             self.active_list_id = id;
-            self.counter = None;
-            self.counter_used_on_list = false;
+            self.counters = [None, None];
+            self.counter_used_on_list = [false, false];
+            self.counter_next = 0;
             self.upload = None;
             self.readback = None;
         }
     }
 
-    fn acquire_counter(&mut self, host: &Host, list: &HostList) -> Option<Arc<CounterLease>> {
-        if let Some(existing) = &self.counter {
-            return Some(Arc::clone(existing));
+    fn acquire_counter(&mut self, host: &Host, list: &HostList) -> Option<(Arc<CounterLease>, usize)> {
+        let bank = self.counter_next;
+        self.counter_next ^= 1;
+        if let Some(existing) = &self.counters[bank] {
+            return Some((Arc::clone(existing), bank));
         }
         let chunk = alloc_counter_chunk(host)?;
         let lease = Arc::new(CounterLease::new(chunk));
         list.keep(&lease.chunk().resource);
         list.hold(Box::new(Arc::clone(&lease)));
-        self.counter = Some(Arc::clone(&lease));
-        self.counter_used_on_list = false;
-        Some(lease)
+        self.counters[bank] = Some(Arc::clone(&lease));
+        self.counter_used_on_list[bank] = false;
+        Some((lease, bank))
     }
 
     fn reserve_upload(
@@ -1346,9 +1361,14 @@ impl Batcher {
     /// in a batch that failed host setup or allocation, preventing false-zero
     /// occlusion culling.
     fn fail_safe_answers(list: &HostList, draws: &[BoxDraw]) {
+        let mut last_answers: usize = 0;
         for draw in draws {
             if let Some(answers) = &draw.answers {
-                list.queries().hold(Arc::clone(answers));
+                let ptr = Arc::as_ptr(answers) as usize;
+                if ptr != last_answers {
+                    last_answers = ptr;
+                    list.queries().hold(Arc::clone(answers));
+                }
             }
             if draw.answer_ptr != 0 {
                 list.defer_write(
@@ -1403,7 +1423,7 @@ impl Batcher {
             Self::fail_safe_answers(list, draws);
             return false;
         };
-        let Some(counter_lease) = self.acquire_counter(host, list) else {
+        let Some((counter_lease, counter_bank)) = self.acquire_counter(host, list) else {
             Self::fail_safe_answers(list, draws);
             return false;
         };
@@ -1458,7 +1478,7 @@ impl Batcher {
                 [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING],
                 [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
             );
-        } else if self.counter_used_on_list {
+        } else if self.counter_used_on_list[counter_bank] {
             emit_buffer_barrier(
                 list,
                 &counter.resource,
@@ -1466,7 +1486,7 @@ impl Batcher {
                 [ACCESS_COPY_SOURCE, ACCESS_UNORDERED_ACCESS],
             );
         }
-        self.counter_used_on_list = true;
+        self.counter_used_on_list[counter_bank] = true;
 
         // 1. Single instanced early-Z draw outside any active title hardware query.
         crate::draw::reset_vrs_1x1(&list.list7);
@@ -1538,9 +1558,14 @@ impl Batcher {
         }
 
         // 5. Register GPU-completion writebacks matching `query::OnList`.
+        let mut last_answers: usize = 0;
         for (i, draw) in draws.iter().enumerate() {
             if let Some(answers) = &draw.answers {
-                list.queries().hold(Arc::clone(answers));
+                let ptr = Arc::as_ptr(answers) as usize;
+                if ptr != last_answers {
+                    last_answers = ptr;
+                    list.queries().hold(Arc::clone(answers));
+                }
             }
             if draw.answer_ptr != 0 {
                 let dst = draw.answer_ptr as *mut u8;
@@ -1578,8 +1603,9 @@ impl Batcher {
         self.state = None;
         self.open_pso = None;
         self.active_list_id = 0;
-        self.counter = None;
-        self.counter_used_on_list = false;
+        self.counters = [None, None];
+        self.counter_used_on_list = [false, false];
+        self.counter_next = 0;
         self.upload = None;
         self.readback = None;
     }

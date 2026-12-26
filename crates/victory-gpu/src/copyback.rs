@@ -243,17 +243,23 @@ pub(crate) fn behind<'a>(
     };
     let frame = crate::frame::current();
     // Every host texture copied, once.
-    let mut sources: Vec<&Arc<HostTexture>> = Vec::new();
-    for (_, copy) in &kept {
-        if !sources.iter().any(|s| Arc::ptr_eq(s, copy)) {
-            sources.push(copy);
+    let mut sources: Vec<&Arc<HostTexture>> = Vec::with_capacity(kept.len().min(32));
+    if kept.len() <= 16 {
+        for (_, copy) in &kept {
+            if !sources.iter().any(|s| Arc::ptr_eq(s, copy)) {
+                sources.push(copy);
+            }
         }
+    } else {
+        sources.extend(kept.iter().map(|(_, copy)| copy));
+        sources.sort_unstable_by_key(|s| Arc::as_ptr(s) as usize);
+        sources.dedup_by(|a, b| Arc::ptr_eq(a, b));
     }
     // Behind the runs' lists each is in the layouts they leave it in
     // (`crate::host` applied them as it took the lists): taken to where a
     // copy reads it, where those do not hold that, and back.
-    let mut to = Vec::new();
-    let mut from = Vec::new();
+    let mut to = Vec::with_capacity(sources.len() * 2);
+    let mut from = Vec::with_capacity(sources.len() * 2);
     for copy in &sources {
         let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
         if !there.is_empty() {
@@ -265,10 +271,12 @@ pub(crate) fn behind<'a>(
     tail.mark("layer: copies back behind the lists");
     let list = tail.list();
     // The textures are live (the runs and the work hold them).
+    // Record buffer readback copies before the post-copy texture transitions so
+    // the GPU can overlap texture and buffer DMAs instead of stalling on `from`.
     crate::barriers::record_textures(list, &to);
     buffers::record(list, &kept);
-    crate::barriers::record_textures(list, &from);
     readbacks::record(list, &buffer_copies);
+    crate::barriers::record_textures(list, &from);
     tail.finish_mark();
     readbacks::recorded(last, buffer_copies, frame);
     buffers::sent(&kept, frame);

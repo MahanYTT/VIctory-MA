@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use super::{GROUP_DIM, Mode, Pass, source};
+use super::{GROUP_DIM, Mode, Pass, TILE_GROUP_DIM, source};
 use victory_shader::emit::validator::Validator;
 use windows::core::s;
 
@@ -130,6 +130,7 @@ pub(super) fn live<'a>(
 ) -> Option<(
     &'a windows::Win32::Graphics::Direct3D12::ID3D12PipelineState,
     &'static str,
+    u32,
 )> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -152,7 +153,11 @@ pub(super) fn live<'a>(
         })
         .as_ref()?;
     let (name, use_tile) = live_arm(NEXT.fetch_add(1, Ordering::Relaxed));
-    Some((if use_tile { tiled } else { baseline }, name))
+    Some((
+        if use_tile { tiled } else { baseline },
+        name,
+        if use_tile { TILE_GROUP_DIM } else { GROUP_DIM },
+    ))
 }
 
 /// Runs in its own process. No title, game assets, profile or cache is required.
@@ -189,8 +194,17 @@ pub fn run(path: &Path, out: &Path, shader: Option<&Path>, blocks: u32) -> Resul
         return Err("candidate bytecode equals the baseline".into());
     }
     let wrong = compile(WRONG)?;
-    let mut engine =
-        device::Engine::new(device, pass, &[baseline, baseline, &replacement, &wrong])?;
+    let candidate_dim = if shader.is_some() { GROUP_DIM } else { TILE_GROUP_DIM };
+    let mut engine = device::Engine::new(
+        device,
+        pass,
+        &[
+            (baseline, GROUP_DIM),
+            (baseline, GROUP_DIM),
+            (&replacement, candidate_dim),
+            (&wrong, GROUP_DIM),
+        ],
+    )?;
     let clock = telemetry::Clock::new(device);
     let hashes = [blake3::hash(baseline), blake3::hash(&replacement)];
     let frequency = engine.frequency();

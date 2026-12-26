@@ -88,7 +88,8 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET,
-    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12Fence,
+    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, D3D12_TEXTURE_COPY_LOCATION,
+    D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, ID3D12CommandAllocator, ID3D12Fence,
     ID3D12GraphicsCommandList, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
@@ -693,24 +694,47 @@ fn input_copies(epoch: u64, depth: &ID3D12Resource, vectors: &ID3D12Resource) ->
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
     // As the title's, less what only its own use needs: a copy is written
-    // by copies and read by the feature.
+    // by copies and read by the feature. Subresource-0-only 2D targets drop
+    // unused mip chains/slices and skip ALLOW_DEPTH_STENCIL on typeless formats
+    // (avoiding HTILE/HiZ metadata on SRV-only copies).
     let like = |mut desc: D3D12_RESOURCE_DESC| {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_D24_UNORM_S8_UINT,
+            DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+        };
+        if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.SampleDesc.Count == 1 {
+            desc.MipLevels = 1;
+            desc.DepthOrArraySize = 1;
+        }
         desc.Alignment = 0;
-        desc.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        let requires_ds = matches!(
+            desc.Format,
+            DXGI_FORMAT_D16_UNORM
+                | DXGI_FORMAT_D24_UNORM_S8_UINT
+                | DXGI_FORMAT_D32_FLOAT
+                | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+        );
+        desc.Flags = if requires_ds {
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+        } else {
+            D3D12_RESOURCE_FLAG_NONE
+        };
         desc
     };
     let made_for = [like(depth_desc), like(vectors_desc)];
-    let mut pool = current_inputs(&COPIES, &INPUT_EPOCH, epoch)?;
+    let pool = current_inputs(&COPIES, &INPUT_EPOCH, epoch)?;
     if !wants_inputs() {
         return None;
     }
     // Arm before allocation, including reuse and failed or stale recordings.
     TRIM.store(true, Release);
-    let replace = match copy_slot(&pool, |copies| copies.made_for == made_for)? {
-        CopySlot::Reuse(index) => return Some(pool[index].clone()),
-        CopySlot::Replace(index) => Some(index),
-        CopySlot::New => None,
-    };
+    let slot = copy_slot(&pool, |copies| copies.made_for == made_for)?;
+    if let CopySlot::Reuse(index) = slot {
+        return Some(pool[index].clone());
+    }
+    // Allocate committed VRAM textures and set residency outside `COPIES` so
+    // concurrent command-list recording threads never stall on kernel allocs.
+    drop(pool);
     let made = Arc::new(InputCopies {
         depth: texture(&made_for[0], INPUT_REST)?,
         vectors: texture(&made_for[1], INPUT_REST)?,
@@ -722,11 +746,35 @@ fn input_copies(epoch: u64, depth: &ID3D12Resource, vectors: &ID3D12Resource) ->
         motion_vectors = format_args!("{}x{} format {}", vectors_key.0, vectors_key.1, vectors_key.2),
         "frame generation: copies of the frame's depth and motion vectors made"
     );
-    if let Some(index) = replace {
-        pool[index] = made.clone();
-    } else {
-        pool.push(made.clone());
+    let Some(mut pool) = current_inputs(&COPIES, &INPUT_EPOCH, epoch) else {
+        drop(made);
+        return None;
+    };
+    if !wants_inputs() {
+        drop(pool);
+        drop(made);
+        return None;
     }
+    let replaced = match copy_slot(&pool, |copies| copies.made_for == made_for) {
+        Some(CopySlot::Reuse(index)) => {
+            let reused = pool[index].clone();
+            drop(pool);
+            drop(made);
+            return Some(reused);
+        }
+        Some(CopySlot::Replace(index)) => Some(std::mem::replace(&mut pool[index], made.clone())),
+        Some(CopySlot::New) => {
+            pool.push(made.clone());
+            None
+        }
+        None => {
+            drop(pool);
+            drop(made);
+            return None;
+        }
+    };
+    drop(pool);
+    drop(replaced);
     Some(made)
 }
 
@@ -778,22 +826,82 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         return;
     };
     use crate::barriers::{ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE, around, holds, record_textures};
-    let (mut read, mut restore) = (Vec::new(), Vec::new());
-    let distinct_vectors = (depth.texture != vectors.texture).then_some(&vectors);
-    for source in std::iter::once(&depth).chain(distinct_vectors) {
+    let (mut read, mut restore) = (
+        smallvec::SmallVec::<[crate::barriers::Texture; 8]>::new(),
+        smallvec::SmallVec::<[crate::barriers::Texture; 8]>::new(),
+    );
+    // Copy subresource 0 only (skips stencil plane 1 on D32S8/D24S8 and unused
+    // mips/slices); fall back to full CopyResource for MSAA targets. Reuse
+    // descriptors already queried in `input_copies` instead of re-calling GetDesc.
+    let depth_sub0 = copies.made_for[0].Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && copies.made_for[0].SampleDesc.Count == 1;
+    let vec_sub0 = copies.made_for[1].Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && copies.made_for[1].SampleDesc.Count == 1;
+    let vectors_size = if d.vectors_at_output { d.upscale } else { d.render };
+    let subrect_box = |desc: &D3D12_RESOURCE_DESC, extent: [u32; 2], sub0: bool| -> Option<windows::Win32::Graphics::Direct3D12::D3D12_BOX> {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_D24_UNORM_S8_UINT,
+            DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+        };
+        if !sub0
+            || extent[0] == 0
+            || extent[1] == 0
+            || (desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0) != 0
+            || matches!(
+                desc.Format,
+                DXGI_FORMAT_D16_UNORM
+                    | DXGI_FORMAT_D24_UNORM_S8_UINT
+                    | DXGI_FORMAT_D32_FLOAT
+                    | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+            )
+        {
+            return None;
+        }
+        // Include a 2-px guard margin clamped to surface bounds for jittered edge taps
+        // while still skipping unused DRS / upscaler ceiling regions.
+        let right = extent[0].saturating_add(2).min(desc.Width as u32);
+        let bottom = extent[1].saturating_add(2).min(desc.Height);
+        (u64::from(right) < desc.Width || bottom < desc.Height).then_some(windows::Win32::Graphics::Direct3D12::D3D12_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right,
+            bottom,
+            back: 1,
+        })
+    };
+    // D3D12 forbids non-null `pSrcBox` on depth-stencil resources / `ALLOW_DEPTH_STENCIL`
+    // surfaces (including typeless depth buffers), so depth always copies full subresource 0.
+    let vec_box = subrect_box(&copies.made_for[1], vectors_size, vec_sub0);
+    let distinct_vectors = (depth.texture != vectors.texture).then_some((&vectors, vec_sub0));
+    for (source, only_sub0) in std::iter::once((&depth, depth_sub0)).chain(distinct_vectors) {
         // HostList::uses manages legacy states for layer-owned resources.
         if source.rest().is_some() {
             continue;
         }
-        let result = guide_transitions(source.shape(), |i| list.layout_of_now(source, i), |sub, layout| {
-            let [mut to, mut back] = around(&source.texture, sub, layout, ACCESS_COPY_SOURCE);
-            if holds(layout, ACCESS_SHADER_RESOURCE) {
-                to.access[0] = ACCESS_SHADER_RESOURCE;
-                back.access[1] = ACCESS_SHADER_RESOURCE;
-            }
-            read.push(to);
-            restore.push(back);
-        });
+        let result = if only_sub0 {
+            list.layout_of_now(source, 0).map(|layout| {
+                if !holds(layout, ACCESS_COPY_SOURCE) {
+                    let [mut to, mut back] = around(&source.texture, [0, 0, 0, 0, 0, 0], layout, ACCESS_COPY_SOURCE);
+                    if holds(layout, ACCESS_SHADER_RESOURCE) {
+                        to.access[0] = ACCESS_SHADER_RESOURCE;
+                        back.access[1] = ACCESS_SHADER_RESOURCE;
+                    }
+                    read.push(to);
+                    restore.push(back);
+                }
+            })
+        } else {
+            guide_transitions(source.shape(), |i| list.layout_of_now(source, i), |sub, layout| {
+                let [mut to, mut back] = around(&source.texture, sub, layout, ACCESS_COPY_SOURCE);
+                if holds(layout, ACCESS_SHADER_RESOURCE) {
+                    to.access[0] = ACCESS_SHADER_RESOURCE;
+                    back.access[1] = ACCESS_SHADER_RESOURCE;
+                }
+                read.push(to);
+                restore.push(back);
+            })
+        };
         if result.is_none() {
             missed_upscale_for(epoch, Some(title_list));
             return;
@@ -803,6 +911,26 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     list.uses(d.vectors, &vectors, ACCESS_COPY_SOURCE);
     list.flush_pending_barriers();
     record_textures(&list.list, &read);
+    let copy_guide = |dst: &ID3D12Resource, src: &ID3D12Resource, sub0: bool, src_box: Option<&windows::Win32::Graphics::Direct3D12::D3D12_BOX>| {
+        // SAFETY: both guides are copy-readable and live through execution.
+        unsafe {
+            if sub0 {
+                let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(dst),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(src),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                list.list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, src_box.map(|b| b as *const _));
+            } else {
+                list.list.CopyResource(dst, src);
+            }
+        }
+    };
     // SAFETY: both guides are copy-readable here. Every list returns our
     // destinations to their resting state and restores the guides below.
     unsafe {
@@ -810,8 +938,8 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
             transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
             transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
         ]);
-        list.list.CopyResource(&copies.depth, &depth.texture);
-        list.list.CopyResource(&copies.vectors, &vectors.texture);
+        copy_guide(&copies.depth, &depth.texture, depth_sub0, None);
+        copy_guide(&copies.vectors, &vectors.texture, vec_sub0, vec_box.as_ref());
         list.list.ResourceBarrier(&[
             transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
             transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
@@ -827,7 +955,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     let inputs = Inputs {
         copies,
         render: d.render,
-        vectors_size: if d.vectors_at_output { d.upscale } else { d.render },
+        vectors_size,
         vectors_scale: d.vectors_scale,
         jitter: d.jitter,
         reset: d.reset,
@@ -883,7 +1011,7 @@ fn pending_input(
             carry_reset(prior, &mut inputs, |i| &mut i.reset);
             let cut = inputs.as_ref().is_none_or(|i| i.reset);
             record_pending(pending, key, inputs);
-            PENDING_ANY.store(true, Relaxed);
+            PENDING_ANY.store(true, Release);
             cut
         };
         if let Some((view, consumed)) = warp {
@@ -917,14 +1045,14 @@ fn discard_pending<T>(pending: &mut Vec<(usize, Option<T>)>, key: usize) {
 /// A discarded recording never reaches submitted(). Its pointer can be
 /// reused for a list with no upscale at all, including a recycled back list.
 pub(crate) fn discard_recording(list: This) {
-    if PENDING_ANY.load(Relaxed) {
+    if PENDING_ANY.load(Acquire) {
         let mut pending = held(&PENDING);
         let before = pending.len();
         discard_pending(&mut pending, list as usize);
         if pending.len() < before {
             UNSUBMITTED.fetch_add(1, Relaxed);
         }
-        PENDING_ANY.store(!pending.is_empty(), Relaxed);
+        PENDING_ANY.store(!pending.is_empty(), Release);
     }
 }
 
@@ -940,7 +1068,7 @@ fn record_pending<T>(pending: &mut Vec<(usize, Option<T>)>, key: usize, inputs: 
 /// on the card's queue now, or held by their queue and run by the next
 /// present at the latest (`crate::queue::release_held`).
 pub(crate) fn submitted(lists: &[This]) {
-    if !PENDING_ANY.load(Relaxed) {
+    if !PENDING_ANY.load(Acquire) {
         return;
     }
     let mut pending = held(&PENDING);
@@ -950,7 +1078,7 @@ pub(crate) fn submitted(lists: &[This]) {
         carry_reset(submitted.as_mut(), &mut inputs, |i| &mut i.reset);
         *submitted = Some(inputs);
     });
-    PENDING_ANY.store(!pending.is_empty(), Relaxed);
+    PENDING_ANY.store(!pending.is_empty(), Release);
 }
 
 fn submit_pending<T>(pending: &mut Vec<(usize, Option<T>)>, lists: &[This], mut submit: impl FnMut(Option<T>)) {
@@ -1378,6 +1506,8 @@ struct Presenting {
     rain_refused: bool,
     edge_pass: Option<edge::Pass>,
     edge_refused: bool,
+    /// Cached `edge::check_available(&host.device, format)` outcome for `format.0`.
+    edge_format_checked: Option<(i32, Result<(), &'static str>)>,
     stretched: Option<(ID3D12Resource, [u32; 2], i32)>,
     /// Things lists of ours name, each until our fence passes its value.
     retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
@@ -1422,6 +1552,7 @@ impl Presenting {
             rain_refused: false,
             edge_pass: None,
             edge_refused: false,
+            edge_format_checked: None,
             stretched: None,
             retiring: Vec::new(),
             waiting: None,
@@ -1438,7 +1569,7 @@ impl Presenting {
         unsafe { self.fence.GetCompletedValue() }
     }
 
-    fn reap(&mut self) -> u64 {
+    fn reap_into(&mut self, out: &mut Vec<Box<dyn std::any::Any + Send>>) -> u64 {
         let value = self.observe();
         let Some(done) = completion(value) else {
             crate::host::fail(format_args!("{:?} reap: device removed, sent {}, observed {value}", self.owner, self.sent));
@@ -1446,8 +1577,22 @@ impl Presenting {
         if self.owner == Generator::Dlss {
             crate::framewarp::finish_private(&self.fence, done.0);
         }
-        retire_completed(&mut self.retiring, done);
+        let mut i = 0;
+        while i < self.retiring.len() {
+            if self.retiring[i].0 <= done.0 {
+                out.push(self.retiring.swap_remove(i).1);
+            } else {
+                i += 1;
+            }
+        }
         done.0
+    }
+
+    fn reap(&mut self) -> u64 {
+        let mut dropped = Vec::new();
+        let done = self.reap_into(&mut dropped);
+        drop(dropped);
+        done
     }
 
     fn release_images(&mut self) {
@@ -1468,6 +1613,7 @@ impl Presenting {
         self.field_refused = false;
         self.rain_refused = false;
         self.edge_refused = false;
+        self.edge_format_checked = None;
         self.feature = None;
         self.refused = None;
     }
@@ -1551,6 +1697,11 @@ impl Presenting {
     /// Shows one of our pictures: put into the swap chain's buffer on a
     /// list of ours, with the planes over it, then presented.
     fn show(&mut self, host: &Host, shown: Shown) -> Show {
+        // Reject already-late generated frames before GetBuffer, reap, allocator
+        // creation, or command recording.
+        if shown != Shown::Kept && !self.cadence.permit(Instant::now(), false) {
+            return Show::NotSubmitted;
+        }
         let Some(pictures) = self.pictures.clone() else { return Show::NotSubmitted };
         let source = match shown {
             Shown::Kept => &pictures.kept,
@@ -1563,10 +1714,12 @@ impl Presenting {
         };
         let Ok(back) = back else { return Show::NotSubmitted };
         let (size, format) = self.window;
-        // Copied where it has the window's size and no colour filter is active,
-        // drawn via `planes::record` where stretched or colour-graded.
-        let whole = [pictures.made_for.0, pictures.made_for.1] == size
-            && !crate::planes::colour_filter_enabled();
+        // Pure CopyResource fast path only when no UI overlay planes follow,
+        // avoiding a mid-frame COPY_DEST -> RENDER_TARGET ROP/DCC flush on both
+        // generated and kept frames when `over` planes are drawn.
+        let copy_only = [pictures.made_for.0, pictures.made_for.1] == size
+            && !crate::planes::colour_filter_enabled()
+            && pictures.over.is_empty();
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
         let ran = self.run_if(host, |list| {
@@ -1582,15 +1735,12 @@ impl Presenting {
             // SAFETY: an open list of ours, the swap chain's current buffer
             // and textures of ours in their states of rest.
             unsafe {
-                if whole {
+                if copy_only {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                     list.CopyResource(&back, source);
-                }
-                if !whole || !pictures.over.is_empty() {
+                } else {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                    if !whole {
-                        crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
-                    }
+                    crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
                     for (plane, viewed) in &pictures.over {
                         crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
                     }
@@ -1603,8 +1753,11 @@ impl Presenting {
             }
         }, |cadence| shown == Shown::Kept || cadence.permit(Instant::now(), false));
         if let Some(panel) = panel {
-            // Until that list has run (or at once, if it did not).
-            self.retire(Box::new(panel));
+            if ran {
+                // Until that list has run.
+                self.retire(Box::new(panel));
+            }
+            // Else the list was never submitted; drop immediately.
         }
         if !ran {
             return Show::NotSubmitted;
@@ -1695,13 +1848,19 @@ impl Presenting {
     /// generated ones, and our copies for the planes `over` it.
     fn pictures_for(&mut self, size: [u32; 2], format: DXGI_FORMAT, count: usize, over: &[Over]) -> Option<Arc<Pictures>> {
         let key = (size[0], size[1], format.0);
-        let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| describe(&plane.0.texture)).unzip();
-        if let Some(p) =
-            self.pictures.as_ref().filter(|p| p.made_for == key && p.generated.len() == count && p.over_for == over_for)
-        {
+        // Zero-allocation cache hit check before building `over_descs` / `over_for`.
+        if let Some(p) = self.pictures.as_ref().filter(|p| {
+            p.made_for == key
+                && p.generated.len() == count
+                && p.over_for.len() == over.len()
+                && p.over_for.iter().zip(over).all(|(cached, plane)| *cached == describe(&plane.0.texture).1)
+        }) {
             return Some(p.clone());
         }
-        let desc = D3D12_RESOURCE_DESC {
+        let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| describe(&plane.0.texture)).unzip();
+        // `kept` is only ever CopyDest, CopySource, or SRV (never UAV), so
+        // omitting ALLOW_UNORDERED_ACCESS preserves lossless DCC compression.
+        let kept_desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             Width: u64::from(size[0]),
             Height: size[1],
@@ -1709,11 +1868,15 @@ impl Presenting {
             MipLevels: 1,
             Format: format,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
             ..Default::default()
         };
-        let kept = texture(&desc, PICTURE_REST)?;
-        let generated = (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
+        let gen_desc = D3D12_RESOURCE_DESC {
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..kept_desc
+        };
+        let kept = texture(&kept_desc, PICTURE_REST)?;
+        let generated = (0..count).map(|_| texture(&gen_desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
         // As the title's, less what only its own use needs: a copy is
         // written by copies and read by the draw.
         let over = over_descs
@@ -1844,10 +2007,19 @@ fn clean_idle_inputs() {
     }
 }
 
-/// Releases stopped FSR state only after its last submitted list finishes.
-fn drop_finished(presenting: &mut Option<Presenting>) {
-    if presenting.as_mut().is_some_and(|p| p.reap() >= p.sent) {
-        *presenting = None;
+/// True while `PRESENTING` holds live FSR state so inactive frames skip locking it.
+static FSR_PRESENTING_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Releases stopped FSR state only after its last submitted list finishes,
+/// returning retired objects and any torn-down `Presenting` to drop outside `PRESENTING`.
+fn drop_finished(
+    presenting: &mut Option<Presenting>,
+    retired: &mut Vec<Box<dyn std::any::Any + Send>>,
+) -> Option<Presenting> {
+    if presenting.as_mut().is_some_and(|p| p.reap_into(retired) >= p.sent) {
+        presenting.take()
+    } else {
+        None
     }
 }
 
@@ -1915,6 +2087,7 @@ fn switch(
                 return 0;
             }
             *presenting = Some(made);
+            FSR_PRESENTING_ACTIVE.store(true, Release);
         }
     }
     invalidate_inputs(true);
@@ -1962,12 +2135,21 @@ pub(crate) fn present(
     if next != Some(Generator::Dlss) && running() == Some(Generator::Dlss) {
         streamline_off(next);
     }
-    if next != Some(Generator::Fsr) {
-        let mut fsr = held(&PRESENTING);
-        if running() == Some(Generator::Fsr) {
-            switch(&mut fsr, host, swap_chain, (window, format), (Generator::Fsr, 0));
-        }
-        drop_finished(&mut fsr);
+    if next != Some(Generator::Fsr)
+        && (running() == Some(Generator::Fsr) || FSR_PRESENTING_ACTIVE.load(Acquire))
+    {
+        let mut retired = Vec::new();
+        let dropped = {
+            let mut fsr = held(&PRESENTING);
+            if running() == Some(Generator::Fsr) {
+                switch(&mut fsr, host, swap_chain, (window, format), (Generator::Fsr, 0));
+            }
+            let dropped = drop_finished(&mut fsr, &mut retired);
+            FSR_PRESENTING_ACTIVE.store(fsr.is_some(), Release);
+            dropped
+        };
+        drop(retired);
+        drop(dropped);
     }
     if next != Some(Generator::Dlss)
         && let Some(side) = held(&SL_SIDE).as_mut()
@@ -1987,6 +2169,11 @@ pub(crate) fn present(
     if target.0 == Generator::Dlss {
         return streamline_frame(host, swap_chain, shown, over, size, window, format, plain, target.1);
     }
+    // Query Win32 focus state before taking `PRESENTING` so User32 calls stay
+    // outside the lock; declare `retired_garbage` before `presenting` so reverse
+    // drop order guarantees retired VRAM/FFX contexts drop after `PRESENTING` unlocks.
+    let focused = focused_window(swap_chain);
+    let mut retired_garbage = Vec::new();
     let mut presenting = held(&PRESENTING);
     tracing::trace!(?arrival, acquired = ?Instant::now(), "FSR title presenter lock");
     let _zone = victory_tracy::zone!("frame generation: present");
@@ -2002,7 +2189,7 @@ pub(crate) fn present(
     let Some(p) = presenting.as_mut() else { return false };
     let caught_up = p.catch_up(host);
     if !caught_up {
-        p.reap();
+        p.reap_into(&mut retired_garbage);
     }
     if GAVE_UP[Generator::Fsr.index()].get().is_some() {
         return false;
@@ -2016,7 +2203,7 @@ pub(crate) fn present(
     }
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
-    let step = p.cadence.arrive(arrival, focused_window(swap_chain));
+    let step = p.cadence.arrive(arrival, focused);
     let inputs = take_submitted();
     // Why this frame is presented as it is, if it is.
     let aside = |p: &mut Presenting, counter: &AtomicU64| {
@@ -2082,14 +2269,46 @@ pub(crate) fn present(
         return aside(p, failed);
     };
     let reset = p.anew || inputs.reset || p.earlier.is_none();
-    let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
+    // Skip wasted rain_pass + fsrfg.generate() + edge_pass when `Cadence::permit`
+    // is already irreversibly `false` (catch-up or already past the spacing limit),
+    // breaking the catch-up cascade and saving 1.5-4 ms GPU + 100-200 MB BW.
+    let mut skip_gen_reason = if caught_up {
+        Some("catch-up")
+    } else if p.cadence.paired
+        && let (Some(kept), Some(interval)) = (p.cadence.kept, p.cadence.interval)
+        && Instant::now().saturating_duration_since(kept) > interval - interval / 4
+    {
+        Some("spacing")
+    } else {
+        None
+    };
+    let mut feature = if skip_gen_reason.is_some() {
+        None
+    } else {
+        p.feature.clone().filter(|f| f.made_for == wanted)
+    };
     let mut made = None;
+    // Build the FSR feature outside `p.run()` and BEFORE `rain_setup`/`edge_avail`
+    // so a slow context creation can re-check cadence spacing and a failed creation
+    // never runs wasted full-res depth/MV compute passes.
+    if skip_gen_reason.is_none() && feature.is_none() {
+        made = Some(make_feature(wanted).map(Arc::new));
+        feature = made.clone().flatten();
+        if feature.is_some()
+            && p.cadence.paired
+            && let (Some(kept), Some(interval)) = (p.cadence.kept, p.cadence.interval)
+            && Instant::now().saturating_duration_since(kept) > interval - interval / 4
+        {
+            skip_gen_reason = Some("spacing");
+        }
+    }
+    let run_fg = skip_gen_reason.is_none() && feature.is_some();
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = step.as_secs_f32() * 1000.0;
     let [depth_desc, mv_desc] = &inputs.copies.made_for;
-    let rain_setup = if rain::enabled() && !p.rain_refused {
+    let rain_setup = if run_fg && rain::enabled() && !p.rain_refused {
         let alloc_d = [depth_desc.Width as u32, depth_desc.Height];
         let alloc_m = [mv_desc.Width as u32, mv_desc.Height];
         if alloc_d == alloc_m
@@ -2121,7 +2340,8 @@ pub(crate) fn present(
     let mut rain_held: Option<(ID3D12Resource, ID3D12Resource, windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap)> = None;
     let mut rain_failed = false;
     let edge_mode = edge::mode();
-    let edge_params = if edge_mode != edge::Mode::Off
+    let edge_params = if run_fg
+        && edge_mode != edge::Mode::Off
         && !p.edge_refused
         && each == 1
         && edge::is_single_sample_2d(depth_desc)
@@ -2143,14 +2363,22 @@ pub(crate) fn present(
     } else {
         None
     };
+    let edge_avail = if run_fg && edge_params.is_some() {
+        match p.edge_format_checked {
+            Some((fmt, res)) if fmt == format.0 => Some(res),
+            _ => {
+                let res = edge::check_available(&host.device, format);
+                p.edge_format_checked = Some((format.0, res));
+                Some(res)
+            }
+        }
+    } else {
+        None
+    };
     let mut edge_pass = p.edge_pass.take();
     let mut edge_held: Option<edge::Held> = None;
     let mut edge_failed = false;
     let ran = p.run(host, |list| {
-        if feature.is_none() {
-            made = Some(make_feature(wanted).map(Arc::new));
-            feature = made.clone().flatten();
-        }
         let cleaned = if let Some((alloc_size, depth_srv_fmt, mv_fmt, params)) = rain_setup {
             match rain::Pass::ensure(&mut rain_pass, &host.device, alloc_size, mv_fmt) {
                 Ok(pass) => match pass.record(
@@ -2184,33 +2412,26 @@ pub(crate) fn present(
         // one does (`crate::barriers::bracket`); our pictures and copies in
         // their states of rest, which they are left in.
         unsafe {
-            let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
-            for plane in over {
-                let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_COPY_SOURCE);
-                read.extend(there);
-                unread.extend(from);
+            // Split `shown` and `over` barriers so UI plane copies never serialize
+            // ahead of `fsrfg.generate()`, which only consumes `pictures.kept`.
+            let (shown_read, shown_unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
+            crate::barriers::record_textures(list, &shown_read);
+            let mut to_copy: smallvec::SmallVec<[_; 4]> =
+                smallvec::SmallVec::with_capacity(1 + pictures.generated.len());
+            to_copy.push(transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST));
+            if run_fg {
+                for g in &pictures.generated {
+                    to_copy.push(transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                }
             }
-            crate::barriers::record_textures(list, &read);
-            list.ResourceBarrier(&[transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            list.ResourceBarrier(&to_copy);
             list.CopyResource(&pictures.kept, &shown.texture);
-            for ((ours, _), plane) in pictures.over.iter().zip(over) {
-                list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
-                list.CopyResource(ours, &plane.0.texture);
-                list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
-            }
-            crate::barriers::record_textures(list, &unread);
-            list.ResourceBarrier(&[transition(
-                &pictures.kept,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            )]);
-            if let Some(feature) = &feature {
-                let to_write: Vec<_> = pictures
-                    .generated
-                    .iter()
-                    .map(|g| transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
-                    .collect();
-                list.ResourceBarrier(&to_write);
+            if run_fg && let Some(feature) = &feature {
+                list.ResourceBarrier(&[transition(
+                    &pictures.kept,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                )]);
                 let [right, up, forward, position] = view.axes();
                 let (fg_depth, fg_vectors) = match &cleaned {
                     Some((d, v)) => (d, v),
@@ -2247,7 +2468,7 @@ pub(crate) fn present(
                     && let Some((mv_fmt, params)) = edge_params
                     && let Some(edge_depth_fmt) = edge_depth_fmt
                 {
-                    match edge::check_available(&host.device, format) {
+                    match edge_avail.unwrap_or(Ok(())) {
                         Ok(()) => match edge::Pass::ensure(&mut edge_pass, &host.device) {
                             Ok(pass) => match pass.record(
                                 &host.device,
@@ -2290,14 +2511,66 @@ pub(crate) fn present(
                 } else if let Some(pass) = edge_pass.as_mut() {
                     pass.discard_history();
                 }
-                let to_show: Vec<_> = pictures
-                    .generated
-                    .iter()
-                    .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST))
-                    .collect();
-                list.ResourceBarrier(&to_show);
+                // Restore `shown` and copy UI `over` planes after `fsrfg.generate()` so
+                // RT/UAV restore barriers never serialize ahead of frame-generation compute.
+                crate::barriers::record_textures(list, &shown_unread);
+                let mut over_to_rest: smallvec::SmallVec<[_; 8]> =
+                    smallvec::SmallVec::with_capacity(1 + pictures.generated.len() + pictures.over.len());
+                if !over.is_empty() {
+                    let mut over_read: smallvec::SmallVec<[crate::barriers::Texture; 8]> = smallvec::SmallVec::new();
+                    let mut over_unread: smallvec::SmallVec<[crate::barriers::Texture; 8]> = smallvec::SmallVec::new();
+                    let mut over_to_dst: smallvec::SmallVec<[_; 8]> = smallvec::SmallVec::with_capacity(pictures.over.len());
+                    for (plane, (ours, _)) in over.iter().zip(&pictures.over) {
+                        let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_COPY_SOURCE);
+                        over_read.extend(there);
+                        over_unread.extend(from);
+                        over_to_dst.push(transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST));
+                        over_to_rest.push(transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST));
+                    }
+                    crate::barriers::record_textures(list, &over_read);
+                    list.ResourceBarrier(&over_to_dst);
+                    for ((ours, _), plane) in pictures.over.iter().zip(over) {
+                        list.CopyResource(ours, &plane.0.texture);
+                    }
+                    crate::barriers::record_textures(list, &over_unread);
+                }
+                for g in &pictures.generated {
+                    over_to_rest.push(transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST));
+                }
+                over_to_rest.push(transition(
+                    &pictures.kept,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    PICTURE_REST,
+                ));
+                list.ResourceBarrier(&over_to_rest);
+            } else {
+                if let Some(pass) = edge_pass.as_mut() {
+                    pass.discard_history();
+                }
+                crate::barriers::record_textures(list, &shown_unread);
+                let mut restore: smallvec::SmallVec<[_; 8]> =
+                    smallvec::SmallVec::with_capacity(1 + pictures.over.len());
+                if !over.is_empty() {
+                    let mut over_read: smallvec::SmallVec<[crate::barriers::Texture; 8]> = smallvec::SmallVec::new();
+                    let mut over_unread: smallvec::SmallVec<[crate::barriers::Texture; 8]> = smallvec::SmallVec::new();
+                    let mut over_to_dst: smallvec::SmallVec<[_; 8]> = smallvec::SmallVec::with_capacity(pictures.over.len());
+                    for (plane, (ours, _)) in over.iter().zip(&pictures.over) {
+                        let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_COPY_SOURCE);
+                        over_read.extend(there);
+                        over_unread.extend(from);
+                        over_to_dst.push(transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST));
+                        restore.push(transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST));
+                    }
+                    crate::barriers::record_textures(list, &over_read);
+                    list.ResourceBarrier(&over_to_dst);
+                    for ((ours, _), plane) in pictures.over.iter().zip(over) {
+                        list.CopyResource(ours, &plane.0.texture);
+                    }
+                    crate::barriers::record_textures(list, &over_unread);
+                }
+                restore.push(transition(&pictures.kept, D3D12_RESOURCE_STATE_COPY_DEST, PICTURE_REST));
+                list.ResourceBarrier(&restore);
             }
-            list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
     });
     if rain_failed {
@@ -2305,40 +2578,43 @@ pub(crate) fn present(
     } else {
         p.rain_pass = rain_pass;
     }
-    if let Some(held) = rain_held {
-        p.retire(Box::new(held));
-    }
-    if edge_failed {
+    let old_edge_pass = if edge_failed {
         p.edge_refused = true;
-        if let Some(old_pass) = edge_pass {
-            p.retire(Box::new(old_pass));
-        }
+        edge_pass
     } else {
         p.edge_pass = edge_pass;
-    }
-    if let Some(held) = edge_held {
-        p.retire(Box::new(held));
-    }
-    // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone())));
-    // NR can release its output on the very next present. Its own fence
-    // covers evaluation, while this list has a later, independent fence.
-    if shown.rest().is_some() {
-        p.retire(Box::new(shown.texture.clone()));
-    }
-    match made {
-        Some(Some(new)) => {
-            if let Some(old) = p.feature.replace(new) {
-                p.retire(Box::new(old));
-            }
+        None
+    };
+    let old_feature = match made {
+        Some(Some(new)) => p.feature.replace(new),
+        Some(None) => {
+            p.refused = Some(wanted);
+            None
         }
-        Some(None) => p.refused = Some(wanted),
-        None => {}
-    }
+        None => None,
+    };
+    // Consolidate all per-frame retirements into one heap box instead of 4-6.
+    // NR can release its output on the very next present; its own fence covers
+    // evaluation while this list has a later, independent fence.
+    let shown_keep = shown.rest().is_some().then(|| shown.texture.clone());
+    p.retire(Box::new((
+        pictures.clone(),
+        inputs.copies.clone(),
+        feature.clone(),
+        shown_keep,
+        rain_held,
+        edge_held,
+        old_edge_pass,
+        old_feature,
+    )));
     if !ran {
         // Nothing of ours ran: the caller's copy shows the frame.
         give_up(generator, format_args!("a list of ours did not run"));
         return aside(p, failed);
+    }
+    if let Some(reason) = skip_gen_reason {
+        DROPPED.fetch_add(1, Relaxed);
+        return p.real_only(host, reason);
     }
     if feature.is_none() || failure.is_some() {
         failed.fetch_add(1, Relaxed);
@@ -2873,20 +3149,13 @@ fn streamline_frame(
     if rain_eligible.is_some() && !rain_used {
         formats = crate::streamline::normalize_dlssg_formats(format, vectors.Format, depth.Format);
     }
-    if let Some(held) = rain_held {
-        p.retire(Box::new(held));
-    }
     work.bind_private(&p.fence, p.sent, ran);
     let has_hudless = hudless.is_some();
-    p.retire(Box::new((hudless, inputs.copies.clone())));
-    // NR can release its output on the very next present. Its own fence
-    // covers evaluation, while this list has a later, independent fence.
-    if shown.rest().is_some() {
-        p.retire(Box::new(shown.texture.clone()));
-    }
-    if work.output.is_some() || field_recorded {
-        p.retire(Box::new((work, field.as_ref().filter(|_| field_recorded).cloned())));
-    }
+    // Consolidate all per-frame retirements into a single boxed tuple.
+    let shown_keep = shown.rest().is_some().then(|| shown.texture.clone());
+    let work_keep = (work.output.is_some() || field_recorded)
+        .then(|| (work, field.as_ref().filter(|_| field_recorded).cloned()));
+    p.retire(Box::new((hudless, inputs.copies.clone(), shown_keep, rain_held, work_keep)));
     if field_failed || (field_recorded && !tagged) {
         p.field_refused = true;
         crate::framewarp::note(crate::framewarp::WarpState::FieldRefused);
@@ -3100,6 +3369,7 @@ pub(crate) fn before_resize() {
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer(host: &'static Host) {
     crate::host::frame_thread();
+    const FINE_SLEEP_WINDOW: Duration = Duration::from_millis(2);
     let mut presenting = held(&PRESENTING);
     loop {
         let due = presenting.as_ref().and_then(|p| p.waiting);
@@ -3108,9 +3378,33 @@ fn pacer(host: &'static Host) {
             Some(at) => {
                 let now = Instant::now();
                 if at > now {
-                    let guard = WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0;
-                    tracing::trace!(due = ?at, wake_and_reacquire = ?Instant::now(), "FSR pacer");
-                    guard
+                    let remaining = at - now;
+                    if remaining > FINE_SLEEP_WINDOW {
+                        let guard = WAITING
+                            .wait_timeout(presenting, remaining - FINE_SLEEP_WINDOW)
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0;
+                        tracing::trace!(due = ?at, wake_and_reacquire = ?Instant::now(), "FSR pacer");
+                        guard
+                    } else {
+                        // Drop PRESENTING during the sub-2 ms high-precision wait so a
+                        // concurrent title-thread catch_up() is not stalled on our sleep.
+                        drop(presenting);
+                        wait_for_picture(at);
+                        let mut guard = held(&PRESENTING);
+                        // Exact timestamp check prevents double-presenting if catch_up()
+                        // or resize already claimed or replaced this frame.
+                        if guard.as_ref().and_then(|p| p.waiting) == Some(at)
+                            && Instant::now() >= at
+                            && let Some(p) = guard.as_mut()
+                        {
+                            let _zone = victory_tracy::zone!("frame generation: show a waiting picture");
+                            p.reap();
+                            p.waiting = None;
+                            p.kept(host, true);
+                        }
+                        guard
+                    }
                 } else {
                     if let Some(p) = presenting.as_mut()
                         && p.waiting.is_some()

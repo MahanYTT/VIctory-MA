@@ -221,13 +221,16 @@ void unpack_1bit_coat(float v, out float coatW, out float coatF0)
     coatF0 = (q1 != 0u) ? 0.0799999982f : 0.0399999991f;
 }
 
+static const float SRGB5_LUT[32] = {
+    0.0f, 0.00249675405f, 0.00537053822f, 0.00952947885f, 0.0151335038f, 0.0222988781f, 0.0311300866f, 0.0417225659f,
+    0.0541645698f, 0.068538405f, 0.0849214569f, 0.103386812f, 0.124003984f, 0.146839246f, 0.171955884f, 0.199414894f,
+    0.229274765f, 0.261592031f, 0.296421379f, 0.333815575f, 0.373825997f, 0.416502565f, 0.461893618f, 0.510046422f,
+    0.561007023f, 0.614820421f, 0.671530306f, 0.731179774f, 0.793810844f, 0.859464407f, 0.928180993f, 1.0f
+};
+
 float decode_srgb5(uint c)
 {
-    float cf = (float)c;
-    float x  = 0.0322580636f * cf;
-    return (x > 0.0404499993f)
-        ? exp2(2.4000001f * log2(mad(cf, 0.0305763651f, 0.0521327034f)))
-        : (0.00249675405f * cf);
+    return SRGB5_LUT[c & 31u];
 }
 
 float3 decode_rgb555_srgb(uint p16)
@@ -289,6 +292,7 @@ bool eval_rt_stochastic(
     return max(t2, t1) > ign;
 }
 
+[WaveSize(32)]
 [numthreads(64, 1, 1)]
 void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 {
@@ -301,21 +305,24 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 
     uint tileMaskEnable = cbTile_d[157].z; // +2512 .z
 
-    float depth = depthTex.Load(int3(pix, 0)).x;
-
+    // Every 8x8 group lies strictly inside one 16x16 tile (`pix >> 4 == gid.xy >> 1`).
+    // Check the group-uniform tile mask first to skip all 64 depth loads on masked tiles.
     bool tileSkip = false;
     if (tileMaskEnable != 0u)
     {
-        tileSkip = (asuint(tileMaskTex.Load(int3(pix >> 4u, 0)).x) != 0u);
+        tileSkip = WaveReadLaneFirst(asuint(tileMaskTex.Load(int3(gid.xy >> 1u, 0)).x) != 0u);
     }
 
+    float depth = tileSkip ? 0.0f : depthTex.Load(int3(pix, 0)).x;
+
     const uint camBias = srv_bias(0u);
+    // Hoist wave-uniform viewport params once for both inactive and active paths.
+    const float4 cam68 = asfloat(camBuf.Load4(camBias + 68u)); // .xy = vpWH, .zw = invWH
 
     const bool active = (depth != 0.0f) & !tileSkip;
     if (!active)
     {
-        float2 vpWH = asfloat(camBuf.Load2(camBias + 68u));
-        uint2 clampedPix = uint2(min(float2(pix), vpWH - 1.0f));
+        uint2 clampedPix = uint2(min(float2(pix), cam68.xy - 1.0f));
         RWTexture2D<float4> outMatClass = uavTab1_64;
         RWTexture2D<float4> outGiFlags  = uavTab1_192;
         outMatClass[pix] = 1.0f;
@@ -333,80 +340,88 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         return;
     }
 
-    // Wave-uniform root SRV biases shared across pre-quad and post-quad stages.
+    // Wave-uniform root SRV biases and constants hoisted out of divergent `if (active)` for SGPR/ULDC scalarization.
     const uint matBias = srv_bias(1u);
     const uint envBias = srv_bias(2u);
+    const float wetThresh = f16tof32(matBuf.Load(matBias + 504u) >> 16u);
+    float wetScale = 1.0f / (0.503921568f - wetThresh);
+    wetScale = select(isinf(wetScale), abs(wetScale), wetScale);
+    const uint2  maskDim   = envBuf.Load2(envBias + 900u);
+    const float  env1608   = asfloat(envBuf.Load(envBias + 1608u));
+    const bool   envFlag   = (env1608 < 0.999000013f)
+        ? true
+        : (asfloat(envBuf.Load(envBias + 1612u)) > 0.00100000005f);
+    const uint   flags5696 = cb5696_d[3].w; // +48 .w
+    const float4 cam16     = asfloat(camBuf.Load4(camBias + 16u));
+    const float4 cam32     = asfloat(camBuf.Load4(camBias + 32u));
+    const float3 cam48     = asfloat(camBuf.Load3(camBias + 48u)); // .x = r2z, .y = nearPlane, .z = farPlane (56)
+    const uint4  cb5504_384 = cb5504_d[24];
+    const uint   frame1520 = envBuf.Load(envBias + 1520u);
+    const float  roughBias = asfloat(cb5504_d[26].x);
+    const float4 cb736     = asfloat(cb5504_d[46]);
+    const uint   rtEnable  = cb5504_d[31].w; // +496 .w
+    const uint   rtFilterMode = cb5504_d[43].z; // +688 .z
 
-    // Per-lane values needed across the quad reduction and post-quad output stage.
+    // Only 2 scalars survive across the quad reduction (drops live state from 58 VGPRs -> 4).
     uint qHas = 0u;
     uint qBit = 0u;
 
-    uint matId = 0u;
-    uint flags2 = 0u;
-    uint gbufType = 0u;
-    bool gbufBit3 = false;
-    bool isType2 = false;
-    bool waterMaskBit = false;
-    uint2 maskCoord = uint2(0u, 0u);
-    uint frameIdx5504 = 0u;
-    float nearPlane = 0.0f;
-    float farPlane = 0.0f;
-    float2 pCenter = float2(0.0f, 0.0f);
-    float3 ray = float3(0.0f, 0.0f, 0.0f);
-    float3 V = float3(0.0f, 0.0f, 0.0f);
-
-    float3 Nbase = float3(0.0f, 0.0f, 1.0f);
-    float3 Ncoat = float3(0.0f, 0.0f, 1.0f);
-    float3 Nwet  = float3(0.0f, 0.0f, 1.0f);
-    float3 Ndiff = float3(0.0f, 0.0f, 1.0f);
-    float3 Nfuzz = float3(0.0f, 0.0f, 1.0f);
-    float3 Tvec  = float3(0.0f, 0.0f, 1.0f);
-    float3 baseColor = float3(0.0f, 0.0f, 0.0f);
-    float3 sssEff = float3(1.0f, 1.0f, 1.0f);
-    uint sssBit15 = 0u;
-
-    float roughBias = 0.0f;
-    float rMainOrCar = 0.0f;
-    float rSss = 0.0f;
-    float rCoat = 0.0f;
-    float rWet = 0.0f;
-    float wetRaw_out = 0.0f;
-    float wetEff = 0.0f;
-    float waterDepth = 0.0f;
-    float auxInvY = 0.0f;
-    float coatWEff = 0.0f;
-    float coatF0Eff = 0.0399999991f;
-    float anisoClamped = 0.0f;
-    uint lobe0 = 0u;
-    bool hasSecLobe = false;
-
     if (active)
     {
-        float wetThresh = f16tof32(matBuf.Load(matBias + 504u) >> 16u);
-        float wetScale = 1.0f / (0.503921568f - wetThresh);
-        wetScale = select(isinf(wetScale), abs(wetScale), wetScale);
+        uint matId = 0u;
+        uint flags2 = 0u;
+        uint gbufType = 0u;
+        bool gbufBit3 = false;
+        bool isType2 = false;
+        bool waterMaskBit = false;
+        const uint frameIdx5504 = cb5504_384.x;
+        const float nearPlane = cam48.y;
+        const float farPlane  = cam48.z;
+        float2 pCenter = float2(0.0f, 0.0f);
+        float3 ray = float3(0.0f, 0.0f, 0.0f);
+        float3 V = float3(0.0f, 0.0f, 0.0f);
 
-        float4 gb0 = gb0Tex.Load(int3(pix, 0));
-        float4 gb1 = gb1Tex.Load(int3(pix, 0));
+        float3 Nbase = float3(0.0f, 0.0f, 1.0f);
+        float3 Ncoat = float3(0.0f, 0.0f, 1.0f); // also holds Nfuzz for matId 6 (bit 128 excludes bit 0)
+        float3 Nwet  = float3(0.0f, 0.0f, 1.0f);
+        float3 Ndiff = float3(0.0f, 0.0f, 1.0f);
+        float3 Tvec  = float3(0.0f, 0.0f, 1.0f);
+        float3 baseColor = float3(0.0f, 0.0f, 0.0f);
+        float3 sssEff = float3(1.0f, 1.0f, 1.0f);
+        uint sssBit15 = 0u;
+
+        float rMainOrCar = 0.0f;
+        float rSss = 0.0f;
+        float rCoat = 0.0f;
+        float rWet = 0.0f;
+        float wetRaw_out = 0.0f;
+        float wetEff = 0.0f;
+        float waterDepth = 0.0f;
+        float auxInvY = 0.0f;
+        float coatWEff = 0.0f;
+        float coatF0Eff = 0.0399999991f;
+        float anisoClamped = 0.0f;
+        uint lobe0 = 0u;
+        bool hasSecLobe = false;
+
+        // Issue ALL GBuffer + water-mask loads up front (deferring outMatClass UAV store to end to overlap loads).
+        float4 gb0    = gb0Tex.Load(int3(pix, 0));
+        float4 gb1    = gb1Tex.Load(int3(pix, 0));
+        float4 gbNorm = gbNormTex.Load(int3(pix, 0));
+        float4 gbSpec = gbSpecTex.Load(int3(pix, 0));
+        uint   gbMetaY = asuint(gbMetaTex.Load(int3(pix, 0)).y);
+        float4 gbAux  = gbAuxTex.Load(int3(pix, 0));
+        uint2  wmCoord0 = uint2(min(maskDim.x - 1u, pix.x), min(maskDim.y - 1u, pix.y >> 4u));
+        uint   waterWord = asuint(waterMaskTex.Load(int3(wmCoord0, 0)).x);
+        float  depthWater = (cb5504_384.z != 0u) ? abs(altDepthTex.Load(int3(pix, 0)).x) : depth;
 
         matId = ((uint)(255.0f * gb0.w)) & 31u;
         uint matFlags = MAT_FLAGS[matId];
+        float4 gbExt  = ((matFlags & 0x248Du) != 0u) ? gbExtTex.Load(int3(pix, 0)) : 0.0f;
         float wetRaw = 1.0f - gb1.w;
         float wetMask = saturate(wetScale * wetRaw);
 
-        // Water/environment classification mask & outMatClass write.
-        uint2 maskDim = envBuf.Load2(envBias + 900u);
-        float env1608 = asfloat(envBuf.Load(envBias + 1608u));
-        maskCoord = uint2(min(maskDim.x - 1u, pix.x), min(maskDim.y - 1u, pix.y >> 4u));
-
-        uint waterWord = asuint(waterMaskTex.Load(int3(maskCoord, 0)).x);
         waterMaskBit = (waterWord & (1u << (pix.y & 15u))) != 0u;
-
-        bool envFlag = (env1608 < 0.999000013f)
-            ? true
-            : (asfloat(envBuf.Load(envBias + 1612u)) > 0.00100000005f);
-
-        uint flags5696 = cb5696_d[3].w; // +48 .w
 
         uint matClass = matId;
         if ((flags5696 & 2u) != 0u)
@@ -416,17 +431,8 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
                 select(envFlag, 90u, 0u)));
             matClass = matId + addOff;
         }
-        RWTexture2D<float4> outMatClass = uavTab1_64;
-        outMatClass[pix] = (float)(matClass & 255u) * 1.52590219e-05f;
 
-        // Reconstruct camera ray & load cb5504.
-        float4 cam16 = asfloat(camBuf.Load4(camBias + 16u));
-        float4 cam32 = asfloat(camBuf.Load4(camBias + 32u));
-        float3 cam48 = asfloat(camBuf.Load3(camBias + 48u)); // .x = r2z, .y = nearPlane, .z = farPlane (56)
-        float4 cam68 = asfloat(camBuf.Load4(camBias + 68u)); // .xy = vpWH, .zw = invWH
-        nearPlane = cam48.y;
-        farPlane  = cam48.z;
-
+        // Reconstruct camera ray.
         pCenter = float2(pix) + 0.5f;
         float2 ndc = float2(
             mad(2.0f * pCenter.x, cam68.z, -1.0f),
@@ -435,22 +441,6 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
             mad(cam16.x, ndc.x, mad(ndc.y, cam16.y, cam16.z)),
             mad(cam16.w, ndc.x, mad(ndc.y, cam32.x, cam32.y)),
             mad(cam32.z, ndc.x, mad(ndc.y, cam32.w, cam48.x)));
-
-        uint4 cb5504_384 = cb5504_d[24];
-        frameIdx5504 = cb5504_384.x;
-
-        float depthWater = depth;
-        if (cb5504_384.z != 0u)
-        {
-            depthWater = abs(altDepthTex.Load(int3(pix, 0)).x);
-        }
-
-        // Load remaining GBuffer channels (gbExt is only read by non-standard materials matching bitmask 0x248D).
-        float4 gbNorm = gbNormTex.Load(int3(pix, 0));
-        float4 gbSpec = gbSpecTex.Load(int3(pix, 0));
-        uint   gbMetaY = asuint(gbMetaTex.Load(int3(pix, 0)).y);
-        float4 gbAux  = gbAuxTex.Load(int3(pix, 0));
-        float4 gbExt  = ((matFlags & 0x248Du) != 0u) ? gbExtTex.Load(int3(pix, 0)) : 0.0f;
 
         gbufBit3 = ((gbMetaY >> 3u) & 1u) != 0u;
         gbufType = gbMetaY & 7u;
@@ -522,7 +512,7 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
             baseColor    = waterMaskBit ? float3(0.00583526213f, 0.00583526213f, 0.00583526213f)
                                         : float3(0.0464609563f,  0.0464609563f,  0.0464609563f);
             foliageScale = saturate(21.5234489f * baseAlb.x);
-            Nfuzz        = decode_oct_snorm2(mad(gbExt.zw, 2.0f, -1.0f));
+            Ncoat        = decode_oct_snorm2(mad(gbExt.zw, 2.0f, -1.0f));
         }
         else if ((matFlags & 9216u) != 0u)
         {
@@ -758,7 +748,6 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         }
 
         // Post-material roughness, wetness, coat, and stochastic lobe selection (L2660..L3066).
-        roughBias = asfloat(cb5504_d[26].x);
         float r0 = saturate(roughBias + rough0);
         float r1 = saturate(roughBias + coatRough);
         V = -safe_normalize(ray, float3(0.0f, 0.0f, 1.0f));
@@ -857,7 +846,6 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         }
 
         // Stochastic lobe selection (L2987 + L3030 + L3047; also yields L4428 hasSecLobe).
-        uint frame1520 = envBuf.Load(envBias + 1520u);
         float ignLobe = eval_ign(float2(pix), (float)((frame1520 + 18u) & 63u));
 
         bool wetPick = hasWet & ((ignLobe < saturate(5.0f * wetEff)) | hasBit10);
@@ -880,168 +868,176 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         uint qShift = ((pix.x & 1u) << 1u) | ((pix.y & 1u) << 2u);
         qHas = ((gbMetaY & 3u) == 1u) ? 1u : 0u;
         qBit = ((((flags2 >> 6u) & 2u) | ((flags2 >> 10u) & 1u)) ^ 1u) << qShift;
-    }
 
-    // Native Wave32 2x2 quad reduction (each quad is lanes 4k..4k+3).
-    uint lane = WaveGetLaneIndex();
-    uint qHasAny = qHas | WaveReadLaneAt(qHas, lane ^ 1u);
-    qHasAny     |= WaveReadLaneAt(qHasAny, lane ^ 2u);
-    uint qBits   = qBit | WaveReadLaneAt(qBit, lane ^ 1u);
-    qBits       |= WaveReadLaneAt(qBits, lane ^ 2u);
+        // Select specular lobe normal & roughness (moved inside `if (active)` so none of the
+        // 58 material VGPRs stay live across the quad reduction).
+        float3 specN = select(lobe0 == 2u, Ncoat, select(lobe0 == 3u, Nwet, Nbase));
+        float  specR = select(lobe0 == 1u, rSss, select(lobe0 == 2u, rCoat, select(lobe0 == 3u, rWet, rMainOrCar)));
 
-    if ((qHasAny != 0u) & (((pix.x | pix.y) & 1u) == 0u))
-    {
-        RWTexture2D<float4> outHalfQuad = uavTab1_32;
-        outHalfQuad[pix >> 1u] = asfloat(qBits);
-    }
+        float specRough0 = saturate(roughBias + specR);
+        float specRoughAdj = select((lobe0 == 3u) & (wetRaw_out < 0.5f),
+            saturate(0.909090877f * (specRough0 + 0.100000001f)),
+            specRough0);
 
-    if (!active)
-    {
-        return;
-    }
+        float2 rc = isType2 ? cb736.zw : cb736.xy;
+        float roughCurve = saturate(mad(rc.x, specRoughAdj, rc.y));
 
-    // Select specular lobe normal & roughness (L3343..L3428).
-    float3 specN = select(lobe0 == 2u, Ncoat, select(lobe0 == 3u, Nwet, Nbase));
-    float  specR = select(lobe0 == 1u, rSss, select(lobe0 == 2u, rCoat, select(lobe0 == 3u, rWet, rMainOrCar)));
+        float4 rtCurve = asfloat((lobe0 == 3u) ? cb5504_d[12] : cb5504_d[19]);
 
-    float specRough0 = saturate(roughBias + specR);
-    float specRoughAdj = select((lobe0 == 3u) & (wetRaw_out < 0.5f),
-        saturate(0.909090877f * (specRough0 + 0.100000001f)),
-        specRough0);
-
-    float4 cb736 = asfloat(cb5504_d[46]);
-    float2 rc = isType2 ? cb736.zw : cb736.xy;
-    float roughCurve = saturate(mad(rc.x, specRoughAdj, rc.y));
-
-    float4 rtCurve = asfloat((lobe0 == 3u) ? cb5504_d[12] : cb5504_d[19]);
-    uint rtEnable = cb5504_d[31].w; // +496 .w
-
-    // Unified RT reflection acceptance test (replaces 3x frustum + 8x stochastic blocks in L3419..L4242).
-    bool rtFlag = true;
-    if (rtEnable != 0u)
-    {
-        if ((flags2 & 1024u) != 0u)
+        // Unified RT reflection acceptance test (replaces 3x frustum + 8x stochastic blocks in L3419..L4242).
+        bool rtFlag = true;
+        if (rtEnable != 0u)
         {
-            rtFlag = false;
-        }
-        else if (((flags2 & 128u) == 0u) & (lobe0 != 1u))
-        {
-            uint rtFilterMode = cb5504_d[43].z; // +688 .z
-            bool needEval = true;
-            if (rtFilterMode != 0u)
+            if ((flags2 & 1024u) != 0u)
             {
-                if ((gbufType == 3u) | ((gbufType == 4u) & ((flags2 & 16u) != 0u) & (specRoughAdj > 0.0f)))
+                rtFlag = false;
+            }
+            else if (((flags2 & 128u) == 0u) & (lobe0 != 1u))
+            {
+                bool needEval = true;
+                if (rtFilterMode != 0u)
                 {
-                    needEval = false;
-                }
-                else if (waterMaskBit)
-                {
-                    uint w2 = asuint(waterMask2Tex.Load(int3(maskCoord, 0)).x);
-                    if ((w2 & (1u << (pix.y & 15u))) == 0u)
+                    if ((gbufType == 3u) | ((gbufType == 4u) & ((flags2 & 16u) != 0u) & (specRoughAdj > 0.0f)))
                     {
                         needEval = false;
                     }
+                    else if (waterMaskBit)
+                    {
+                        uint2 maskCoord = uint2(min(maskDim.x - 1u, pix.x), min(maskDim.y - 1u, pix.y >> 4u));
+                        uint w2 = asuint(waterMask2Tex.Load(int3(maskCoord, 0)).x);
+                        if ((w2 & (1u << (pix.y & 15u))) == 0u)
+                        {
+                            needEval = false;
+                        }
+                    }
                 }
-            }
 
-            if (needEval)
-            {
-                if (!((gbufType == 6u) && eval_planar_frustum(envBias, farPlane, nearPlane, depth, ray)))
+                if (needEval)
                 {
-                    rtFlag = eval_rt_stochastic(
-                        frameIdx5504, pCenter,
-                        gbufBit3, V, specN, specRoughAdj, roughCurve, rtCurve);
+                    if (!((gbufType == 6u) && eval_planar_frustum(envBias, farPlane, nearPlane, depth, ray)))
+                    {
+                        rtFlag = eval_rt_stochastic(
+                            frameIdx5504, pCenter,
+                            gbufBit3, V, specN, specRoughAdj, roughCurve, rtCurve);
+                    }
                 }
             }
         }
-    }
 
-    // Anisotropic bent specular normal (L4249; deferred cross(T, Nbase) only when needed).
-    if (rtFlag & (lobe0 == 0u) & ((flags2 & 4u) != 0u))
-    {
-        float3 A = (anisoClamped < 0.0f) ? Tvec : safe_normalize(cross(Tvec, Nbase), Tvec);
-        float3 bent = cross(cross(A, V), A);
-        float r2 = specRough0 * specRough0;
-        float bendW = saturate(5.0f * (r2 * r2)) * abs(anisoClamped);
-        specN = safe_normalize(lerp(specN, bent, bendW), specN);
-    }
-
-    // Write outSpecNormRough (tab1+96) and outDiffNormRough (tab1+160).
-    RWTexture2D<float4> outSpecNR = uavTab1_96;
-    outSpecNR[pix] = float4(encode_oct24(specN), specRough0);
-
-    float3 diffN = ((flags2 & 128u) == 0u)
-        ? Ndiff
-        : ((gbufType == 5u) ? safe_normalize(mad(0.99000001f, Nbase, Nfuzz), Nbase) : Nfuzz);
-    float diffW = (float)(((uint)(127.0f * rMainOrCar)) | (flags2 & 128u)) * 0.00392156886f;
-    RWTexture2D<float4> outDiffNR = uavTab1_160;
-    outDiffNR[pix] = float4(encode_oct24(diffN), diffW);
-
-    // Pack and write outGiFlags (tab1+192).
-    uint giFlags = (lobe0 << 4u) | (hasSecLobe ? 8u : 0u);
-    if (rtFlag)
-    {
-        giFlags |= 4u;
-    }
-    else
-    {
-        uint mEff  = (ud[1].z == 1u) ? 30u : matId;
-        uint mTest = (((flags2 & 4u) != 0u) & (lobe0 == 0u)) ? mEff : 0u;
-        uint low2  = ((mTest == 2u) | (mTest == 30u)) ? 2u : ((mTest == 13u) ? 3u : 1u);
-        giFlags   |= low2;
-
-        // Deferred Fresnel/wet/underwater albedo darkening (only needed for mirror-smooth non-RT flag bit 7).
-        if ((specRoughAdj < 0.0500000007f) & ((lobe0 - 1u) > 1u))
+        // Anisotropic bent specular normal (lobe0 == 0 guarantees specN == Nbase).
+        if (rtFlag & (lobe0 == 0u) & ((flags2 & 4u) != 0u))
         {
-            float3 alb = baseColor;
-            if ((flags2 & 12u) == 12u)
-            {
-                float3 c = saturate(25.0f * sssEff * alb);
-                if (sssBit15 != 0u)
-                {
-                    float lum = dot(c, float3(0.212500006f, 0.715399981f, 0.0720999986f));
-                    float desat = asfloat(matBuf.Load(matBias + 320u));
-                    c = lerp(c, lum, desat);
-                }
-                float w = auxInvY;
-                if ((flags2 & 9248u) == 32u)
-                {
-                    float s = saturate(33.3333359f * max(sssEff.x, max(sssEff.y, sssEff.z)));
-                    w = (s * s) * auxInvY * mad(-2.0f, s, 3.0f);
-                }
-                alb = lerp(alb, c, w);
-            }
-            if ((flags2 & 1u) != 0u)
-            {
-                float f  = sqrt(max(coatF0Eff, 0.0f));
-                float k  = (1.0f + f) / max(1.0f - f, 1.0e-5f);
-                float a  = 1.0f - k;
-                float b  = 1.0f + k;
-                float3 sc = sqrt(max(alb, 0.0f));
-                float3 t  = saturate(mad(b, sc, a) / mad(a, sc, b));
-                alb = lerp(alb, t * t, coatWEff);
-            }
-            if (((flags2 & 128u) == 0u) & (wetEff > 0.0f))
-            {
-                float3 sc = sqrt(max(alb, 0.0f));
-                float3 t  = saturate(mad(2.32999992f, sc, -0.330000043f) / mad(-0.330000043f, sc, 2.32999992f));
-                float w   = ((flags2 & 1u) == 0u) ? wetEff : (wetEff * (1.0f - coatWEff));
-                alb = lerp(alb, t * t, w);
-            }
-            if (((flags2 & 128u) == 0u) & (waterDepth > 0.0f))
-            {
-                float3 sc = sqrt(max(alb, 0.0f));
-                float3 t  = saturate(mad(2.32999992f, sc, -0.330000043f) / mad(-0.330000043f, sc, 2.32999992f));
-                alb = ((flags2 & 1u) == 0u) ? (t * t) : lerp(alb, t * t, 1.0f - coatWEff);
-            }
+            float3 A = (anisoClamped < 0.0f) ? Tvec : safe_normalize(cross(Tvec, specN), Tvec);
+            float3 bent = cross(cross(A, V), A);
+            float r2 = specRough0 * specRough0;
+            float bendW = saturate(5.0f * (r2 * r2)) * abs(anisoClamped);
+            specN = safe_normalize(lerp(specN, bent, bendW), specN);
+        }
 
-            float maxA = max(alb.x, max(alb.y, alb.z));
-            if (saturate(2.70270276f * (maxA - 0.0799999982f)) == 1.0f)
+        // Write outMatClass (deferred from top to keep GBuffer loads unblocked), outSpecNormRough, and outDiffNormRough.
+        RWTexture2D<float4> outMatClass = uavTab1_64;
+        outMatClass[pix] = (float)(matClass & 255u) * 1.52590219e-05f;
+
+        float3 encSpec = encode_oct24(specN);
+        RWTexture2D<float4> outSpecNR = uavTab1_96;
+        outSpecNR[pix] = float4(encSpec, specRough0);
+
+        float3 diffN = ((flags2 & 128u) == 0u)
+            ? Ndiff
+            : ((gbufType == 5u) ? safe_normalize(mad(0.99000001f, Nbase, Ncoat), Nbase) : Ncoat);
+        float diffW = (float)(((uint)(127.0f * rMainOrCar)) | (flags2 & 128u)) * 0.00392156886f;
+        float3 encDiff = all(diffN == specN) ? encSpec : encode_oct24(diffN);
+        RWTexture2D<float4> outDiffNR = uavTab1_160;
+        outDiffNR[pix] = float4(encDiff, diffW);
+
+        // Pack and write outGiFlags (tab1+192).
+        uint giFlags = (lobe0 << 4u) | (hasSecLobe ? 8u : 0u);
+        if (rtFlag)
+        {
+            giFlags |= 4u;
+        }
+        else
+        {
+            uint mEff  = (ud[1].z == 1u) ? 30u : matId;
+            uint mTest = (((flags2 & 4u) != 0u) & (lobe0 == 0u)) ? mEff : 0u;
+            uint low2  = ((mTest == 2u) | (mTest == 30u)) ? 2u : ((mTest == 13u) ? 3u : 1u);
+            giFlags   |= low2;
+
+            // Deferred Fresnel/wet/underwater albedo darkening (only needed for mirror-smooth non-RT flag bit 7).
+            if ((specRoughAdj < 0.0500000007f) & ((lobe0 - 1u) > 1u))
             {
-                giFlags |= 128u;
+                float3 alb = baseColor;
+                if ((flags2 & 12u) == 12u)
+                {
+                    float3 c = saturate(25.0f * sssEff * alb);
+                    if (sssBit15 != 0u)
+                    {
+                        float lum = dot(c, float3(0.212500006f, 0.715399981f, 0.0720999986f));
+                        float desat = asfloat(matBuf.Load(matBias + 320u));
+                        c = lerp(c, lum, desat);
+                    }
+                    float w = auxInvY;
+                    if ((flags2 & 9248u) == 32u)
+                    {
+                        float s = saturate(33.3333359f * max(sssEff.x, max(sssEff.y, sssEff.z)));
+                        w = (s * s) * auxInvY * mad(-2.0f, s, 3.0f);
+                    }
+                    alb = lerp(alb, c, w);
+                }
+                // Coat, wet, and underwater Fresnel transforms are strictly darkening
+                // (lerp(alb, t*t, w) with t <= sqrt(max(alb, 0)) and w in [0, 1]), so
+                // pixels whose albedo is already below the 0.45 threshold cannot reach 1.0.
+                if (saturate(2.70270276f * (max(alb.x, max(alb.y, alb.z)) - 0.0799999982f)) == 1.0f)
+                {
+                    if ((flags2 & 1u) != 0u)
+                    {
+                        float f  = sqrt(max(coatF0Eff, 0.0f));
+                        float k  = (1.0f + f) / max(1.0f - f, 1.0e-5f);
+                        float a  = 1.0f - k;
+                        float b  = 1.0f + k;
+                        float3 sc = sqrt(max(alb, 0.0f));
+                        float3 t  = saturate(mad(b, sc, a) / mad(a, sc, b));
+                        alb = lerp(alb, t * t, coatWEff);
+                    }
+                    if (((flags2 & 128u) == 0u) & ((wetEff > 0.0f) | (waterDepth > 0.0f))
+                        & (saturate(2.70270276f * (max(alb.x, max(alb.y, alb.z)) - 0.0799999982f)) == 1.0f))
+                    {
+                        if (wetEff > 0.0f)
+                        {
+                            float3 sc = sqrt(max(alb, 0.0f));
+                            float3 t  = saturate(mad(2.32999992f, sc, -0.330000043f) / mad(-0.330000043f, sc, 2.32999992f));
+                            float w   = ((flags2 & 1u) == 0u) ? wetEff : (wetEff * (1.0f - coatWEff));
+                            alb = lerp(alb, t * t, w);
+                        }
+                        if (waterDepth > 0.0f)
+                        {
+                            float3 sc = sqrt(max(alb, 0.0f));
+                            float3 t  = saturate(mad(2.32999992f, sc, -0.330000043f) / mad(-0.330000043f, sc, 2.32999992f));
+                            alb = ((flags2 & 1u) == 0u) ? (t * t) : lerp(alb, t * t, 1.0f - coatWEff);
+                        }
+                    }
+
+                    float maxA = max(alb.x, max(alb.y, alb.z));
+                    if (saturate(2.70270276f * (maxA - 0.0799999982f)) == 1.0f)
+                    {
+                        giFlags |= 128u;
+                    }
+                }
             }
         }
+        RWTexture2D<float4> outGiFlags = uavTab1_192;
+        outGiFlags[pix] = asfloat(giFlags);
     }
-    RWTexture2D<float4> outGiFlags = uavTab1_192;
-    outGiFlags[pix] = asfloat(giFlags);
+
+    // Native quad reduction at uniform wave control flow (2 quad swizzles instead of 4 ds_bpermute ops).
+    // qBit occupies bits 0..7; qHas occupies bit 8.
+    uint qPack = (qHas << 8u) | qBit;
+    qPack |= QuadReadAcrossX(qPack);
+    qPack |= QuadReadAcrossY(qPack);
+
+    if ((qPack >= 256u) & (((pix.x | pix.y) & 1u) == 0u))
+    {
+        RWTexture2D<float4> outHalfQuad = uavTab1_32;
+        outHalfQuad[pix >> 1u] = asfloat(qPack & 255u);
+    }
 }

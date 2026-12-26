@@ -113,7 +113,7 @@ extern "system" fn sleep_from<const TIMED: bool>(ms: u32, caller: usize) {
         .and_then(|base| caller.checked_sub(base))
         .unwrap_or(0);
     let sleep = || {
-        if !TIMED && hires_sleep() && matches!(ms, 1..=2) && hires_sleep_ms(ms) {
+        if hires_sleep() && matches!(ms, 1..=2) && hires_sleep_ms(ms) {
             return;
         }
         // SAFETY: plain wait.

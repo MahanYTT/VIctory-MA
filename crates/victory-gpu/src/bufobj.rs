@@ -165,6 +165,7 @@ pub(crate) struct Object {
     /// Write locks open on it now.
     open: AtomicU32,
     /// Lock openings, closes and uploads so far (the check's generation).
+    #[cfg(feature = "diagnostics")]
     events: AtomicU64,
     /// Registered by the API's creation inside the title's call.
     by_api: bool,
@@ -206,6 +207,7 @@ impl Object {
             heap,
             left: AtomicU8::new(0),
             open: AtomicU32::new(0),
+            #[cfg(feature = "diagnostics")]
             events: AtomicU64::new(0),
             by_api,
             borrowed,
@@ -316,56 +318,85 @@ impl ObjectsTable {
     }
 
     fn note_removed(&mut self, removed: &[Arc<Object>]) {
-        let mut need_min = [false; 2];
-        let mut need_max = [false; 2];
+        let mut removed_count = [0usize; 2];
+        let mut min_removed_start = [None::<usize>; 2];
+        let mut max_removed_start = [None::<usize>; 2];
         for gone in removed {
             let hi = gone.heap as usize;
-            let h = &mut self.heaps[hi];
-            h.count -= 1;
-            if h.count == 0 {
-                *h = HeapBounds::EMPTY;
-                need_min[hi] = false;
-                need_max[hi] = false;
-            } else {
-                if gone.start == h.min {
-                    need_min[hi] = true;
-                }
-                if gone.start.saturating_add(gone.len) == h.max {
-                    need_max[hi] = true;
-                }
+            let h = self.heaps[hi];
+            removed_count[hi] += 1;
+            if gone.start == h.min {
+                min_removed_start[hi] =
+                    Some(min_removed_start[hi].map_or(gone.start, |m| m.min(gone.start)));
+            }
+            if gone.start.saturating_add(gone.len) == h.max {
+                max_removed_start[hi] =
+                    Some(max_removed_start[hi].map_or(gone.start, |m| m.max(gone.start)));
             }
         }
         for heap in [Heap::WcHeap, Heap::Coherent] {
             let hi = heap as usize;
-            if self.heaps[hi].count == 0 {
+            let n = removed_count[hi];
+            if n == 0 {
                 continue;
             }
-            if need_min[hi] {
-                self.heaps[hi].min = self
-                    .map
-                    .values()
-                    .find(|o| o.heap == heap)
-                    .map_or(usize::MAX, |o| o.start);
+            let h = &mut self.heaps[hi];
+            h.count -= n;
+            if h.count == 0 {
+                *h = HeapBounds::EMPTY;
+                continue;
             }
-            if need_max[hi] {
-                self.heaps[hi].max = self
+            if let Some(old_min) = min_removed_start[hi] {
+                h.min = self
                     .map
-                    .values()
-                    .rev()
-                    .find(|o| o.heap == heap)
-                    .map_or(0, |o| o.start.saturating_add(o.len));
+                    .range(old_min..)
+                    .find(|(_, o)| o.heap == heap)
+                    .map_or(usize::MAX, |(_, o)| o.start);
+            }
+            if let Some(old_max_start) = max_removed_start[hi] {
+                h.max = if h.max == usize::MAX {
+                    self.map
+                        .iter()
+                        .rev()
+                        .find(|(_, o)| o.heap == heap)
+                        .map_or(0, |(_, o)| o.start.saturating_add(o.len))
+                } else {
+                    self.map
+                        .range(..=old_max_start)
+                        .rev()
+                        .find(|(_, o)| o.heap == heap)
+                        .map_or(0, |(_, o)| o.start.saturating_add(o.len))
+                };
             }
         }
     }
 
-    fn insert_replacing(&mut self, object: &Arc<Object>) -> (Vec<Arc<Object>>, bool) {
+    fn insert_replacing(
+        &mut self,
+        object: &Arc<Object>,
+        begin: impl FnOnce(bool) -> (Option<u64>, u64),
+    ) -> (Vec<Arc<Object>>, bool, Option<u64>, u64) {
         let end = object.start.saturating_add(object.len);
-        let over: Vec<usize> = meeting(&self.map, object.start, end)
-            .filter(|o| !Arc::ptr_eq(o, object))
-            .map(|o| o.start)
-            .collect();
-        let stale: Vec<Arc<Object>> = over.into_iter().filter_map(|s| self.map.remove(&s)).collect();
-        if !stale.is_empty() {
+        // Gather overlaps (expected 0) BEFORE flipping seqlock counters odd.
+        let mut over: smallvec::SmallVec<[usize; 2]> = smallvec::SmallVec::new();
+        for o in meeting(&self.map, object.start, end) {
+            if !Arc::ptr_eq(o, object) {
+                over.push(o.start);
+            }
+        }
+        let replacing_same_key = self
+            .map
+            .get(&object.start)
+            .is_some_and(|prev| !Arc::ptr_eq(prev, object));
+        let (inv, s) = begin(!over.is_empty() || replacing_same_key);
+        let mut stale = Vec::new();
+        if !over.is_empty() {
+            stale.reserve(over.len());
+            for key in over {
+                if let Some(removed) = self.map.remove(&key) {
+                    stale.push(removed);
+                }
+            }
             self.note_removed(&stale);
         }
         let prev = self.map.insert(object.start, object.clone());
@@ -387,7 +418,7 @@ impl ObjectsTable {
                 true
             }
         };
-        (stale, changed)
+        (stale, changed, inv, s)
     }
 
     fn insert_if_disjoint(&mut self, object: &Arc<Object>) -> bool {
@@ -412,14 +443,60 @@ impl ObjectsTable {
         Some(gone)
     }
 
-    fn remove_meeting(&mut self, start: usize, end: usize) -> Vec<Arc<Object>> {
-        let over: Vec<usize> = meeting(&self.map, start, end).map(|o| o.start).collect();
-        if over.is_empty() {
-            return Vec::new();
+    fn remove_meeting(
+        &mut self,
+        start: usize,
+        end: usize,
+        begin: impl FnOnce() -> (u64, u64),
+    ) -> (Vec<Arc<Object>>, Option<(u64, u64)>) {
+        let mut over: smallvec::SmallVec<[usize; 2]> = smallvec::SmallVec::new();
+        for o in meeting(&self.map, start, end) {
+            over.push(o.start);
         }
-        let stale: Vec<Arc<Object>> = over.into_iter().filter_map(|s| self.map.remove(&s)).collect();
+        if over.is_empty() {
+            return (Vec::new(), None);
+        }
+        let seqs = begin();
+        let mut stale = Vec::with_capacity(over.len());
+        for key in over {
+            if let Some(removed) = self.map.remove(&key) {
+                stale.push(removed);
+            }
+        }
         self.note_removed(&stale);
-        stale
+        (stale, Some(seqs))
+    }
+}
+
+/// Seqlock invalidation epoch for positive TLS hit entries: only bumped on
+/// removals or replacements (never on disjoint insertions), so unrelated
+/// object churn does not invalidate live TLS entries.
+#[repr(align(64))]
+struct InvalSeq(AtomicU64);
+
+impl InvalSeq {
+    const fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
+    #[inline]
+    fn begin(&self) -> u64 {
+        let s = self.0.load(Relaxed);
+        debug_assert_eq!(s & 1, 0);
+        self.0.store(s.wrapping_add(1), Relaxed);
+        fence(Release);
+        s
+    }
+
+    #[inline]
+    fn end(&self, s: u64) {
+        self.0.store(s.wrapping_add(2), Release);
+    }
+
+    #[inline]
+    fn even(&self) -> Option<u64> {
+        let s = self.0.load(Acquire);
+        (s & 1 == 0).then_some(s)
     }
 }
 
@@ -448,11 +525,18 @@ impl ObjectsFast {
         }
     }
 
-    fn publish(&self, table: &ObjectsTable) {
+    /// Marks a write in progress (odd `seq` + `fence(Release)`) *before* any
+    /// `ObjectsTable` mutation so lock-free readers cannot observe stale
+    /// pre-mutation bounds. Caller holds `table.write()`.
+    fn begin_publish(&self) -> u64 {
         let s = self.seq.load(Relaxed);
         debug_assert_eq!(s & 1, 0);
         self.seq.store(s.wrapping_add(1), Relaxed);
         fence(Release);
+        s
+    }
+
+    fn end_publish(&self, s: u64, table: &ObjectsTable) {
         let [wc, coh] = table.heaps;
         self.wc_count.store(wc.count, Relaxed);
         self.wc_min.store(wc.min, Relaxed);
@@ -470,26 +554,45 @@ impl ObjectsFast {
             return None;
         }
         let wc = HeapBounds {
-            count: self.wc_count.load(Acquire),
-            min: self.wc_min.load(Acquire),
-            max: self.wc_max.load(Acquire),
+            count: self.wc_count.load(Relaxed),
+            min: self.wc_min.load(Relaxed),
+            max: self.wc_max.load(Relaxed),
         };
         let coh = HeapBounds {
-            count: self.coh_count.load(Acquire),
-            min: self.coh_min.load(Acquire),
-            max: self.coh_max.load(Acquire),
+            count: self.coh_count.load(Relaxed),
+            min: self.coh_min.load(Relaxed),
+            max: self.coh_max.load(Relaxed),
         };
         fence(Acquire);
-        if self.seq.load(Acquire) != s1 {
-            return None;
-        }
-        Some([wc, coh])
+        (self.seq.load(Acquire) == s1).then_some([wc, coh])
     }
+}
+
+const HIT_SLOTS: usize = 8;
+
+struct HitEntry {
+    seq: u64,
+    start: usize,
+    end: usize,
+    obj: Option<Arc<Object>>,
+}
+
+impl HitEntry {
+    const EMPTY: Self = Self { seq: 1, start: 0, end: 0, obj: None };
+}
+
+thread_local! {
+    /// Small move-to-front per-thread hit cache validated by `OBJECTS.inval`
+    /// and deduplicated by `obj.start` (avoids 64 KiB alignment slot aliasing
+    /// and multi-page ring duplication while keeping hot lookups lock-free).
+    static LAST_HITS: std::cell::RefCell<[HitEntry; HIT_SLOTS]> =
+        const { std::cell::RefCell::new([HitEntry::EMPTY; HIT_SLOTS]) };
 }
 
 struct ObjectIndex {
     table: RwLock<ObjectsTable>,
     fast: ObjectsFast,
+    inval: InvalSeq,
 }
 
 impl ObjectIndex {
@@ -497,6 +600,7 @@ impl ObjectIndex {
         Self {
             table: RwLock::new(ObjectsTable::new()),
             fast: ObjectsFast::new(),
+            inval: InvalSeq::new(),
         }
     }
 
@@ -506,6 +610,32 @@ impl ObjectIndex {
 
     fn write(&self) -> std::sync::RwLockWriteGuard<'_, ObjectsTable> {
         self.table.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[inline]
+    fn is_global(&self) -> bool {
+        std::ptr::eq(self, &OBJECTS)
+    }
+
+    #[inline]
+    fn store_hit(&self, inval_seq: u64, obj: &Arc<Object>) {
+        if !self.is_global() || inval_seq & 1 != 0 {
+            return;
+        }
+        let start = obj.start;
+        let end = start.saturating_add(obj.len);
+        let _ = LAST_HITS.try_with(|c| {
+            let mut entries = c.borrow_mut();
+            if let Some(pos) = entries.iter().position(|e| e.start == start && e.obj.is_some()) {
+                entries[pos] = HitEntry { seq: inval_seq, start, end, obj: Some(obj.clone()) };
+                if pos != 0 {
+                    entries[..=pos].rotate_right(1);
+                }
+                return;
+            }
+            entries.rotate_right(1);
+            entries[0] = HitEntry { seq: inval_seq, start, end, obj: Some(obj.clone()) };
+        });
     }
 
     #[inline]
@@ -546,19 +676,28 @@ impl ObjectIndex {
 
     fn insert_replacing(&self, object: &Arc<Object>) -> Vec<Arc<Object>> {
         let mut table = self.write();
-        let (stale, changed) = table.insert_replacing(object);
-        if changed {
-            self.fast.publish(&table);
+        let (stale, _changed, inv, s) = table.insert_replacing(object, |needs_inval| {
+            let inv = needs_inval.then(|| self.inval.begin());
+            let s = self.fast.begin_publish();
+            (inv, s)
+        });
+        self.fast.end_publish(s, &table);
+        if let Some(inv) = inv {
+            self.inval.end(inv);
         }
         stale
     }
 
     fn insert_borrowed(&self, object: &Arc<Object>) -> bool {
         let mut table = self.write();
-        if !table.insert_if_disjoint(object) {
+        let end = object.start.saturating_add(object.len);
+        if meeting(&table.map, object.start, end).next().is_some() {
             return false;
         }
-        self.fast.publish(&table);
+        let s = self.fast.begin_publish();
+        let inserted = table.insert_if_disjoint(object);
+        debug_assert!(inserted);
+        self.fast.end_publish(s, &table);
         true
     }
 
@@ -574,9 +713,12 @@ impl ObjectIndex {
             return Vec::new();
         }
         let mut table = self.write();
-        let stale = table.remove_meeting(start, end);
-        if !stale.is_empty() {
-            self.fast.publish(&table);
+        let (stale, seqs) = table.remove_meeting(start, end, || {
+            (self.inval.begin(), self.fast.begin_publish())
+        });
+        if let Some((inv, s)) = seqs {
+            self.fast.end_publish(s, &table);
+            self.inval.end(inv);
         }
         stale
     }
@@ -589,9 +731,15 @@ impl ObjectIndex {
             return None;
         }
         let mut table = self.write();
-        let gone = table.remove_key(start, want_borrowed)?;
-        self.fast.publish(&table);
-        Some(gone)
+        if !table.map.get(&start).is_some_and(|o| o.borrowed == want_borrowed) {
+            return None;
+        }
+        let inv = self.inval.begin();
+        let s = self.fast.begin_publish();
+        let gone = table.remove_key(start, want_borrowed);
+        self.fast.end_publish(s, &table);
+        self.inval.end(inv);
+        gone
     }
 
     #[inline]
@@ -602,43 +750,134 @@ impl ObjectIndex {
 
     #[inline]
     fn at(&self, start: usize) -> Option<Arc<Object>> {
+        if self.is_global()
+            && let Some(s) = self.inval.even()
+            && let Some(hit) = LAST_HITS
+                .try_with(|c| {
+                    let mut entries = c.borrow_mut();
+                    for i in 0..HIT_SLOTS {
+                        let e = &entries[i];
+                        if e.seq == s && e.start == start && e.obj.is_some() {
+                            let found = e.obj.clone();
+                            if i != 0 {
+                                entries[..=i].rotate_right(1);
+                            }
+                            return found;
+                        }
+                    }
+                    None
+                })
+                .ok()
+                .flatten()
+        {
+            return Some(hit);
+        }
         if !self.may_hold_key(start) {
             return None;
         }
-        self.read().map.get(&start).cloned()
+        let (found, inval_now) = {
+            let table = self.read();
+            let inval_now = self.inval.0.load(Relaxed);
+            (table.map.get(&start).cloned(), inval_now)
+        };
+        if let Some(ref o) = found {
+            self.store_hit(inval_now, o);
+        }
+        found
     }
 
     #[inline]
     fn holding(&self, address: usize) -> Option<Arc<Object>> {
+        if self.is_global()
+            && let Some(s) = self.inval.even()
+            && let Some(hit) = LAST_HITS
+                .try_with(|c| {
+                    let mut entries = c.borrow_mut();
+                    for i in 0..HIT_SLOTS {
+                        let e = &entries[i];
+                        if e.seq == s && e.start <= address && address < e.end && e.obj.is_some() {
+                            let found = e.obj.clone();
+                            if i != 0 {
+                                entries[..=i].rotate_right(1);
+                            }
+                            return found;
+                        }
+                    }
+                    None
+                })
+                .ok()
+                .flatten()
+        {
+            return Some(hit);
+        }
         if !self.may_hold_addr(address) {
             return None;
         }
-        let table = self.read();
-        table
-            .map
-            .range(..=address)
-            .next_back()
-            .map(|(_, o)| o)
-            .filter(|o| address < o.start.saturating_add(o.len))
-            .cloned()
+        let (found, inval_now) = {
+            let table = self.read();
+            let inval_now = self.inval.0.load(Relaxed);
+            let found = table
+                .map
+                .range(..=address)
+                .next_back()
+                .map(|(_, o)| o)
+                .filter(|o| address < o.start.saturating_add(o.len))
+                .cloned();
+            (found, inval_now)
+        };
+        if let Some(ref o) = found {
+            self.store_hit(inval_now, o);
+        }
+        found
     }
 
     #[inline]
     fn in_one(&self, at: usize, len: usize) -> bool {
         let end = at.saturating_add(len.max(1));
+        if self.is_global()
+            && let Some(s) = self.inval.even()
+            && let Some(hit) = LAST_HITS
+                .try_with(|c| {
+                    let mut entries = c.borrow_mut();
+                    for i in 0..HIT_SLOTS {
+                        let e = &entries[i];
+                        if e.seq == s && e.start <= at && at < e.end {
+                            let ok = e.obj.as_ref().is_some_and(|o| o.in_class()) && end <= e.end;
+                            if i != 0 {
+                                entries[..=i].rotate_right(1);
+                            }
+                            return Some(ok);
+                        }
+                    }
+                    None
+                })
+                .ok()
+                .flatten()
+        {
+            return hit;
+        }
         if !self.may_contain(at, end) {
             return false;
         }
-        let table = self.read();
-        table
-            .map
-            .range(..=at)
-            .next_back()
-            .map(|(_, o)| o)
-            .is_some_and(|o| {
-                let obj_end = o.start.saturating_add(o.len);
-                at < obj_end && o.in_class() && end <= obj_end
-            })
+        let (found, inval_now) = {
+            let table = self.read();
+            let inval_now = self.inval.0.load(Relaxed);
+            let found = table
+                .map
+                .range(..=at)
+                .next_back()
+                .map(|(_, o)| o)
+                .filter(|o| at < o.start.saturating_add(o.len))
+                .cloned();
+            (found, inval_now)
+        };
+        let Some(o) = found else {
+            return false;
+        };
+        let obj_end = o.start.saturating_add(o.len);
+        let ok = o.in_class() && end <= obj_end;
+        self.store_hit(inval_now, &o);
+        ok
     }
 
     fn leave_over(&self, at: usize, len: usize, why: Leave) {
@@ -670,10 +909,16 @@ impl ObjectIndex {
     }
 }
 
+#[repr(align(64))]
+struct HotBool(AtomicBool);
+
+#[repr(align(64))]
+struct HotU64(AtomicU64);
+
 /// The objects by start; they do not overlap.
 static OBJECTS: ObjectIndex = ObjectIndex::new();
 /// Whether any object was registered (asked first by the hot paths).
-static ANY: AtomicBool = AtomicBool::new(false);
+static ANY: HotBool = HotBool(AtomicBool::new(false));
 
 #[cfg(feature = "diagnostics")]
 fn objects() -> std::sync::RwLockReadGuard<'static, ObjectsTable> {
@@ -683,14 +928,21 @@ fn objects() -> std::sync::RwLockReadGuard<'static, ObjectsTable> {
 /// Whether any object was registered.
 #[inline]
 pub(crate) fn any() -> bool {
-    ANY.load(Relaxed)
+    ANY.0.load(Relaxed)
 }
 
 /// Another title buffer is registered over `[start, start + len)`, which
 /// an object of the class's entry covers: two entries answer for its bytes
 /// (counted, must be 0; said once).
 pub(crate) fn registered_over(start: usize, len: usize) {
-    if EVER[OVERLAID].fetch_add(1, Relaxed) == 0 {
+    #[cfg(feature = "diagnostics")]
+    let first = EVER[OVERLAID].fetch_add(1, Relaxed) == 0;
+    #[cfg(not(feature = "diagnostics"))]
+    let first = {
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        !WARNED.swap(true, Relaxed)
+    };
+    if first {
         tracing::warn!(
             start = format_args!("{start:#x}"),
             len,
@@ -735,7 +987,7 @@ pub(crate) fn left_out(why: Out) {
 /// caller to let their entries go. The check takes its first hash.
 pub(crate) fn created(object: &Arc<Object>) -> Vec<Arc<Object>> {
     let stale = OBJECTS.insert_replacing(object);
-    ANY.store(true, Release);
+    ANY.0.store(true, Release);
     add(CREATED + object.heap as usize, 1);
     add(CREATED_BYTES + object.heap as usize, object.len as u64);
     add(if object.by_api { BY_API } else { AT_RETURN }, 1);
@@ -752,7 +1004,7 @@ pub(crate) fn created(object: &Arc<Object>) -> Vec<Arc<Object>> {
 /// class: objects still registered over it (releases not seen) are taken
 /// out (counted with [`created`]'s) and returned.
 pub(crate) fn allocated_over(start: usize, len: usize) -> Vec<Arc<Object>> {
-    if !ANY.load(Relaxed) || len == 0 {
+    if !ANY.0.load(Relaxed) || len == 0 {
         return Vec::new();
     }
     let stale = OBJECTS.allocated_over(start, len);
@@ -765,7 +1017,7 @@ pub(crate) fn allocated_over(start: usize, len: usize) -> Vec<Arc<Object>> {
 /// Whether a registered object, in the class or not, shares a byte with
 /// `[start, start + len)`.
 pub(crate) fn meets(start: usize, len: usize) -> bool {
-    ANY.load(Relaxed) && OBJECTS.meets(start, len)
+    ANY.0.load(Relaxed) && OBJECTS.meets(start, len)
 }
 
 /// The title's creation of `object` on borrowed memory returned true: it is
@@ -776,7 +1028,7 @@ pub(crate) fn created_borrowed(object: &Arc<Object>) -> bool {
     if !OBJECTS.insert_borrowed(object) {
         return false;
     }
-    ANY.store(true, Release);
+    ANY.0.store(true, Release);
     add(BORROWED_IN + object.heap as usize, 1);
     add(BORROWED_IN_BYTES + object.heap as usize, object.len as u64);
     #[cfg(feature = "diagnostics")]
@@ -794,7 +1046,7 @@ pub(crate) fn borrowed_out(why: Out) {
 /// buffer owned): out of the registry (returned). An object on borrowed
 /// memory there stays (its own release is [`released_borrowed`]).
 pub(crate) fn released(start: usize) -> Option<Arc<Object>> {
-    if !ANY.load(Relaxed) {
+    if !ANY.0.load(Relaxed) {
         return None;
     }
     let gone = OBJECTS.remove_key(start, false)?;
@@ -806,7 +1058,7 @@ pub(crate) fn released(start: usize) -> Option<Arc<Object>> {
 /// the object on borrowed memory there, if any, out of the registry
 /// (returned).
 pub(crate) fn released_borrowed(start: usize) -> Option<Arc<Object>> {
-    if !ANY.load(Relaxed) {
+    if !ANY.0.load(Relaxed) {
         return None;
     }
     let gone = OBJECTS.remove_key(start, true)?;
@@ -816,7 +1068,7 @@ pub(crate) fn released_borrowed(start: usize) -> Option<Arc<Object>> {
 
 /// The object at `start`, in the class or not.
 pub(crate) fn at(start: usize) -> Option<Arc<Object>> {
-    if !ANY.load(Relaxed) {
+    if !ANY.0.load(Relaxed) {
         return None;
     }
     OBJECTS.at(start)
@@ -824,7 +1076,7 @@ pub(crate) fn at(start: usize) -> Option<Arc<Object>> {
 
 /// The object holding `address`, in the class or not.
 pub(crate) fn holding(address: usize) -> Option<Arc<Object>> {
-    if !ANY.load(Relaxed) {
+    if !ANY.0.load(Relaxed) {
         return None;
     }
     OBJECTS.holding(address)
@@ -833,13 +1085,13 @@ pub(crate) fn holding(address: usize) -> Option<Arc<Object>> {
 /// Whether all of `[at, at + len)` lies in one object of the class.
 #[inline]
 pub(crate) fn in_one(at: usize, len: usize) -> bool {
-    ANY.load(Relaxed) && OBJECTS.in_one(at, len)
+    ANY.0.load(Relaxed) && OBJECTS.in_one(at, len)
 }
 
 /// The objects of the class sharing a byte with `[at, at + len)` leave it
 /// for `why`.
 pub(crate) fn leave_over(at: usize, len: usize, why: Leave) {
-    if !ANY.load(Relaxed) || len == 0 {
+    if !ANY.0.load(Relaxed) || len == 0 {
         return;
     }
     OBJECTS.leave_over(at, len, why);
@@ -850,7 +1102,7 @@ pub(crate) fn leave_over(at: usize, len: usize, why: Leave) {
 /// there leave it.
 #[inline]
 pub(crate) fn layer_writes(at: usize, len: usize) {
-    if ANY.load(Relaxed) {
+    if ANY.0.load(Relaxed) {
         leave_over(at, len, Leave::LayerWrite);
     }
 }
@@ -861,20 +1113,21 @@ pub(crate) fn layer_writes(at: usize, len: usize) {
 /// copies.
 #[inline]
 pub(crate) fn destination(at: usize, len: usize) {
-    if ANY.load(Relaxed) {
+    if ANY.0.load(Relaxed) {
         leave_over(at, len, Leave::CopyDest);
     }
 }
 
 /// Write locks opened on objects so far, counted after the object's own
-/// count ([`opened`]).
-static OPENED: AtomicU64 = AtomicU64::new(0);
+/// count ([`opened`]). Isolated on its own cache line from `EVER`.
+static OPENED: HotU64 = HotU64(AtomicU64::new(0));
 
 /// A write lock (any mode but read) was opened on `object` (`tex_lock`
 /// returned true).
 pub(crate) fn lock_opened(object: &Object) {
     object.open.fetch_add(1, Relaxed);
-    OPENED.fetch_add(1, std::sync::atomic::Ordering::Release);
+    OPENED.0.fetch_add(1, std::sync::atomic::Ordering::Release);
+    #[cfg(feature = "diagnostics")]
     object.events.fetch_add(1, Relaxed);
     add(LOCKS, 1);
 }
@@ -887,13 +1140,14 @@ pub(crate) fn lock_opened(object: &Object) {
 /// is how a table's entry of an object's copy is asked once per list and
 /// again only after a lock opens (`crate::draw`'s `Seen`).
 pub(crate) fn opened() -> u64 {
-    OPENED.load(std::sync::atomic::Ordering::Acquire)
+    OPENED.0.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// A write lock on `object` closes (`tex_unlock` at entry): whether one
 /// was seen open.
 pub(crate) fn lock_closing(object: &Object) -> bool {
     let seen = object.open.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok();
+    #[cfg(feature = "diagnostics")]
     object.events.fetch_add(1, Relaxed);
     if !seen {
         add(CLOSES_UNSEEN, 1);
@@ -958,7 +1212,10 @@ pub(crate) fn directory_declared() {
 /// An upload of `object` at a submission is an event of its bytes (the
 /// check's generation moves with it).
 pub(crate) fn lock_event(object: &Object) {
+    #[cfg(feature = "diagnostics")]
     object.events.fetch_add(1, Relaxed);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = object;
 }
 
 /// An object's bytes went up at the submission of a list that used it
@@ -987,52 +1244,93 @@ pub(crate) fn upload_memory(arena: bool, bytes: u64) {
 
 // ----- Counts -----
 
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const CREATED: usize = 0;
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const CREATED_BYTES: usize = CREATED + 2;
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const BY_API: usize = CREATED_BYTES + 2;
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const AT_RETURN: usize = BY_API + 1;
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const OUT: usize = AT_RETURN + 1;
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const RELEASED: usize = OUT + OUTS;
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const STALE: usize = RELEASED + 1;
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const FIRST_USES: usize = STALE + 1;
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const FIRST_BYTES: usize = FIRST_USES + 1;
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const CLOSES: usize = FIRST_BYTES + 1;
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const CLOSE_BYTES: usize = CLOSES + 1;
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const CLOSES_BEFORE_USE: usize = CLOSE_BYTES + 1;
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const CLOSES_UNSEEN: usize = CLOSES_BEFORE_USE + 1;
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const LOCKS: usize = CLOSES_UNSEEN + 1;
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const LEFT: usize = LOCKS + 1;
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const USES_OPEN: usize = LEFT + LEAVES;
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const SUBMITTED_OPEN: usize = USES_OPEN + 1;
 /// By [`Miss`] ([`MISSES`]).
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const MISS: usize = SUBMITTED_OPEN + 1;
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const NO_UPLOAD: usize = MISS + MISSES;
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const ARENAS: usize = NO_UPLOAD + 1;
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const ARENA_BYTES: usize = ARENAS + 1;
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const OWN_UPLOADS: usize = ARENA_BYTES + 1;
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const OWN_UPLOAD_BYTES: usize = OWN_UPLOADS + 1;
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const CHECKS: usize = OWN_UPLOAD_BYTES + 1;
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const CHECK_BYTES: usize = CHECKS + 1;
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const CHANGED: usize = CHECK_BYTES + 1;
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const UNREADABLE: usize = CHANGED + 1;
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const OVERLAID: usize = UNREADABLE + 1;
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const DIRECTORY: usize = OVERLAID + 1;
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const AT_SUBMIT: usize = DIRECTORY + 1;
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const AT_SUBMIT_BYTES: usize = AT_SUBMIT + 1;
 /// Creations on borrowed memory in the two heaps: in the class by heap
 /// (count, bytes), left out by [`Out`], objects of them released.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const BORROWED_IN: usize = AT_SUBMIT_BYTES + 1;
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const BORROWED_IN_BYTES: usize = BORROWED_IN + 2;
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const BORROWED_OUT: usize = BORROWED_IN_BYTES + 2;
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const BORROWED_RELEASED: usize = BORROWED_OUT + OUTS;
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const N: usize = BORROWED_RELEASED + 1;
 
-/// Since the start.
+/// Since the start (diagnostics builds only; avoids cross-core atomic counter
+/// bouncing on every lock/unlock/upload event in release builds).
+#[cfg(feature = "diagnostics")]
 static EVER: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
 #[inline]
 fn add(what: usize, n: u64) {
+    #[cfg(feature = "diagnostics")]
     EVER[what].fetch_add(n, Relaxed);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (what, n);
 }
 
 // ----- The miss count -----

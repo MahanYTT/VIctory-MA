@@ -145,42 +145,90 @@ PSOutput main(PSInput input)
     float3 camPos = asfloat(cbB160.Load3(min(cbB160Base + 192u, RAW_MAX_OFFSET)));
     float3 relPos = input.tc3 - camPos;
 
-    // 4. Wetness / rain shadow occlusion (tabA + 1600).
+    // 4. Wetness / rain shadow occlusion (tabA + 1600) & per-object flags (tabB + 32).
+    // Load obj0 and rain/wetness parameters up front so bufA1600 dies immediately and
+    // dry-weather / dynamic-object (obj0 > 0) draws skip both rainOcc and puddleTex fetches.
+    uint objBase;
+    ByteAddressBuffer objBuf = open_raw(tabB, 32u, objBase);
+    float obj0  = asfloat(objBuf.Load(raw_off(objBase, 0u)));
+    uint  obj12 = objBuf.Load(raw_off(objBase, 12u));
+    uint  obj20 = objBuf.Load(raw_off(objBase, 20u));
+
     uint buf1600Base;
     ByteAddressBuffer bufA1600 = open_raw(tabA, 1600u, buf1600Base);
     uint2 r532 = bufA1600.Load2(raw_off(buf1600Base, 532u));
     uint  p504 = bufA1600.Load(raw_off(buf1600Base, 504u));
-    float rainOcc;
-    if ((r532.x & 1u) != 0u)
+    float p232 = asfloat(bufA1600.Load(raw_off(buf1600Base, 232u)));
+    uint  p548 = bufA1600.Load(raw_off(buf1600Base, 548u));
+
+    float wetBias = 0.503921568f - f16tof32(p504 >> 16u);
+    float upFade  = saturate((input.tc1.z - p232) * 1.53846157f);
+    float rainWet = 0.0f;
+
+    [branch]
+    if ((obj0 <= 0.0f) && (wetBias != 0.0f))
     {
-        float4 p172 = asfloat(bufA1600.Load4(raw_off(buf1600Base, 172u)));
-        float2 p188 = asfloat(bufA1600.Load2(raw_off(buf1600Base, 188u)));
-        uint2  p468 = bufA1600.Load2(raw_off(buf1600Base, 468u));
+        bool useRainH = ((r532.x & 1u) != 0u);
+        float2 rainUV = float2(0.0f, 0.0f);
+        float2 dRainX = float2(0.0f, 0.0f);
+        float2 dRainY = float2(0.0f, 0.0f);
+        float  rainZ  = 0.0f;
+        if (useRainH)
+        {
+            float4 p172 = asfloat(bufA1600.Load4(raw_off(buf1600Base, 172u)));
+            float2 p188 = asfloat(bufA1600.Load2(raw_off(buf1600Base, 188u)));
+            rainUV = float2(mad(p172.x, relPos.x, p172.w), mad(p172.y, relPos.y, p188.x));
+            rainZ  = saturate(mad(p172.z, relPos.z, p188.y));
+            // Compute derivatives inside the draw-uniform branch before non-uniform upFade.
+            dRainX = ddx_coarse(rainUV);
+            dRainY = ddy_coarse(rainUV);
+        }
 
-        float2 rainUV = float2(mad(p172.x, relPos.x, p172.w), mad(p172.y, relPos.y, p188.x));
-        float  rainZ  = saturate(mad(p172.z, relPos.z, p188.y));
+        [branch]
+        if (upFade > 0.0f)
+        {
+            float rainOcc;
+            if (useRainH)
+            {
+                uint2 p468 = bufA1600.Load2(raw_off(buf1600Base, 468u));
+                Texture2D<float4> rainTex = ResourceDescriptorHeap[min(table_word(tabA, 5184u), NULL_VIEW_SLOT)];
+                float rainH = rainTex.SampleGrad(s1, rainUV, dRainX, dRainY).x;
 
-        Texture2D<float4> rainTex = ResourceDescriptorHeap[min(table_word(tabA, 5184u), NULL_VIEW_SLOT)];
-        float rainH = rainTex.Sample(s1, rainUV).x;
+                float hLo = f16tof32(p468.y);
+                float hHi = f16tof32(p468.y >> 16u);
+                float eLo = f16tof32(p468.x);
+                float eK  = f16tof32(p468.x >> 16u);
+                float eHi = f16tof32(p504);
 
-        float hLo = f16tof32(p468.y);
-        float hHi = f16tof32(p468.y >> 16u);
-        float eLo = f16tof32(p468.x);
-        float eK  = f16tof32(p468.x >> 16u);
-        float eHi = f16tof32(p504);
+                float t1 = saturate(((rainZ - rainH) - hHi) * safe_rcp_inf(hLo - hHi));
+                rainOcc = saturate((exp2(-1.44269502f * t1 * eK) - eHi) * safe_rcp_inf(eLo - eHi));
+            }
+            else
+            {
+                float3 p148 = asfloat(bufA1600.Load3(raw_off(buf1600Base, 148u)));
+                float3 p160 = asfloat(bufA1600.Load3(raw_off(buf1600Base, 160u)));
+                float2 cmpUV = float2(mad(p148.x, relPos.x, p160.x), mad(p148.y, relPos.y, p160.y));
+                float  cmpZ  = saturate(mad(p148.z, relPos.z, p160.z));
 
-        float t1 = saturate(((rainZ - rainH) - hHi) * safe_rcp_inf(hLo - hHi));
-        rainOcc = saturate((exp2(-1.44269502f * t1 * eK) - eHi) * safe_rcp_inf(eLo - eHi));
-    }
-    else
-    {
-        float3 p148 = asfloat(bufA1600.Load3(raw_off(buf1600Base, 148u)));
-        float3 p160 = asfloat(bufA1600.Load3(raw_off(buf1600Base, 160u)));
-        float2 cmpUV = float2(mad(p148.x, relPos.x, p160.x), mad(p148.y, relPos.y, p160.y));
-        float  cmpZ  = saturate(mad(p148.z, relPos.z, p160.z));
+                Texture2D<float4> cmpTex = ResourceDescriptorHeap[min(table_word(tabA, 5216u), NULL_VIEW_SLOT)];
+                rainOcc = cmpTex.SampleCmpLevelZero(s0, cmpUV, cmpZ);
+            }
 
-        Texture2D<float4> cmpTex = ResourceDescriptorHeap[min(table_word(tabA, 5216u), NULL_VIEW_SLOT)];
-        rainOcc = cmpTex.SampleCmpLevelZero(s0, cmpUV, cmpZ);
+            if (rainOcc > 0.0f)
+            {
+                float wetMin = f16tof32(p548);
+                float wetMax = f16tof32(p548 >> 16u);
+                float midWet = wetMin;
+                if (wetMin != wetMax)
+                {
+                    Texture2D<float4> puddleTex = ResourceDescriptorHeap[min(table_word(tabA, 3136u), NULL_VIEW_SLOT)];
+                    float2 puddleUV = mad(asfloat(r532.y), viewRay.xy - camPos.xy, 0.5f);
+                    float  puddle   = puddleTex.SampleLevel(samp66, puddleUV, 0.0f).x;
+                    midWet = max(min(puddle, wetMin), min(max(puddle, wetMin), wetMax));
+                }
+                rainWet = (midWet * rainOcc * upFade) * wetBias;
+            }
+        }
     }
 
     // 5. Material constant buffer (tabC + 0).
@@ -198,30 +246,22 @@ PSOutput main(PSInput input)
     float3 cbC208 = asfloat(cbC.Load3(min(cbCBase + 208u, RAW_MAX_OFFSET)));
     float  cbC224w = asfloat(cbC.Load(min(cbCBase + 236u, RAW_MAX_OFFSET)));
 
-    // 6. TBN frame (direct float32, zero f16 round-trips).
-    float3 N  = input.tc1;
-    float3 T  = input.tc4.xyz;
-    float3 B  = input.tc4.w * cross(T, N);
-    float3 Tn = normalize(T);
-    float3 Bn = normalize(B);
-    float3 Nn = normalize(N);
-
-    // 7. Optional detail texture layer (with optional UV rotation & stochastic tiling).
-    float2 detUV = input.tc0;
-    if (asuint(cbC192.w) != 0u)
-    {
-        float ang = cbC192.w * 0.00277777761f;
-        float fracAng = ang - trunc(ang);
-        float rad = (fracAng - round(fracAng)) * 6.28318548f;
-        float sRot, cRot;
-        sincos(rad, sRot, cRot);
-        detUV = float2(mad(cRot, input.tc0.x, -sRot * input.tc0.y), mad(cRot, input.tc0.y, sRot * input.tc0.x));
-    }
-
+    // 6. Optional detail texture layer (UV rotation & stochastic tiling gated on active detail).
     float  detH    = 0.5f;
     float2 detNegN = float2(0.0f, 0.0f);
     if (!(cbC176.z == 24.0f && cbC176.w == 24.0f))
     {
+        float2 detUV = input.tc0;
+        if (asuint(cbC192.w) != 0u)
+        {
+            float ang = cbC192.w * 0.00277777761f;
+            float fracAng = ang - trunc(ang);
+            float rad = (fracAng - round(fracAng)) * 6.28318548f;
+            float sRot, cRot;
+            sincos(rad, sRot, cRot);
+            detUV = float2(mad(cRot, input.tc0.x, -sRot * input.tc0.y), mad(cRot, input.tc0.y, sRot * input.tc0.x));
+        }
+
         float detMask = (cbC192.x < 0.0f) ? maskS.x : cbC192.x;
         float sliceIdx = cbC192.y;
         if (cbC192.y < 0.0f)
@@ -245,13 +285,11 @@ PSOutput main(PSInput input)
             float nf = frac(n);
             float ni = floor(n);
 
-            float t0 = ni * 0.477464795f;
-            float f0 = t0 - trunc(t0);
-            float off0 = sin((f0 - round(f0)) * 6.28318548f);
-
-            float t1 = (ni + 1.0f) * 0.477464795f;
-            float f1 = t1 - trunc(t1);
-            float off1 = sin((f1 - round(f1)) * 6.28318548f);
+            // sin(3*(ni + 1)) = sin(3*ni)*cos(3) + cos(3*ni)*sin(3) via single sincos.
+            float s0, c0;
+            sincos(ni * 3.0f, s0, c0);
+            float off0 = s0;
+            float off1 = mad(s0, -0.9899924966f, c0 * 0.1411200081f);
 
             float3 d0 = detTex.SampleGrad(samp75, float3(duv + off0, slice), dux, duy).xyz;
             float3 d1 = detTex.SampleGrad(samp75, float3(duv + off1, slice), dux, duy).xyz;
@@ -266,6 +304,14 @@ PSOutput main(PSInput input)
         detH = mad(detS.z - 0.5f, detMask, 0.5f);
         detNegN = -(detS.xy * 2.0f - 1.0f) * (cbC176.y * detMask);
     }
+
+    // 7. TBN frame sunk below detail sampling (frees 9 VGPRs across detail texture fetches).
+    float3 N  = input.tc1;
+    float3 T  = input.tc4.xyz;
+    float3 B  = input.tc4.w * cross(T, N);
+    float3 Tn = normalize(T);
+    float3 Bn = normalize(B);
+    float3 Nn = normalize(N);
 
     // 8. Detail normal RNM blend -> world normal.
     float2 nBase  = normS * 2.0f - 1.0f;
@@ -305,26 +351,13 @@ PSOutput main(PSInput input)
     float3 colMod = lerp(lerp(1.0f, input.col1.rgb, sm2), tintLin, sm1);
     float3 baseColor = (albedo * detAlbedoMul) * colMod;
 
-    // 10. Frame / wetness / puddle / curvature parameters.
+    // 10. Frame / wetness / curvature parameters.
     uint frameBase;
     ByteAddressBuffer frameBuf = open_raw(tabA, 1760u, frameBase);
     float2 f304     = asfloat(frameBuf.Load2(raw_off(frameBase, 304u)));
     float4 f312     = asfloat(frameBuf.Load4(raw_off(frameBase, 312u)));
     uint   frameIdx = frameBuf.Load(raw_off(frameBase, 1520u));
     float2 f1728    = asfloat(frameBuf.Load2(raw_off(frameBase, 1728u)));
-
-    float p232 = asfloat(bufA1600.Load(raw_off(buf1600Base, 232u)));
-    uint  p548 = bufA1600.Load(raw_off(buf1600Base, 548u));
-
-    uint objBase;
-    ByteAddressBuffer objBuf = open_raw(tabB, 32u, objBase);
-    float obj0  = asfloat(objBuf.Load(raw_off(objBase, 0u)));
-    uint  obj12 = objBuf.Load(raw_off(objBase, 12u));
-    uint  obj20 = objBuf.Load(raw_off(objBase, 20u));
-
-    Texture2D<float4> puddleTex = ResourceDescriptorHeap[min(table_word(tabA, 3136u), NULL_VIEW_SLOT)];
-    float2 puddleUV = mad(asfloat(r532.y), viewRay.xy - camPos.xy, 0.5f);
-    float  puddle   = puddleTex.SampleLevel(samp66, puddleUV, 0.0f).x;
 
     float3 viewDir = -normalize(viewRay);
     float  fres    = saturate(1.0f - dot(worldN, viewDir));
@@ -333,16 +366,9 @@ PSOutput main(PSInput input)
     float  fres10  = (fres4 * fres4) * fres2;
     float  rough1  = mad(fres10, detRoughMod * cbC16.w, detRoughMod);
 
-    float wetBias = 0.503921568f - f16tof32(p504 >> 16u);
-    float wetMin  = f16tof32(p548);
-    float wetMax  = f16tof32(p548 >> 16u);
-    float midWet  = max(min(puddle, wetMin), min(max(puddle, wetMin), wetMax));
-    float upFade  = saturate((N.z - p232) * 1.53846157f);
-    float rainWet = (midWet * rainOcc * upFade) * wetBias;
-
     float objWet     = (float)(obj12 & 255u) * 0.00392156886f;
     bool  objWetFlag = ((obj12 >> 11u) & 1u) != 0u;
-    float wA = (obj0 <= 0.0f) ? rainWet : 0.0f;
+    float wA = rainWet;
     float wB = objWetFlag ? 0.0f : (objWet * wetBias);
     float wC = objWetFlag ? objWet : 0.0f;
     float wet0 = max(wA, wB);
@@ -377,12 +403,11 @@ PSOutput main(PSInput input)
     float  ign      = frac(52.9829178f * frac(0.0671105608f * ignCoord.x + 0.00583714992f * ignCoord.y));
 
     uint  matIdFlag = (maskS.w > 0.5f) ? (uint)cbC32.x : 0u;
-    float qEmiss    = emissive + QuadReadAcrossX(emissive);
-    qEmiss         += QuadReadAcrossY(qEmiss);
-    uint  qMat      = matIdFlag + QuadReadAcrossX(matIdFlag);
-    qMat           += QuadReadAcrossY(qMat);
-    bool  hasEmiss  = (qEmiss > 0.0f);
-    bool  hasMat    = (qMat != 0u);
+    uint  qBits     = ((emissive > 0.0f) ? 1u : 0u) | ((matIdFlag != 0u) ? 2u : 0u);
+    qBits          |= QuadReadAcrossX(qBits);
+    qBits          |= QuadReadAcrossY(qBits);
+    bool  hasEmiss  = ((qBits & 1u) != 0u);
+    bool  hasMat    = ((qBits & 2u) != 0u);
 
     uint  outMatId;
     float outMatParam;

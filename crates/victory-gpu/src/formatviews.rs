@@ -103,24 +103,31 @@ pub(crate) enum N {
     TitleLists,
 }
 const COUNTS: usize = 14;
-static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
+/// Cache-line padded counter to eliminate false sharing across concurrent
+/// command-recording threads updating independent `N` slots.
+#[repr(align(64))]
+struct PaddedAtomicU64(AtomicU64);
+
+static COUNT: [PaddedAtomicU64; COUNTS] = [const { PaddedAtomicU64(AtomicU64::new(0)) }; COUNTS];
 
 pub(crate) fn add(n: N, by: u64) {
-    COUNT[n as usize].fetch_add(by, Relaxed);
+    COUNT[n as usize].0.fetch_add(by, Relaxed);
 }
 
 pub(crate) fn sub(n: N, by: u64) {
-    COUNT[n as usize].fetch_sub(by, Relaxed);
+    COUNT[n as usize].0.fetch_sub(by, Relaxed);
 }
 
 /// The programs of [`N::Both`] commands, the first 16, with their counts.
 #[cfg(feature = "diagnostics")]
 static BOTH: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 
-/// Same-family views given the texture's own format, by (texture format,
-/// view format), the first 16 pairs, with their counts.
+/// Lock-free table of the first 16 same-family `(own, view)` format pairs given
+/// the texture's own format: each non-zero key stores `((own << 32) | view) + 1`.
 #[cfg(feature = "diagnostics")]
-static SAME: Mutex<Vec<((u32, u32), u64)>> = Mutex::new(Vec::new());
+static SAME_KEYS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+#[cfg(feature = "diagnostics")]
+static SAME_COUNTS: [PaddedAtomicU64; 16] = [const { PaddedAtomicU64(AtomicU64::new(0)) }; 16];
 
 /// A command (program `name`) writes a texture and reads it through a cast
 /// view ([`N::Both`]).
@@ -139,21 +146,37 @@ pub(crate) fn both_ways(name: &str) {
 /// family, was given the texture's format (`fits`).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn same_family(own: u32, view: u32) {
-    let mut same = SAME.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(e) = same.iter_mut().find(|e| e.0 == (own, view)) {
-        e.1 += 1;
-    } else if same.len() < 16 {
-        same.push(((own, view), 1));
-    } else {
-        add(N::SameFamilyOther, 1);
+    use std::sync::atomic::Ordering::{AcqRel, Acquire};
+    let encoded = ((u64::from(own) << 32) | u64::from(view)).wrapping_add(1);
+    for i in 0..SAME_KEYS.len() {
+        let cur = SAME_KEYS[i].load(Acquire);
+        if cur == encoded {
+            SAME_COUNTS[i].0.fetch_add(1, Relaxed);
+            return;
+        }
+        if cur == 0 {
+            match SAME_KEYS[i].compare_exchange(0, encoded, AcqRel, Acquire) {
+                Ok(_) => {
+                    SAME_COUNTS[i].0.fetch_add(1, Relaxed);
+                    return;
+                }
+                Err(existing) if existing == encoded => {
+                    SAME_COUNTS[i].0.fetch_add(1, Relaxed);
+                    return;
+                }
+                Err(_) => {}
+            }
+        }
     }
+    add(N::SameFamilyOther, 1);
 }
 
 /// The diagnostics report's line.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report(frames: f64) {
-    let c: [u64; COUNTS] = std::array::from_fn(|i| COUNT[i].load(Relaxed));
-    let per_frame = |n: N| COUNT[n as usize].swap(0, Relaxed) as f64 / frames.max(1.0);
+    use std::sync::atomic::Ordering::Acquire;
+    let c: [u64; COUNTS] = std::array::from_fn(|i| COUNT[i].0.load(Relaxed));
+    let per_frame = |n: N| COUNT[n as usize].0.swap(0, Relaxed) as f64 / frames.max(1.0);
     let (copies, both) = (per_frame(N::Copies), per_frame(N::Both));
     let programs: Vec<String> = BOTH
         .lock()
@@ -161,11 +184,19 @@ pub(crate) fn report(frames: f64) {
         .iter()
         .map(|(name, n)| format!("{name} ({n})"))
         .collect();
-    let same: Vec<String> = SAME
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    let same: Vec<String> = SAME_KEYS
         .iter()
-        .map(|((own, view), n)| format!("{own}->{view} ({n})"))
+        .zip(SAME_COUNTS.iter())
+        .filter_map(|(k, n)| {
+            let encoded = k.load(Acquire);
+            if encoded == 0 {
+                return None;
+            }
+            let raw = encoded.wrapping_sub(1);
+            let own = (raw >> 32) as u32;
+            let view = raw as u32;
+            Some(format!("{own}->{view} ({})", n.0.load(Relaxed)))
+        })
         .collect();
     let at = |n: N| c[n as usize];
     tracing::debug!(

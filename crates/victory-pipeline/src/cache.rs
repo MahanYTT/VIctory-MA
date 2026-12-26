@@ -1,5 +1,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 
@@ -16,12 +18,26 @@ impl CacheKey {
 
     /// The same key for callers that consume their conversion in memory.
     pub fn for_version(id: &str, version: u32, input: &[u8]) -> Self {
+        Self::for_version_parts(id, version, &[input])
+    }
+
+    /// Streaming equivalent of [`Self::for_version`] hashing `parts` in order
+    /// without allocating a concatenated intermediate buffer.
+    pub fn for_version_parts(id: &str, version: u32, parts: &[&[u8]]) -> Self {
         let mut h = blake3::Hasher::new();
         h.update(id.as_bytes());
         h.update(&[0]);
         h.update(&version.to_le_bytes());
-        h.update(input);
+        for part in parts {
+            h.update(part);
+        }
         CacheKey(h.finalize())
+    }
+
+    /// Wraps a finalized BLAKE3 digest directly (for callers reusing a
+    /// pre-seeded [`blake3::Hasher`] prefix).
+    pub fn from_hash(hash: blake3::Hash) -> Self {
+        CacheKey(hash)
     }
 
     /// The raw digest identifying this conversion.
@@ -38,6 +54,7 @@ impl CacheKey {
 #[derive(Debug, Clone)]
 pub struct Cache {
     root: PathBuf,
+    shards_ready: Arc<[AtomicU64; 4]>,
 }
 
 impl Cache {
@@ -46,12 +63,36 @@ impl Cache {
         let root = root.into();
         victory_core::ensure_outside_repo(&root)?;
         std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
-        Ok(Cache { root })
+        Ok(Cache {
+            root,
+            shards_ready: Arc::new([const { AtomicU64::new(0) }; 4]),
+        })
     }
 
     pub fn path_for(&self, key: &CacheKey) -> PathBuf {
-        let hex = key.to_hex();
-        self.root.join(&hex[..2]).join(&hex[2..])
+        let hex = key.0.to_hex();
+        let hex = hex.as_str();
+        let mut path = std::ffi::OsString::with_capacity(self.root.as_os_str().len() + 66);
+        path.push(self.root.as_os_str());
+        let root_bytes = self.root.as_os_str().as_encoded_bytes();
+        if !root_bytes.is_empty() && !matches!(root_bytes.last(), Some(b'/' | b'\\')) {
+            path.push(std::path::MAIN_SEPARATOR_STR);
+        }
+        path.push(&hex[..2]);
+        path.push(std::path::MAIN_SEPARATOR_STR);
+        path.push(&hex[2..]);
+        PathBuf::from(path)
+    }
+
+    fn ensure_shard(&self, shard: u8, dir: &Path) -> std::io::Result<()> {
+        let word = (shard >> 6) as usize;
+        let bit = 1u64 << (shard & 63);
+        if self.shards_ready[word].load(Ordering::Acquire) & bit != 0 {
+            return Ok(());
+        }
+        std::fs::create_dir_all(dir)?;
+        self.shards_ready[word].fetch_or(bit, Ordering::Release);
+        Ok(())
     }
 
     /// Returns the cached output for `input`, converting it first if needed.
@@ -62,14 +103,53 @@ impl Cache {
         let found = path.is_file();
         drop(looking);
         if found {
-            tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache: hit");
+            tracing::trace!(converter = converter.id(), key = %key.0.to_hex(), "cache: hit");
             return Ok(path);
         }
         let output = converter
             .convert(input)
             .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
-        self.store(&key, &output)?;
+        self.store_at(key.as_bytes()[0], &path, &output)?;
         Ok(path)
+    }
+
+    /// Atomically publish a completed conversion at a precomputed `path`
+    /// belonging to first-byte `shard`.
+    pub fn store_at(&self, shard: u8, path: &Path, output: &[u8]) -> Result<()> {
+        let _zone = victory_tracy::zone!("cache: write");
+        let dir = path.parent().expect("hashed path has a parent");
+        self.ensure_shard(shard, dir)?;
+        // Write-then-rename so readers never see partial output.
+        let tmp = tempfile_in(dir);
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(f) => f,
+            Err(_) => {
+                // Shard directory may have been removed externally; reset bit and retry once.
+                let word = (shard >> 6) as usize;
+                let bit = 1u64 << (shard & 63);
+                self.shards_ready[word].fetch_and(!bit, Ordering::Release);
+                self.ensure_shard(shard, dir)?;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp)?
+            }
+        };
+        let written = file.write_all(output);
+        drop(file);
+        if let Err(error) = written.and_then(|()| std::fs::rename(&tmp, path)) {
+            let _ = std::fs::remove_file(&tmp);
+            // Windows can refuse replacement while another writer's result
+            // is open for reading. Only identical contents settle that race.
+            if !file_matches(path, output) {
+                return Err(error.into());
+            }
+        }
+        Ok(())
     }
 
     /// Atomically publish a completed conversion. The caller retains its output
@@ -77,27 +157,36 @@ impl Cache {
     /// GPL-3.0-or-later.
     pub fn store(&self, key: &CacheKey, output: &[u8]) -> Result<()> {
         let path = self.path_for(key);
-        let _zone = victory_tracy::zone!("cache: write");
-        let dir = path.parent().expect("hashed path has a parent");
-        std::fs::create_dir_all(dir)?;
-        // Write-then-rename so readers never see partial output.
-        let tmp = tempfile_in(dir);
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        let written = file.write_all(output);
-        drop(file);
-        if let Err(error) = written.and_then(|()| std::fs::rename(&tmp, &path)) {
-            let _ = std::fs::remove_file(&tmp);
-            // Windows can refuse replacement while another writer's result
-            // is open for reading. Only identical contents settle that race.
-            if !std::fs::read(&path).is_ok_and(|bytes| bytes == output) {
-                return Err(error.into());
+        self.store_at(key.as_bytes()[0], &path, output)
+    }
+}
+
+fn file_matches(path: &Path, expected: &[u8]) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() != expected.len() as u64 {
+        return false;
+    }
+    let mut buf = [0u8; 8192];
+    let mut remaining = expected;
+    while !remaining.is_empty() {
+        let want = remaining.len().min(buf.len());
+        match file.read(&mut buf[..want]) {
+            Ok(0) | Err(_) => return false,
+            Ok(n) => {
+                if buf[..n] != remaining[..n] {
+                    return false;
+                }
+                remaining = &remaining[n..];
             }
         }
-        Ok(())
     }
+    matches!(file.read(&mut buf[..1]), Ok(0))
 }
 
 fn tempfile_in(dir: &Path) -> PathBuf {
@@ -190,6 +279,7 @@ mod tests {
     fn the_key_depends_on_the_converter_its_version_and_the_input() {
         let key = CacheKey::new(&Reverse::new("a", 1), b"input");
         assert_eq!(key, CacheKey::for_version("a", 1, b"input"));
+        assert_eq!(key, CacheKey::for_version_parts("a", 1, &[b"in", b"", b"put"]));
         assert_eq!(key.0, blake3::hash(b"a\0\x01\0\0\0input"));
         assert_eq!(key, CacheKey::new(&Reverse::new("a", 1), b"input"));
         assert_ne!(key, CacheKey::new(&Reverse::new("b", 1), b"input"));

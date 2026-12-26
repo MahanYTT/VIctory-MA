@@ -321,13 +321,14 @@ fn unspill(
         return Vec::new();
     }
     // VGPRs used by parking alone, the scalar codes the program uses, and
-    // per instruction the scalar codes it writes.
+    // per instruction the scalar codes it reads/writes (128-bit bitmasks;
+    // pre-unspill machine scalar codes are strictly < 128).
     let mut stores = [false; 256];
     let mut other = [false; 256];
     let mut used = [false; 128];
     let mut parks: Vec<Option<Park>> = Vec::with_capacity(list.len());
-    let mut written: Vec<Vec<u8>> = Vec::with_capacity(list.len());
-    let mut read: Vec<Vec<u8>> = Vec::with_capacity(list.len());
+    let mut written: Vec<u128> = Vec::with_capacity(list.len());
+    let mut read: Vec<u128> = Vec::with_capacity(list.len());
     for inst in list.iter() {
         let Some(name) = inst.name() else { return Vec::new() };
         let fields = inst.fields(wave64);
@@ -335,17 +336,21 @@ fn unspill(
         let Ok(effects) = effects(inst, &fields, name, lanes, vgprs) else {
             return Vec::new();
         };
-        let mut codes = Vec::new();
-        let mut from = Vec::new();
+        let mut wmask = 0u128;
+        let mut rmask = 0u128;
         if let Some((reads, writes)) = effects {
             for &reg in &writes {
-                if let Reg::S(c) = reg {
-                    codes.push(c);
+                if let Reg::S(c) = reg
+                    && c < 128
+                {
+                    wmask |= 1u128 << c;
                 }
             }
             for &reg in &reads {
-                if let Reg::S(c) = reg {
-                    from.push(c);
+                if let Reg::S(c) = reg
+                    && c < 128
+                {
+                    rmask |= 1u128 << c;
                 }
             }
             // An M0-relative read (`v_movrels_b32`) names every VGPR from its
@@ -367,19 +372,30 @@ fn unspill(
             }
         }
         parks.push(park);
-        written.push(codes);
-        read.push(from);
+        written.push(wmask);
+        read.push(rmask);
     }
-    for (i, park) in parks.iter_mut().enumerate() {
+    let mut has_any_park = false;
+    for park in &mut parks {
         if park.is_some_and(|p| other[usize::from(p.1)]) {
             *park = None;
         }
-        let _ = i;
+        has_any_park |= park.is_some();
     }
-    if parks.iter().all(Option::is_none) {
+    if !has_any_park {
         return Vec::new();
     }
-    let leader = |i: usize| leaders.binary_search(&list[i].offset).is_ok();
+    // Precompute O(1) block-leader flags once (leaders is sorted ascending).
+    let mut is_leader = vec![false; list.len()];
+    let mut li = 0usize;
+    for (i, inst) in list.iter().enumerate() {
+        while li < leaders.len() && leaders[li] < inst.offset {
+            li += 1;
+        }
+        if li < leaders.len() && leaders[li] == inst.offset {
+            is_leader[i] = true;
+        }
+    }
     // Lane pairs (register, lower lane) that always move together: each
     // save of the lower lane is followed, in the same block and before its
     // register changes, by the save of the next register into the next
@@ -389,21 +405,27 @@ fn unspill(
     // compiler puts loads and constants between the two: five instructions later
     // in the ped mesh programs). Only wave64 programs have pairs: a wave32 mask
     // is one dword, and a pair move of it with its neighbour would hide it.
-    let mut slots: Vec<(u8, u32)> = parks.iter().flatten().map(|p| (p.1, p.3)).collect();
+    let mut by_slot: std::collections::HashMap<(u8, u32), Vec<usize>> =
+        std::collections::HashMap::new();
+    for (i, park) in parks.iter().enumerate() {
+        if let Some(p) = *park {
+            by_slot.entry((p.1, p.3)).or_default().push(i);
+        }
+    }
+    let mut slots: Vec<(u8, u32)> = by_slot.keys().copied().collect();
     slots.sort_unstable();
-    slots.dedup();
     // instruction -> the instruction that completes its pair
     let partner = |i: usize| -> Option<usize> {
         let (save, reg, code, lane) = parks[i]?;
+        let pair_wmask = (1u128 << code) | (1u128 << (code + 1));
         if save {
             let mut j = i + 1;
-            while j < list.len() && !leader(j) {
+            while j < list.len() && !is_leader[j] {
                 if parks[j] == Some((true, reg, code + 1, lane + 1)) {
                     return Some(j);
                 }
                 if parks[j].is_some_and(|p| p.1 == reg && (p.3 == lane || p.3 == lane + 1))
-                    || written[j].contains(&code)
-                    || written[j].contains(&(code + 1))
+                    || (written[j] & pair_wmask) != 0
                 {
                     return None;
                 }
@@ -415,15 +437,15 @@ fn unspill(
             // compiler schedules other work between the two): the pair is
             // restored at the first, so nothing between may read or write
             // the second register, write the first, or save into the lanes.
+            let upper_rmask = 1u128 << (code + 1);
             let mut j = i + 1;
-            while j < list.len() && !leader(j) {
+            while j < list.len() && !is_leader[j] {
                 if parks[j] == Some((false, reg, code + 1, lane + 1)) {
                     return Some(j);
                 }
                 if parks[j].is_some_and(|p| p.0 && p.1 == reg && (p.3 == lane || p.3 == lane + 1))
-                    || written[j].contains(&code)
-                    || written[j].contains(&(code + 1))
-                    || read[j].contains(&(code + 1))
+                    || (written[j] & pair_wmask) != 0
+                    || (read[j] & upper_rmask) != 0
                 {
                     return None;
                 }
@@ -433,18 +455,38 @@ fn unspill(
         }
     };
     let mut pairs: Vec<(u8, u32)> = Vec::new();
+    let mut pair_set: std::collections::HashSet<(u8, u32)> = std::collections::HashSet::new();
     for &(reg, lane) in &slots {
-        if !wave64 || pairs.iter().any(|&(r, l)| r == reg && l + 1 == lane) || !slots.contains(&(reg, lane + 1)) {
+        if !wave64
+            || (lane > 0 && pair_set.contains(&(reg, lane - 1)))
+        {
             continue;
         }
-        let lower: Vec<usize> = (0..list.len()).filter(|&i| parks[i].is_some_and(|p| (p.1, p.3) == (reg, lane))).collect();
-        let upper = parks.iter().flatten().filter(|p| (p.1, p.3) == (reg, lane + 1)).count();
-        let partners: Vec<Option<usize>> = lower.iter().map(|&i| partner(i)).collect();
-        let mut distinct: Vec<usize> = partners.iter().flatten().copied().collect();
-        distinct.sort_unstable();
-        distinct.dedup();
-        if partners.iter().all(Option::is_some) && distinct.len() == lower.len() && upper == lower.len() {
-            pairs.push((reg, lane));
+        let Some(upper_sites) = by_slot.get(&(reg, lane + 1)) else {
+            continue;
+        };
+        let lower = &by_slot[&(reg, lane)];
+        if upper_sites.len() != lower.len() {
+            continue;
+        }
+        let mut distinct: Vec<usize> = Vec::with_capacity(lower.len());
+        let mut all_ok = true;
+        for &i in lower {
+            match partner(i) {
+                Some(j) => distinct.push(j),
+                None => {
+                    all_ok = false;
+                    break;
+                }
+            }
+        }
+        if all_ok {
+            distinct.sort_unstable();
+            distinct.dedup();
+            if distinct.len() == lower.len() {
+                pairs.push((reg, lane));
+                pair_set.insert((reg, lane));
+            }
         }
     }
     // Codes for the parked scalars: the trap temporaries (108..=123), then
@@ -466,30 +508,41 @@ fn unspill(
         (free[c], free[c + 1]) = (false, false);
         Some(c as u8)
     };
-    let mut codes: Vec<((u8, u32), u8)> = Vec::new();
+    let mut code_map: std::collections::HashMap<(u8, u32), u8> =
+        std::collections::HashMap::with_capacity(slots.len());
     for &(reg, lane) in &pairs {
         // Not enough spare codes: leave the program as it is.
         let Some(c) = take_pair(&mut free) else {
             return Vec::new();
         };
-        codes.push(((reg, lane), c));
-        codes.push(((reg, lane + 1), c + 1));
+        code_map.insert((reg, lane), c);
+        code_map.insert((reg, lane + 1), c + 1);
     }
-    let graph = BlockGraph::new(list, leaders, flows);
-    let candidates: Vec<(u8, u32)> = slots
-        .iter()
-        .copied()
-        .filter(|&(reg, lane)| {
-            let near = [lane.wrapping_sub(1), lane, lane + 1].map(|l| pairs.contains(&(reg, l)));
-            wave64 && !near.contains(&true) && slots.contains(&(reg, lane + 1))
-        })
-        .collect();
-    let mut webs = site_webs(&candidates, &parks, &partner, &graph);
+    let candidates: Vec<(u8, u32)> = if wave64 {
+        slots
+            .iter()
+            .copied()
+            .filter(|&(reg, lane)| {
+                let near = [lane.wrapping_sub(1), lane, lane + 1]
+                    .iter()
+                    .any(|&l| pair_set.contains(&(reg, l)));
+                !near && by_slot.contains_key(&(reg, lane + 1))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut webs = if candidates.is_empty() {
+        Vec::new()
+    } else {
+        let graph = BlockGraph::new(list, leaders, flows);
+        site_webs(&candidates, &parks, &by_slot, &partner, &graph)
+    };
     // A code of its own for every parked lane that has none yet, from the codes `left` has free.
     // Adapted from @frizzynero (nerofrizzy/optimizer v0.1.1).
     let single_codes = |mut left: [bool; 256]| -> Option<Vec<((u8, u32), u8)>> {
         let mut out = Vec::new();
-        for &slot in slots.iter().filter(|&&s| !codes.iter().any(|c| c.0 == s)) {
+        for &slot in slots.iter().filter(|&&s| !code_map.contains_key(&s)) {
             let c = (108..=123)
                 .chain((0..105).rev())
                 .chain(past..255)
@@ -520,9 +573,15 @@ fn unspill(
             singles
         }
     };
-    codes.extend(singles);
-    let in_web: Vec<usize> = webs.iter().flat_map(WebPair::sites).collect();
-    let code_of = |reg: u8, lane: u32| codes.iter().find(|c| c.0 == (reg, lane)).map(|c| c.1);
+    for (slot, c) in singles {
+        code_map.insert(slot, c);
+    }
+    let mut in_web = vec![false; list.len()];
+    for web in &webs {
+        for idx in web.sites() {
+            in_web[idx] = true;
+        }
+    }
     let put = |list: &mut [gfx10::Instruction], i: usize, encoding, opcode: u16, word: u32| {
         list[i] = gfx10::Instruction {
             offset: list[i].offset,
@@ -542,11 +601,11 @@ fn unspill(
         let Some((save, reg, code, lane)) = parks[i] else {
             continue;
         };
-        if in_web.contains(&i) {
+        if in_web[i] {
             continue;
         }
-        let Some(slot) = code_of(reg, lane) else { return Vec::new() };
-        if pairs.contains(&(reg, lane)) {
+        let Some(&slot) = code_map.get(&(reg, lane)) else { return Vec::new() };
+        if pair_set.contains(&(reg, lane)) {
             let Some(j) = partner(i) else { return Vec::new() };
             // A save moves the pair where its second half is saved; a
             // restore where its first half is restored.
@@ -554,7 +613,7 @@ fn unspill(
             let (dst, src) = if save { (slot, code) } else { (code, slot) };
             edits.push((at, Some((true, dst, src))));
             edits.push((gone, None));
-        } else if lane > 0 && pairs.contains(&(reg, lane - 1)) {
+        } else if lane > 0 && pair_set.contains(&(reg, lane - 1)) {
             // the upper half of a pair: moved with the lower
         } else {
             let (dst, src) = if save { (slot, code) } else { (code, slot) };
@@ -671,41 +730,53 @@ fn reach_blocks(graph: &BlockGraph, last_save: &[Option<u64>], entry: u64) -> Ve
     reach
 }
 
-/// For each restore of the parked `slot` (VGPR, lane), the saves that can reach it: `None`
-/// for the program's entry, where the lane holds nothing. Gives up (`None`) on a lane saved
-/// too often for the sets to be bit masks.
+struct SlotReaching {
+    /// Sorted save instruction indices for this `(reg, lane)`.
+    saves: Vec<usize>,
+    /// Map from restore instruction index -> bitmask (bit `k` = `saves[k]`,
+    /// bit `saves.len()` = entry).
+    restores: std::collections::HashMap<usize, u64>,
+}
+
+/// For each restore of the parked `slot` (VGPR, lane), the saves that can reach it
+/// (bit `k` for `saves[k]`, bit `saves.len()` for program entry). Gives up (`None`) on a
+/// lane saved too often for the sets to be 64-bit masks.
 fn reaching_saves(
     parks: &[Option<Park>],
+    slot_sites: &[usize],
     graph: &BlockGraph,
-    slot: (u8, u32),
-) -> Option<Vec<(usize, Vec<Option<usize>>)>> {
-    let here = |i: usize| parks[i].filter(|p| (p.1, p.3) == slot);
-    let saves: Vec<usize> = (0..parks.len())
-        .filter(|&i| here(i).is_some_and(|p| p.0))
+) -> Option<SlotReaching> {
+    let saves: Vec<usize> = slot_sites
+        .iter()
+        .copied()
+        .filter(|&i| parks[i].is_some_and(|p| p.0))
         .collect();
     if saves.len() >= 63 {
         return None;
     }
     let mut last_save: Vec<Option<u64>> = vec![None; graph.succ.len()];
+    let mut saves_in_block: Vec<Vec<(usize, usize)>> = vec![Vec::new(); graph.succ.len()];
     for (k, &i) in saves.iter().enumerate() {
-        last_save[graph.block_of[i]] = Some(1 << k);
+        let b = graph.block_of[i];
+        last_save[b] = Some(1u64 << k);
+        saves_in_block[b].push((i, k));
     }
-    let reach = reach_blocks(graph, &last_save, 1 << saves.len());
-    let restores = (0..parks.len()).filter(|&i| here(i).is_some_and(|p| !p.0));
-    Some(
-        restores
-            .map(|r| {
-                let b = graph.block_of[r];
-                let mut before = saves
-                    .iter()
-                    .enumerate()
-                    .filter(|&(_, &i)| graph.block_of[i] == b && i < r);
-                let bits = before.next_back().map_or(reach[b], |(k, _)| 1 << k);
-                let defs = (0..=saves.len()).filter(|k| bits >> k & 1 != 0);
-                (r, defs.map(|k| saves.get(k).copied()).collect())
-            })
-            .collect(),
-    )
+    let reach = reach_blocks(graph, &last_save, 1u64 << saves.len());
+    let mut restores = std::collections::HashMap::with_capacity(slot_sites.len() - saves.len());
+    for &r in slot_sites {
+        if parks[r].is_some_and(|p| !p.0) {
+            let b = graph.block_of[r];
+            let list_b = &saves_in_block[b];
+            let pos = list_b.partition_point(|&(i, _)| i < r);
+            let bits = if pos > 0 {
+                1u64 << list_b[pos - 1].1
+            } else {
+                reach[b]
+            };
+            restores.insert(r, bits);
+        }
+    }
+    Some(SlotReaching { saves, restores })
 }
 
 fn root_of(parent: &mut [usize], mut x: usize) -> usize {
@@ -721,40 +792,61 @@ fn root_of(parent: &mut [usize], mut x: usize) -> usize {
 fn site_webs(
     candidates: &[(u8, u32)],
     parks: &[Option<Park>],
+    by_slot: &std::collections::HashMap<(u8, u32), Vec<usize>>,
     partner: &dyn Fn(usize) -> Option<usize>,
     graph: &BlockGraph,
 ) -> Vec<WebPair> {
     let mut webs: Vec<WebPair> = Vec::new();
+    let mut claimed = vec![false; parks.len()];
+    let mut reach_cache: std::collections::HashMap<(u8, u32), Option<SlotReaching>> =
+        std::collections::HashMap::new();
     for &candidate in candidates {
-        let claimed: Vec<usize> = webs.iter().flat_map(WebPair::sites).collect();
-        let fresh = site_pairs(parks, partner, graph, candidate)
-            .into_iter()
-            .filter(|web| !web.sites().any(|i| claimed.contains(&i)));
-        webs.extend(fresh);
+        let fresh = site_pairs(parks, by_slot, partner, graph, candidate, &mut reach_cache);
+        for web in fresh {
+            if !web.sites().any(|i| claimed[i]) {
+                for i in web.sites() {
+                    claimed[i] = true;
+                }
+                webs.push(web);
+            }
+        }
     }
     webs
 }
 
 /// Whether each restore pair (first, second) reads exactly the saves that go with the saves
-/// its first restore reads: `reaching` gives the saves each restore can see.
+/// its first restore reads, comparing bitmasks directly without cloning or sorting.
 fn restores_read_their_pair(
     restores: &[(usize, usize)],
-    reaching: &[(usize, Vec<Option<usize>>)],
+    lo: &SlotReaching,
+    hi: &SlotReaching,
     partner: &dyn Fn(usize) -> Option<usize>,
 ) -> bool {
-    let reads = |i: usize| -> Vec<Option<usize>> {
-        let mut saves = reaching
-            .iter()
-            .find(|r| r.0 == i)
-            .map_or_else(Vec::new, |r| r.1.clone());
-        saves.sort_unstable();
-        saves
-    };
+    let lo_entry = 1u64 << lo.saves.len();
+    let hi_entry = 1u64 << hi.saves.len();
     restores.iter().all(|&(first, second)| {
-        let mut want: Vec<Option<usize>> =
-            reads(first).iter().map(|d| d.and_then(partner)).collect();
-        want.sort_unstable();
-        want == reads(second)
+        let mut lo_bits = lo.restores.get(&first).copied().unwrap_or(0);
+        let hi_bits = hi.restores.get(&second).copied().unwrap_or(0);
+        if (lo_bits & lo_entry) != 0 || (hi_bits & hi_entry) != 0 {
+            return false;
+        }
+        let mut mapped = 0u64;
+        while lo_bits != 0 {
+            let k = lo_bits.trailing_zeros() as usize;
+            lo_bits &= lo_bits - 1;
+            let Some(p) = partner(lo.saves[k]) else {
+                return false;
+            };
+            let Ok(hk) = hi.saves.binary_search(&p) else {
+                return false;
+            };
+            let bit = 1u64 << hk;
+            if (mapped & bit) != 0 {
+                return false;
+            }
+            mapped |= bit;
+        }
+        mapped == hi_bits
     })
 }
 
@@ -768,14 +860,23 @@ fn restores_read_their_pair(
 /// nothing else's, so it can have registers of its own.
 fn site_pairs(
     parks: &[Option<Park>],
+    by_slot: &std::collections::HashMap<(u8, u32), Vec<usize>>,
     partner: &dyn Fn(usize) -> Option<usize>,
     graph: &BlockGraph,
     (reg, lane): (u8, u32),
+    reach_cache: &mut std::collections::HashMap<(u8, u32), Option<SlotReaching>>,
 ) -> Vec<WebPair> {
+    let Some(lo_sites) = by_slot.get(&(reg, lane)) else {
+        return Vec::new();
+    };
+    let Some(hi_sites) = by_slot.get(&(reg, lane + 1)) else {
+        return Vec::new();
+    };
+    let mut sites = Vec::with_capacity(lo_sites.len() + hi_sites.len());
+    sites.extend_from_slice(lo_sites);
+    sites.extend_from_slice(hi_sites);
+    sites.sort_unstable();
     let in_lane = |i: usize, l: u32| parks[i].is_some_and(|p| p.1 == reg && p.3 == l);
-    let sites: Vec<usize> = (0..parks.len())
-        .filter(|&i| in_lane(i, lane) || in_lane(i, lane + 1))
-        .collect();
     let at = |i: usize| sites.binary_search(&i).expect("a site of the lanes");
     let is_save = |i: usize| parks[i].is_some_and(|p| p.0);
     let mut parent: Vec<usize> = (0..sites.len()).collect();
@@ -784,37 +885,47 @@ fn site_pairs(
         let (a, b) = (root_of(parent, at(a)), root_of(parent, at(b)));
         parent[a] = b;
     };
-    let mut partners = Vec::new();
-    for &i in sites.iter().filter(|&&i| in_lane(i, lane)) {
+    let mut partner_of = vec![None; sites.len()];
+    let mut is_partner = vec![false; sites.len()];
+    for &i in lo_sites {
+        let idx = at(i);
         match partner(i) {
             Some(j) => {
+                partner_of[idx] = Some(j);
+                is_partner[at(j)] = true;
                 join(&mut parent, i, j);
-                partners.push(j);
             }
-            None => broken[at(i)] = true,
+            None => broken[idx] = true,
         }
     }
-    for &j in sites
-        .iter()
-        .filter(|&&j| in_lane(j, lane + 1) && !partners.contains(&j))
-    {
-        broken[at(j)] = true;
+    for &j in hi_sites {
+        let idx = at(j);
+        if !is_partner[idx] {
+            broken[idx] = true;
+        }
     }
-    let mut reaching: Vec<(usize, Vec<Option<usize>>)> = Vec::new();
-    for l in [lane, lane + 1] {
-        let Some(found) = reaching_saves(parks, graph, (reg, l)) else {
+    for (slot, slot_sites) in [((reg, lane), lo_sites), ((reg, lane + 1), hi_sites)] {
+        let found = reach_cache
+            .entry(slot)
+            .or_insert_with(|| reaching_saves(parks, slot_sites, graph));
+        let Some(sr) = found.as_ref() else {
             return Vec::new();
         };
-        reaching.extend(found);
-    }
-    for (r, defs) in &reaching {
-        for def in defs {
-            match def {
-                Some(d) => join(&mut parent, *r, *d),
-                None => broken[at(*r)] = true,
+        let entry_bit = 1u64 << sr.saves.len();
+        for (&r, &bits) in &sr.restores {
+            if (bits & entry_bit) != 0 {
+                broken[at(r)] = true;
+            }
+            let mut m = bits & !entry_bit;
+            while m != 0 {
+                let k = m.trailing_zeros() as usize;
+                m &= m - 1;
+                join(&mut parent, r, sr.saves[k]);
             }
         }
     }
+    let lo_reach = reach_cache[&(reg, lane)].as_ref().unwrap();
+    let hi_reach = reach_cache[&(reg, lane + 1)].as_ref().unwrap();
     let mut components: Vec<usize> = (0..sites.len()).map(|k| root_of(&mut parent, k)).collect();
     components.sort_unstable();
     components.dedup();
@@ -845,16 +956,16 @@ fn site_pairs(
         {
             continue;
         }
-        let pairs = |sites: &[usize]| -> Vec<(usize, usize)> {
-            sites
+        let pairs_of = |group: &[usize]| -> Vec<(usize, usize)> {
+            group
                 .iter()
-                .filter_map(|&i| Some((i, partner(i)?)))
+                .filter_map(|&i| Some((i, partner_of[at(i)]?)))
                 .collect()
         };
-        let restores = pairs(&restores);
-        if restores_read_their_pair(&restores, &reaching, partner) {
+        let restores = pairs_of(&restores);
+        if restores_read_their_pair(&restores, lo_reach, hi_reach, partner) {
             webs.push(WebPair {
-                saves: pairs(&saves),
+                saves: pairs_of(&saves),
                 restores,
                 code: 0,
             });
@@ -1053,13 +1164,14 @@ fn strip(p: &Program, mut which: Vec<(usize, usize)>) -> Option<Program> {
         }
         link(&mut blocks);
         split_irreducible(&mut blocks).ok()?;
-        let stripped = rename(blocks, p.wave64, p.vgprs);
         if !gone_on() {
-            return Some(stripped);
+            return Some(rename(blocks, p.wave64, p.vgprs));
         }
-        let bad = unfit(&stripped);
+        // `unfit_blocks` inspects only CFG edges, block offsets, and branch marks;
+        // defer full SSA `rename` until all unfit branches are retained.
+        let bad = unfit_blocks(&blocks);
         if bad.is_empty() {
-            return Some(stripped);
+            return Some(rename(blocks, p.wave64, p.vgprs));
         }
         let mark = |b: usize| p.blocks[b].insts.last().map(|i| i.machine.offset);
         let before = which.len();
@@ -1142,15 +1254,10 @@ pub(crate) fn with_gone<R>(on: bool, f: impl FnOnce() -> R) -> R {
 
 /// The natural loops of a reducible graph: per header, the blocks of its loop (the header,
 /// and every block that reaches one of its back edges without passing it).
-fn loops(blocks: &[Block]) -> Vec<(usize, Vec<bool>)> {
+fn loops_with(blocks: &[Block], order: &[usize], index: &[usize]) -> Vec<(usize, Vec<bool>)> {
     let n = blocks.len();
-    let order = reverse_postorder(blocks);
-    let mut index = vec![usize::MAX; n];
-    for (i, &b) in order.iter().enumerate() {
-        index[b] = i;
-    }
     let mut out: Vec<(usize, Vec<bool>)> = Vec::new();
-    for &q in &order {
+    for &q in order {
         for h in blocks[q].exit.successors() {
             if index[h] > index[q] {
                 continue;
@@ -1205,21 +1312,32 @@ pub(crate) struct Way {
 /// may take either: it does nothing on the way), or the block is in no loop.
 pub(crate) fn ways(p: &Program) -> Vec<Option<Way>> {
     let n = p.blocks.len();
-    let all = loops(&p.blocks);
     let order = reverse_postorder(&p.blocks);
     let mut index = vec![usize::MAX; n];
     for (i, &b) in order.iter().enumerate() {
         index[b] = i;
     }
-    let size = |l: &(usize, Vec<bool>)| l.1.iter().filter(|&&x| x).count();
+    ways_with(&p.blocks, &order, &index)
+}
+
+fn ways_with(blocks: &[Block], order: &[usize], index: &[usize]) -> Vec<Option<Way>> {
+    let n = blocks.len();
+    let all = loops_with(blocks, order, index);
+    // Precompute each loop's block count once instead of O(B^2 * L) inside min_by_key.
+    let sizes: Vec<usize> = all
+        .iter()
+        .map(|l| l.1.iter().filter(|&&x| x).count())
+        .collect();
     // per block: its innermost loop
-    let inner: Vec<Option<usize>> =
-        (0..n).map(|b| (0..all.len()).filter(|&l| all[l].1[b]).min_by_key(|&l| size(&all[l]))).collect();
+    let inner: Vec<Option<usize>> = (0..n)
+        .map(|b| (0..all.len()).filter(|&l| all[l].1[b]).min_by_key(|&l| sizes[l]))
+        .collect();
     const NEVER: usize = usize::MAX;
     let mut out = vec![None; n];
+    let mut far = vec![NEVER; n];
     for (l, (header, body)) in all.iter().enumerate() {
         // blocks to the nearest block outside the loop, along edges that go on
-        let mut far = vec![NEVER; n];
+        far.fill(NEVER);
         let step = |far: &[usize], from: usize, to: usize| {
             if !body[to] {
                 0
@@ -1230,17 +1348,17 @@ pub(crate) fn ways(p: &Program) -> Vec<Option<Way>> {
             }
         };
         for &b in order.iter().rev().filter(|&&b| body[b]) {
-            let nearest = p.blocks[b].exit.successors().into_iter().map(|t| step(&far, b, t)).min();
+            let nearest = blocks[b].exit.successors().into_iter().map(|t| step(&far, b, t)).min();
             far[b] = nearest.map_or(NEVER, |d| d.saturating_add(1));
         }
         for b in (0..n).filter(|&b| inner[b] == Some(l)) {
-            let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
+            let Exit::Branch { taken, not_taken } = blocks[b].exit else {
                 continue;
             };
             let (t, f) = (step(&far, b, taken), step(&far, b, not_taken));
             let way = |to: usize, against: bool| Some(Way { to, header: *header, against });
             // the way of a lane that is in no mask
-            let masked = match p.blocks[b].insts.last().map(Inst::name) {
+            let masked = match blocks[b].insts.last().map(Inst::name) {
                 Some("s_cbranch_execz" | "s_cbranch_vccz") => Some((taken, t, not_taken, f)),
                 Some("s_cbranch_execnz" | "s_cbranch_vccnz") => Some((not_taken, f, taken, t)),
                 _ => None,
@@ -1268,20 +1386,24 @@ pub(crate) fn ways(p: &Program) -> Vec<Option<Way>> {
 /// - one whose region holds a loop a wave with no lane left could go round ([`ways`] sends
 ///   it out of the region's loops at conditional branches; a way round a loop that passes
 ///   none of those would be walked to the iteration limit).
-fn unfit(p: &Program) -> Vec<usize> {
-    let n = p.blocks.len();
-    let sites = left(p);
+fn unfit_blocks(blocks: &[Block]) -> Vec<usize> {
+    let n = blocks.len();
+    let sites = left_blocks(blocks);
     if sites.is_empty() {
         return Vec::new();
     }
-    let order = reverse_postorder(&p.blocks);
+    let order = reverse_postorder(blocks);
     let mut index = vec![usize::MAX; n];
     for (i, &b) in order.iter().enumerate() {
         index[b] = i;
     }
-    let idom = idoms(&p.blocks, &order, &index);
-    let ways = ways(p);
+    let idom = idoms(blocks, &order, &index);
+    let ways = ways_with(blocks, &order, &index);
     let mut bad = Vec::new();
+    // Generation-stamped DFS state reused across all sites (stamp+1 = active, stamp+2 = done).
+    let mut state = vec![0u32; n];
+    let mut stamp = 0u32;
+    let mut stack: Vec<(usize, usize)> = Vec::new();
     for site in &sites {
         let behind = (0..n).filter(|&x| site.region[x]).all(|mut x| {
             loop {
@@ -1295,41 +1417,55 @@ fn unfit(p: &Program) -> Vec<usize> {
             }
         });
         // the ways a wave with no lane left may go, inside the region: no cycle
-        let next = |x: usize| -> Vec<usize> {
+        let next = |x: usize| -> Successors {
             let all = match ways[x] {
                 Some(w) if site.region[w.header] => Successors::one(w.to),
-                _ => p.blocks[x].exit.successors(),
+                _ => blocks[x].exit.successors(),
             };
-            all.into_iter().filter(|&t| site.region[t]).collect()
+            let mut out = Successors { items: [0, 0], len: 0 };
+            for t in all {
+                if site.region[t] {
+                    out.items[usize::from(out.len)] = t;
+                    out.len += 1;
+                }
+            }
+            out
         };
-        // (0 new, 1 on the stack, 2 done)
-        let mut state = vec![0u8; n];
+        if stamp >= u32::MAX - 2 {
+            state.fill(0);
+            stamp = 0;
+        }
+        let active = stamp + 1;
+        let done = stamp + 2;
+        stamp = done;
         let mut round = false;
         for start in (0..n).filter(|&x| site.region[x]) {
-            if state[start] != 0 {
+            if state[start] >= active {
                 continue;
             }
-            let mut stack = vec![(start, 0usize)];
-            state[start] = 1;
+            stack.clear();
+            stack.push((start, 0usize));
+            state[start] = active;
             while let Some(top) = stack.last_mut() {
                 let (x, k) = *top;
                 top.1 += 1;
-                match next(x).get(k) {
-                    Some(&t) if state[t] == 1 => round = true,
-                    Some(&t) if state[t] == 0 => {
-                        state[t] = 1;
+                let succs = next(x);
+                match (k < usize::from(succs.len)).then(|| succs.items[k]) {
+                    Some(t) if state[t] == active => round = true,
+                    Some(t) if state[t] < active => {
+                        state[t] = active;
                         stack.push((t, 0));
                     }
                     Some(_) => {}
                     None => {
-                        state[x] = 2;
+                        state[x] = done;
                         stack.pop();
                     }
                 }
             }
         }
         if (!behind || round)
-            && let Some(mark) = p.blocks[site.block].insts.last()
+            && let Some(mark) = blocks[site.block].insts.last()
         {
             bad.push(mark.machine.offset);
         }
@@ -1410,14 +1546,30 @@ fn early_out_continuation(p: &Program, b: usize) -> Option<usize> {
 /// are then code every lane runs.
 pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
     let n = p.blocks.len();
+    let num_values = p
+        .inputs
+        .iter()
+        .map(|i| i.1.0 as usize + 1)
+        .chain(p.blocks.iter().flat_map(|b| {
+            b.phis
+                .iter()
+                .map(|phi| phi.value.0 as usize + 1)
+                .chain(
+                    b.insts
+                        .iter()
+                        .flat_map(|i| i.writes.iter().map(|w| w.1.0 as usize + 1)),
+                )
+        }))
+        .max()
+        .unwrap_or(0);
     // Scalars moved from register to register (a scalar the compiler parked in a VGPR lane
     // comes back by such a move, `unspill`) are the value they copy.
-    let mut copy: std::collections::HashMap<Value, Value> = Default::default();
+    let mut copy: Vec<Value> = vec![NONE; num_values];
     // Values something reads, directly or through joins. A scalar operation none of whose
     // results is read reads nothing either (the compiler restores EXEC from a saved mask
     // and overwrites it at once where two branches end together).
-    let mut live: std::collections::HashSet<Value> = Default::default();
-    let idle = |inst: &Inst, live: &std::collections::HashSet<Value>| {
+    let mut live: Vec<bool> = vec![false; num_values];
+    let idle = |inst: &Inst, live: &[bool]| {
         let name = inst.name();
         matches!(inst.fields, crate::gfx10::Fields::Sop { .. })
             && !(name.starts_with("s_setpc")
@@ -1426,7 +1578,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                 || name.starts_with("s_rfe")
                 || name.starts_with("s_movrel")
                 || name.starts_with("s_subvector"))
-            && inst.writes.iter().all(|w| !live.contains(&w.1))
+            && inst.writes.iter().all(|w| !live[w.1.0 as usize])
     };
     for block in &p.blocks {
         for inst in &block.insts {
@@ -1434,25 +1586,37 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                 && inst.reads.len() == inst.writes.len()
                 && inst.reads.iter().chain(&inst.writes).all(|r| matches!(r.0, Reg::S(_)))
             {
-                copy.extend(inst.writes.iter().zip(&inst.reads).map(|(w, r)| (w.1, r.1)));
+                for (w, r) in inst.writes.iter().zip(&inst.reads) {
+                    copy[w.1.0 as usize] = r.1;
+                }
             }
         }
     }
+    let order = reverse_postorder(&p.blocks);
     let mut changed = true;
     while changed {
         changed = false;
-        for block in &p.blocks {
-            for inst in &block.insts {
+        for &b in order.iter().rev() {
+            let block = &p.blocks[b];
+            for inst in block.insts.iter().rev() {
                 if !idle(inst, &live) {
                     for r in &inst.reads {
-                        changed |= live.insert(r.1);
+                        let slot = &mut live[r.1.0 as usize];
+                        if !*slot {
+                            *slot = true;
+                            changed = true;
+                        }
                     }
                 }
             }
             for phi in &block.phis {
-                if live.contains(&phi.value) {
+                if live[phi.value.0 as usize] {
                     for &a in &phi.args {
-                        changed |= live.insert(a);
+                        let slot = &mut live[a.0 as usize];
+                        if !*slot {
+                            *slot = true;
+                            changed = true;
+                        }
                     }
                 }
             }
@@ -1467,70 +1631,229 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
     // when EXEC is empty (otherwise the watchdog aborts the tile and leaves dark 8x8
     // mosaic slabs on the water surface, Issue #24).
     let stalls = |b: usize, target: usize, first: usize, inside: &[bool]| -> bool {
-        use std::collections::{BTreeMap, BTreeSet, HashSet};
-        type Facts = (BTreeSet<Value>, BTreeMap<Value, bool>);
-        type State = (usize, usize, Facts);
-        let exec = |r: &(Reg, Value)| matches!(r.0, Reg::S(c) if c == EXEC || c == EXEC + 1);
-        let empty_mask = |inst: &Inst, facts: &Facts, low: u8| {
-            let mut dwords = inst
-                .reads
-                .iter()
-                .filter(|r| matches!(r.0, Reg::S(c) if c == low || c == low + 1))
-                .peekable();
-            dwords.peek().is_some() && dwords.all(|r| facts.0.contains(&r.1))
+        use std::collections::HashSet;
+
+        // Fast DAG short-circuit: a region without a directed cycle cannot stall in a loop.
+        let has_cycle = {
+            let mut state = vec![0u8; n];
+            let mut stack = vec![(first, 0usize)];
+            state[first] = 1;
+            let mut found = false;
+            while let Some(top) = stack.last_mut() {
+                let (x, k) = *top;
+                top.1 += 1;
+                let succs = p.blocks[x].exit.successors();
+                let Some(&t) = succs.get(k) else {
+                    state[x] = 2;
+                    stack.pop();
+                    continue;
+                };
+                if t == target || !inside[t] {
+                    continue;
+                }
+                match state[t] {
+                    1 => {
+                        found = true;
+                        break;
+                    }
+                    0 => {
+                        state[t] = 1;
+                        stack.push((t, 0));
+                    }
+                    _ => {}
+                }
+            }
+            found
         };
+        if !has_cycle {
+            return false;
+        }
+
         let Some(branch) = p.blocks[b].insts.last() else {
             return false;
         };
-        let mut facts: Facts = Default::default();
-        facts.0.extend(branch.reads.iter().filter(|r| exec(r)).map(|r| r.1));
-        if facts.0.is_empty() {
+        let exec = |r: &(Reg, Value)| matches!(r.0, Reg::S(c) if c == EXEC || c == EXEC + 1);
+        if !branch.reads.iter().any(exec) {
             return false;
         }
-        let step = |(x, from, mut facts): State| -> (bool, Vec<State>) {
-            let block = &p.blocks[x];
-            let at = block.preds.iter().position(|&q| q == from);
-            let merged: Vec<(Value, bool, Option<bool>)> = block
-                .phis
-                .iter()
-                .map(|phi| match at.and_then(|at| phi.args.get(at)) {
-                    Some(a) => (phi.value, facts.0.contains(a), facts.1.get(a).copied()),
-                    None => (phi.value, false, None),
-                })
-                .collect();
-            let set = |facts: &mut Facts, v: Value, empty: bool, scc: Option<bool>| {
-                if empty {
-                    facts.0.insert(v);
-                } else {
-                    facts.0.remove(&v);
+
+        // Fixed-width compact bitset (zero heap allocs for <= 128 local values; fixed
+        // `extra.len()` guarantees canonical `Eq`/`Hash` with no trailing-zero drift).
+        #[derive(Clone, PartialEq, Eq, Hash)]
+        struct SmallBits {
+            inline: [u64; 2],
+            extra: Vec<u64>,
+        }
+        impl SmallBits {
+            fn zeros(bits: usize) -> Self {
+                let extra_words = bits.saturating_sub(128).div_ceil(64);
+                Self {
+                    inline: [0; 2],
+                    extra: if extra_words == 0 {
+                        Vec::new()
+                    } else {
+                        vec![0u64; extra_words]
+                    },
                 }
+            }
+            #[inline]
+            fn get(&self, i: usize) -> bool {
+                let (w, b) = (i / 64, i % 64);
+                let word = if w < 2 {
+                    self.inline[w]
+                } else {
+                    self.extra[w - 2]
+                };
+                (word >> b) & 1 != 0
+            }
+            #[inline]
+            fn set(&mut self, i: usize, val: bool) {
+                let (w, b) = (i / 64, i % 64);
+                let slot = if w < 2 {
+                    &mut self.inline[w]
+                } else {
+                    &mut self.extra[w - 2]
+                };
+                if val {
+                    *slot |= 1u64 << b;
+                } else {
+                    *slot &= !(1u64 << b);
+                }
+            }
+        }
+        #[derive(Clone, PartialEq, Eq, Hash)]
+        struct Facts {
+            empty: SmallBits,
+            scc_known: SmallBits,
+            scc_val: SmallBits,
+        }
+        type State = (usize, usize, Facts);
+
+        // Assign dense local IDs only to values that can ever be inserted into `Facts`:
+        // `branch`'s EXEC reads plus every phi/instruction write inside `inside`.
+        let mut empty_id = vec![u32::MAX; num_values];
+        let mut scc_id = vec![u32::MAX; num_values];
+        let mut n_empty = 0u32;
+        let mut n_scc = 0u32;
+        let mut assign_empty = |v: Value| {
+            let slot = &mut empty_id[v.0 as usize];
+            if *slot == u32::MAX {
+                *slot = n_empty;
+                n_empty += 1;
+            }
+        };
+        let mut assign_scc = |v: Value| {
+            let slot = &mut scc_id[v.0 as usize];
+            if *slot == u32::MAX {
+                *slot = n_scc;
+                n_scc += 1;
+            }
+        };
+        for r in branch.reads.iter().filter(|r| exec(r)) {
+            assign_empty(r.1);
+        }
+        for (x, block) in p.blocks.iter().enumerate() {
+            if !inside[x] {
+                continue;
+            }
+            for phi in &block.phis {
+                assign_empty(phi.value);
+                if phi.reg == Reg::Scc {
+                    assign_scc(phi.value);
+                }
+            }
+            for inst in &block.insts {
+                for &(reg, v) in &inst.writes {
+                    assign_empty(v);
+                    if reg == Reg::Scc {
+                        assign_scc(v);
+                    }
+                }
+            }
+        }
+
+        let is_empty_val = |facts: &Facts, v: Value| -> bool {
+            let id = empty_id[v.0 as usize];
+            id != u32::MAX && facts.empty.get(id as usize)
+        };
+        let get_scc_val = |facts: &Facts, v: Value| -> Option<bool> {
+            let id = scc_id[v.0 as usize];
+            (id != u32::MAX && facts.scc_known.get(id as usize))
+                .then(|| facts.scc_val.get(id as usize))
+        };
+        let set_fact = |facts: &mut Facts, v: Value, empty: bool, scc: Option<bool>| {
+            let eid = empty_id[v.0 as usize];
+            if eid != u32::MAX {
+                facts.empty.set(eid as usize, empty);
+            }
+            let sid = scc_id[v.0 as usize];
+            if sid != u32::MAX {
                 match scc {
                     Some(s) => {
-                        facts.1.insert(v, s);
+                        facts.scc_known.set(sid as usize, true);
+                        facts.scc_val.set(sid as usize, s);
                     }
                     None => {
-                        facts.1.remove(&v);
+                        facts.scc_known.set(sid as usize, false);
+                        facts.scc_val.set(sid as usize, false);
                     }
                 }
-            };
-            for (v, empty, scc) in merged {
-                set(&mut facts, v, empty, scc);
+            }
+        };
+        let empty_mask = |inst: &Inst, facts: &Facts, low: u8| {
+            let mut found = false;
+            for r in &inst.reads {
+                if matches!(r.0, Reg::S(c) if c == low || c == low + 1) {
+                    found = true;
+                    if !is_empty_val(facts, r.1) {
+                        return false;
+                    }
+                }
+            }
+            found
+        };
+
+        let mut facts = Facts {
+            empty: SmallBits::zeros(n_empty as usize),
+            scc_known: SmallBits::zeros(n_scc as usize),
+            scc_val: SmallBits::zeros(n_scc as usize),
+        };
+        for r in branch.reads.iter().filter(|r| exec(r)) {
+            set_fact(&mut facts, r.1, true, None);
+        }
+
+        let mut merged_buf: Vec<(Value, bool, Option<bool>)> = Vec::new();
+        let mut empty_buf: Vec<bool> = Vec::new();
+        let mut step = |(x, from, mut facts): State| -> (bool, [Option<State>; 2]) {
+            let block = &p.blocks[x];
+            let at = block.preds.iter().position(|&q| q == from);
+            merged_buf.clear();
+            for phi in &block.phis {
+                let (e, s) = match at.and_then(|at| phi.args.get(at)) {
+                    Some(&a) => (is_empty_val(&facts, a), get_scc_val(&facts, a)),
+                    None => (false, None),
+                };
+                merged_buf.push((phi.value, e, s));
+            }
+            for &(v, empty, scc) in &merged_buf {
+                set_fact(&mut facts, v, empty, scc);
             }
             for inst in &block.insts {
                 let name = inst.name();
                 let none = empty_mask(inst, &facts, EXEC);
-                let mut empty = vec![false; inst.writes.len()];
+                empty_buf.clear();
+                empty_buf.resize(inst.writes.len(), false);
                 let mut scc = None;
                 if matches!(name, "s_mov_b32" | "s_mov_b64")
                     && inst.reads.len() == inst.writes.len()
                     && inst.reads.iter().chain(&inst.writes).all(|r| matches!(r.0, Reg::S(_)))
                 {
-                    for (e, r) in empty.iter_mut().zip(&inst.reads) {
-                        *e = facts.0.contains(&r.1);
+                    for (e, r) in empty_buf.iter_mut().zip(&inst.reads) {
+                        *e = is_empty_val(&facts, r.1);
                     }
                 } else if none && name.contains("saveexec") {
                     let narrows = name.starts_with("s_and_saveexec") || name.starts_with("s_andn1_saveexec");
-                    for (e, w) in empty.iter_mut().zip(&inst.writes) {
+                    for (e, w) in empty_buf.iter_mut().zip(&inst.writes) {
                         *e = match w.0 {
                             Reg::S(_) if exec(w) => narrows,
                             Reg::S(_) => true,
@@ -1539,15 +1862,15 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                     }
                     scc = narrows.then_some(false);
                 } else if none && name.starts_with("v_cmp") {
-                    empty.fill(true);
+                    empty_buf.fill(true);
                 }
-                for (e, w) in empty.into_iter().zip(&inst.writes) {
-                    set(&mut facts, w.1, e, if w.0 == Reg::Scc { scc } else { None });
+                for (&e, w) in empty_buf.iter().zip(&inst.writes) {
+                    set_fact(&mut facts, w.1, e, if w.0 == Reg::Scc { scc } else { None });
                 }
             }
             let on = |t: usize, facts: Facts| (t != target && inside[t]).then_some((t, x, facts));
             match block.exit {
-                Exit::Jump(t) => (true, on(t, facts).into_iter().collect()),
+                Exit::Jump(t) => (true, [on(t, facts), None]),
                 Exit::Branch { taken, not_taken } => {
                     let decided = block.insts.last().and_then(|last| match last.name() {
                         "s_cbranch_execz" => empty_mask(last, &facts, EXEC).then_some(taken),
@@ -1556,79 +1879,17 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                         "s_cbranch_vccnz" => empty_mask(last, &facts, VCC).then_some(not_taken),
                         name @ ("s_cbranch_scc0" | "s_cbranch_scc1") => last
                             .read(Reg::Scc)
-                            .and_then(|v| facts.1.get(&v))
-                            .map(|&s| if s == (name == "s_cbranch_scc1") { taken } else { not_taken }),
+                            .and_then(|v| get_scc_val(&facts, v))
+                            .map(|s| if s == (name == "s_cbranch_scc1") { taken } else { not_taken }),
                         _ => None,
                     });
                     match decided {
-                        Some(t) => (true, on(t, facts).into_iter().collect()),
-                        None => (
-                            false,
-                            on(taken, facts.clone()).into_iter().chain(on(not_taken, facts)).collect(),
-                        ),
+                        Some(t) => (true, [on(t, facts), None]),
+                        None => (false, [on(taken, facts.clone()), on(not_taken, facts)]),
                     }
                 }
-                Exit::End | Exit::Indirect => (false, Vec::new()),
+                Exit::End | Exit::Indirect => (false, [None, None]),
             }
-        };
-        let decided_cycle = |start: State| -> bool {
-            let mut seen: HashSet<State> = HashSet::new();
-            let mut work = vec![start];
-            let mut budget = 20_000u32;
-            while let Some(start) = work.pop() {
-                if !seen.insert(start.clone()) {
-                    continue;
-                }
-                let mut chain = vec![start.clone()];
-                let mut at = start;
-                loop {
-                    budget -= 1;
-                    if budget == 0 {
-                        return false;
-                    }
-                    let (decided, next) = step(at);
-                    if !decided {
-                        work.extend(next);
-                        break;
-                    }
-                    let Some(next) = next.into_iter().next() else {
-                        break;
-                    };
-                    if chain.contains(&next) {
-                        return true;
-                    }
-                    if !seen.insert(next.clone()) {
-                        break;
-                    }
-                    chain.push(next.clone());
-                    at = next;
-                }
-            }
-            false
-        };
-        let any_cycle = |start: State| -> bool {
-            let mut visiting = HashSet::new();
-            let mut finished = HashSet::new();
-            let mut work = vec![(false, start)];
-            let mut budget = 20_000u32;
-            while let Some((leaving, state)) = work.pop() {
-                if leaving {
-                    visiting.remove(&state);
-                    finished.insert(state);
-                    continue;
-                }
-                if finished.contains(&state) {
-                    continue;
-                }
-                if budget == 0 || !visiting.insert(state.clone()) {
-                    return true;
-                }
-                budget -= 1;
-                let (_, next) = step(state.clone());
-                work.push((true, state));
-                work.extend(next.into_iter().map(|s| (false, s)));
-            }
-            false
         };
         let reads_lanes = (0..n).filter(|&x| inside[x]).any(|x| {
             p.blocks[x]
@@ -1638,7 +1899,75 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         });
         let start: State = (first, b, facts);
         let cautious = !stall_guard_off() && !(gone_on() && loops_open()) && reads_lanes;
-        decided_cycle(start.clone()) || cautious && any_cycle(start)
+
+        // 1) Decided-cycle check (linear chains with O(1) HashSet membership).
+        {
+            let mut seen: HashSet<State> = HashSet::new();
+            let mut chain: HashSet<State> = HashSet::new();
+            let mut work = vec![start.clone()];
+            let mut budget = 20_000u32;
+            while let Some(seed) = work.pop() {
+                if !seen.insert(seed.clone()) {
+                    continue;
+                }
+                chain.clear();
+                chain.insert(seed.clone());
+                let mut at = seed;
+                loop {
+                    budget -= 1;
+                    if budget == 0 {
+                        work.clear();
+                        break;
+                    }
+                    let (decided, next) = step(at);
+                    if !decided {
+                        for s in next.into_iter().flatten() {
+                            work.push(s);
+                        }
+                        break;
+                    }
+                    let Some(next) = next.into_iter().flatten().next() else {
+                        break;
+                    };
+                    if chain.contains(&next) {
+                        return true;
+                    }
+                    if !seen.insert(next.clone()) {
+                        break;
+                    }
+                    chain.insert(next.clone());
+                    at = next;
+                }
+            }
+        }
+        if !cautious {
+            return false;
+        }
+        // 2) Cautious any-cycle check when lane-read stalls are possible.
+        let mut visiting = HashSet::new();
+        let mut finished = HashSet::new();
+        let mut work = vec![(false, start)];
+        let mut budget = 20_000u32;
+        while let Some((leaving, state)) = work.pop() {
+            if leaving {
+                visiting.remove(&state);
+                finished.insert(state);
+                continue;
+            }
+            if finished.contains(&state) {
+                continue;
+            }
+            if budget == 0 || !visiting.insert(state.clone()) {
+                return true;
+            }
+            budget -= 1;
+            let (_, next) = step(state.clone());
+            work.push((true, state));
+            for s in next.into_iter().flatten() {
+                work.push((false, s));
+            }
+        }
+        false
     };
     // The region a skip of `b` to `target` leaves out, if it is a pure skip.
     let skipped = |b: usize, target: usize, first: usize| -> Option<Vec<bool>> {
@@ -1672,7 +2001,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                 Reg::V(_) => false,
             };
             // (a join nothing reads shows no one the difference)
-            if !scalar || deep && !live.contains(&phi.value) {
+            if !scalar || deep && !live[phi.value.0 as usize] {
                 continue;
             }
             let before: Vec<Value> =
@@ -1726,18 +2055,35 @@ pub(crate) struct Left {
 /// that ends in `s_cbranch_execz` and only goes on is such a branch: [`build`] gives every
 /// conditional branch two ways out.
 pub(crate) fn left(p: &Program) -> Vec<Left> {
-    let n = p.blocks.len();
+    left_blocks(&p.blocks)
+}
+
+fn left_blocks(blocks: &[Block]) -> Vec<Left> {
+    let n = blocks.len();
     let mut out = Vec::new();
-    for (b, block) in p.blocks.iter().enumerate() {
+    let mut offset_to_blocks: Option<std::collections::HashMap<i64, (usize, bool)>> = None;
+    for (b, block) in blocks.iter().enumerate() {
         let (Exit::Jump(first), Some(last)) = (block.exit, block.insts.last()) else {
             continue;
         };
         if last.name() != "s_cbranch_execz" {
             continue;
         }
+        let by_offset = offset_to_blocks.get_or_insert_with(|| {
+            let mut m: std::collections::HashMap<i64, (usize, bool)> =
+                std::collections::HashMap::with_capacity(n);
+            for (x, blk) in blocks.iter().enumerate() {
+                let off = blk.offset as i64;
+                let is_end = blk.exit == Exit::End;
+                m.entry(off)
+                    .and_modify(|e| e.1 |= is_end)
+                    .or_insert((x, is_end));
+            }
+            m
+        });
         let next = last.machine.offset as i64 + 4 * last.machine.words.len() as i64;
         let target = next + 4 * i64::from(last.machine.words[0] as u16 as i16);
-        let at_target = |x: usize| p.blocks[x].offset as i64 == target;
+        let at_target = |x: usize| blocks[x].offset as i64 == target;
         let mut region = vec![false; n];
         let mut stack = vec![first];
         while let Some(x) = stack.pop() {
@@ -1745,26 +2091,28 @@ pub(crate) fn left(p: &Program) -> Vec<Left> {
                 continue;
             }
             region[x] = true;
-            stack.extend(p.blocks[x].exit.successors());
+            stack.extend(blocks[x].exit.successors());
         }
-        let ends = (0..n).any(|x| at_target(x) && p.blocks[x].exit == Exit::End);
-        let to = (0..n).find(|&x| at_target(x));
+        let (to, ends) = match by_offset.get(&target) {
+            Some(&(idx, ends)) => (Some(idx), ends),
+            None => (None, false),
+        };
         out.push(Left { block: b, region, ends, to });
     }
     out
 }
 
 /// The value `v` is a copy of, followed to the end of `copy`'s chains.
-fn follow(copy: &std::collections::HashMap<Value, Value>, mut v: Value) -> Value {
-    while let Some(&c) = copy.get(&v) {
-        v = c;
+fn follow(copy: &[Value], mut v: Value) -> Value {
+    while copy[v.0 as usize] != NONE {
+        v = copy[v.0 as usize];
     }
     v
 }
 
 /// The one value every argument of the scalar `phi` comes to (the phi's own value left
 /// aside, as a loop's back edge brings it), if there is one.
-fn single_source(copy: &std::collections::HashMap<Value, Value>, phi: &Phi) -> Option<Value> {
+fn single_source(copy: &[Value], phi: &Phi) -> Option<Value> {
     let mut one = None;
     for x in phi
         .args
@@ -1784,16 +2132,16 @@ fn single_source(copy: &std::collections::HashMap<Value, Value>, phi: &Phi) -> O
 /// is a copy of that value. A phi that merges a real change is not. Repeats until no phi is
 /// added, for a phi may pass through the ones before it. Ported from our VIctory commit 077f9da
 /// (Bruno Magalhães).
-fn copy_through_phis(p: &Program, copy: &mut std::collections::HashMap<Value, Value>) {
+fn copy_through_phis(p: &Program, copy: &mut [Value]) {
     let mut added = true;
     while added {
         added = false;
         for phi in p.blocks.iter().flat_map(|b| &b.phis) {
-            if copy.contains_key(&phi.value) || !matches!(phi.reg, Reg::S(_) | Reg::Scc) {
+            if copy[phi.value.0 as usize] != NONE || !matches!(phi.reg, Reg::S(_) | Reg::Scc) {
                 continue;
             }
             if let Some(one) = single_source(copy, phi) {
-                copy.insert(phi.value, one);
+                copy[phi.value.0 as usize] = one;
                 added = true;
             }
         }
@@ -1832,11 +2180,19 @@ fn contains(set: &RegSet, reg: Reg) -> bool {
     set[i / 64] >> (i % 64) & 1 != 0
 }
 
-/// In [`Reg`] order, which is also index order.
+/// In [`Reg`] order, which is also index order (O(popcount) trailing-zeros scan).
 fn members(set: &RegSet) -> impl Iterator<Item = Reg> + '_ {
-    (0..REGS)
-        .filter(|&i| set[i / 64] >> (i % 64) & 1 != 0)
-        .map(reg_at)
+    set.iter().enumerate().flat_map(|(wi, &word)| {
+        let mut w = word;
+        std::iter::from_fn(move || {
+            if w == 0 {
+                return None;
+            }
+            let bit = w.trailing_zeros() as usize;
+            w &= w - 1;
+            Some(reg_at(wi * 64 + bit))
+        })
+    })
 }
 
 /// `outs` is sorted by register, and holds every register live out.
@@ -2120,9 +2476,12 @@ fn liveness(blocks: &[Block], order: &[usize]) -> (Vec<RegSet>, Vec<RegSet>) {
 /// arguments are all one value (or the phi itself) are replaced by it.
 fn remove_trivial_phis(blocks: &mut [Block], values: u32) {
     let mut replaced: Vec<Value> = (0..values).map(Value).collect();
-    let find = |replaced: &[Value], mut v: Value| {
+    let find = |replaced: &mut [Value], mut v: Value| {
         while replaced[v.0 as usize] != v {
-            v = replaced[v.0 as usize];
+            let p = replaced[v.0 as usize];
+            let gp = replaced[p.0 as usize];
+            replaced[v.0 as usize] = gp;
+            v = gp;
         }
         v
     };
@@ -2130,34 +2489,44 @@ fn remove_trivial_phis(blocks: &mut [Block], values: u32) {
     while changed {
         changed = false;
         for block in blocks.iter_mut() {
-            block.phis.retain(|phi| {
+            let mut write = 0;
+            for read in 0..block.phis.len() {
+                let phi_val = block.phis[read].value;
                 let mut only = None;
-                for &a in &phi.args {
-                    let a = find(&replaced, a);
-                    if a == phi.value || Some(a) == only {
+                let mut keep = false;
+                for i in 0..block.phis[read].args.len() {
+                    let a = find(&mut replaced, block.phis[read].args[i]);
+                    if a == phi_val || Some(a) == only {
                         continue;
                     }
                     if only.is_some() {
-                        return true;
+                        keep = true;
+                        break;
                     }
                     only = Some(a);
                 }
-                let Some(v) = only else { return true };
-                replaced[phi.value.0 as usize] = v;
-                changed = true;
-                false
-            });
+                if keep || only.is_none() {
+                    if write != read {
+                        block.phis.swap(write, read);
+                    }
+                    write += 1;
+                } else if let Some(v) = only {
+                    replaced[phi_val.0 as usize] = v;
+                    changed = true;
+                }
+            }
+            block.phis.truncate(write);
         }
     }
     for block in blocks {
         for phi in &mut block.phis {
             for a in &mut phi.args {
-                *a = find(&replaced, *a);
+                *a = find(&mut replaced, *a);
             }
         }
         for inst in &mut block.insts {
             for (_, v) in &mut inst.reads {
-                *v = find(&replaced, *v);
+                *v = find(&mut replaced, *v);
             }
         }
     }

@@ -253,8 +253,47 @@ impl WarmPool {
         self.bytes += u64::from(committed) * PAGE as u64;
     }
 
+    #[cfg(test)]
     fn pop_for(&mut self, order: usize) -> Option<WarmBlock> {
         let block = self.by_order[order].pop_back()?;
+        self.bytes -= u64::from(block.committed) * PAGE as u64;
+        Some(block)
+    }
+
+    /// Pops a warm block from `order`, scanning up to the 16 newest LIFO
+    /// entries to prefer exact `committed == needed` (then smallest `> needed`,
+    /// then largest `< needed`), cutting commit/decommit thrashing while
+    /// preserving monotonic ascending `age` order for `evict_oldest`.
+    fn pop_for_needed(&mut self, order: usize, needed: u32) -> Option<WarmBlock> {
+        const SCAN: usize = 16;
+        let q = &mut self.by_order[order];
+        let len = q.len();
+        if len == 0 {
+            return None;
+        }
+        let start = len.saturating_sub(SCAN);
+        let mut best_idx = len - 1;
+        let mut best_score = (3u8, 0u32);
+        for idx in (start..len).rev() {
+            let c = q[idx].committed;
+            let score = if c == needed {
+                best_idx = idx;
+                break;
+            } else if c > needed {
+                (1u8, c - needed)
+            } else {
+                (2u8, needed - c)
+            };
+            if score < best_score {
+                best_score = score;
+                best_idx = idx;
+            }
+        }
+        let block = if best_idx == len - 1 {
+            q.pop_back()?
+        } else {
+            q.remove(best_idx)?
+        };
         self.bytes -= u64::from(block.committed) * PAGE as u64;
         Some(block)
     }
@@ -1056,8 +1095,7 @@ impl State {
         });
     }
 
-    fn settle_for_take(&mut self) {
-        self.settle_inherited(usize::MAX);
+    fn settle_resting_only(&mut self) {
         let base = self.base;
         settle_resting(
             &mut self.resting,
@@ -1066,10 +1104,36 @@ impl State {
         );
     }
 
+    fn settle_resting_up_to(&mut self, limit: usize) {
+        let base = self.base;
+        let mut checked = 0;
+        let mut i = 0;
+        while i < self.resting.len() && checked < limit {
+            let (page, order, committed) = self.resting[i];
+            checked += 1;
+            if Self::written_at(base, page, order) {
+                i += 1;
+            } else {
+                self.resting.swap_remove(i);
+                self.warm.push(page, order, committed);
+            }
+        }
+    }
+
     fn take_pages(&mut self, order: usize, needed: u32, attempt: &mut Attempt) -> Result<u32, TakeError> {
-        // A matching block can be reused immediately even on a cap step-down.
-        self.settle_for_take();
-        let hit = self.warm.pop_for(order);
+        // Fast path: reuse an already-warm block before touching `IN_FLIGHT`
+        // (avoids acquiring the DirectStorage scheduler lock under Locked+STATE).
+        // Under critical headroom (`warm_cap == 0`), bound resting settles on warm
+        // hits so low-RAM reclamation makes steady progress without scanning an
+        // unbounded `resting` queue on every single allocation.
+        const HIT_SETTLE_BUDGET: usize = 8;
+        let mut hit = self.warm.pop_for_needed(order, needed);
+        if hit.is_none() && !self.resting.is_empty() {
+            self.settle_resting_only();
+            hit = self.warm.pop_for_needed(order, needed);
+        } else if self.warm_cap == 0 && !self.resting.is_empty() {
+            self.settle_resting_up_to(HIT_SETTLE_BUDGET);
+        }
         self.warm.evict_over(self.warm_cap, &mut self.pending_decommits);
         if let Some(WarmBlock { page, committed, .. }) = hit {
             add(WARM_HITS, 1);
@@ -1091,7 +1155,12 @@ impl State {
             return Ok(page);
         }
         add(WARM_MISSES, 1);
-        let Some(page) = self.buddy.take(order) else {
+        let mut page = self.buddy.take(order);
+        if page.is_none() && !self.inherited.is_empty() {
+            self.settle_inherited(usize::MAX);
+            page = self.buddy.take(order);
+        }
+        let Some(page) = page else {
             // An earlier warm hit can itself prevent buddy coalescing.
             if attempt.allow_reclaim && (1u32 << order) <= self.pages
                 && (attempt.used_warm || self.warm.bytes != 0
@@ -1412,6 +1481,7 @@ impl FreedSlots {
 
 /// Generation and condvar family woken by [`free_map`] after releasing the
 /// title's pager lock (`upstream/victory#3746`).
+#[repr(align(64))]
 struct FreeSignal<const N: usize> {
     generations: [AtomicU64; N],
     #[cfg(test)]
@@ -1440,8 +1510,12 @@ impl<const N: usize> FreeSignal<N> {
         if limit == 0 {
             return;
         }
+        #[cfg(test)]
+        let ord = Ordering::SeqCst;
+        #[cfg(not(test))]
+        let ord = Ordering::Release;
         for g in &self.generations[..limit] {
-            g.fetch_add(1, Ordering::SeqCst);
+            g.fetch_add(1, ord);
         }
         #[cfg(test)]
         if self.waiters[..limit].iter().any(|w| w.load(Ordering::SeqCst) != 0) {
@@ -1513,10 +1587,25 @@ impl RefusalKind {
     }
 
     fn epoch(self) -> u64 {
-        match self {
-            Self::Budget => BUDGET_FREE.epoch(0),
-            Self::CpuSlots(n) => CPU_SLOT_FREE.epoch(Self::slot_index(n)),
-            Self::GpuSlots(n) => GPU_SLOT_FREE.epoch(Self::slot_index(n)),
+        #[cfg(test)]
+        {
+            match self {
+                Self::Budget => BUDGET_FREE.epoch(0),
+                Self::CpuSlots(n) => CPU_SLOT_FREE.epoch(Self::slot_index(n)),
+                Self::GpuSlots(n) => GPU_SLOT_FREE.epoch(Self::slot_index(n)),
+            }
+        }
+        #[cfg(not(test))]
+        {
+            match self {
+                Self::Budget => BUDGET_FREE.epoch(0),
+                Self::CpuSlots(n) => {
+                    (BUDGET_FREE.epoch(0) << 32) ^ (CPU_SLOT_FREE.epoch(Self::slot_index(n)) & 0xFFFF_FFFF)
+                }
+                Self::GpuSlots(n) => {
+                    (BUDGET_FREE.epoch(0) << 32) ^ (GPU_SLOT_FREE.epoch(Self::slot_index(n)) & 0xFFFF_FFFF)
+                }
+            }
         }
     }
 
@@ -1556,9 +1645,14 @@ fn refusal_backoff(streak: u32) -> RefusalBackoff {
 
 fn notify_freed(freed_budget: bool, freed_slots: FreedSlots) {
     if freed_budget {
+        // Non-test builds combine `BUDGET_FREE` into slot epochs so freeing a
+        // 64 KiB page issues 1 Release `fetch_add` instead of 31 SeqCst RMWs.
         BUDGET_FREE.notify_up_to(1);
-        CPU_SLOT_FREE.notify_up_to(MAX_REUSABLE_SLOTS);
-        GPU_SLOT_FREE.notify_up_to(MAX_REUSABLE_SLOTS);
+        #[cfg(test)]
+        {
+            CPU_SLOT_FREE.notify_up_to(MAX_REUSABLE_SLOTS);
+            GPU_SLOT_FREE.notify_up_to(MAX_REUSABLE_SLOTS);
+        }
     } else {
         CPU_SLOT_FREE.notify_up_to(freed_slots.cpu_run as usize);
         GPU_SLOT_FREE.notify_up_to(freed_slots.gpu_run as usize);
@@ -1679,7 +1773,12 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         let result = unsafe { alloc_map_locked_inner(&t, st, map, attempt < MAX_RECLAIM_RETRIES) };
         let limit = if matches!(result, Handed::ReclaimAndRetry) { 0 } else { cap };
         st.warm.evict_over(limit, &mut st.pending_decommits);
-        let pending = st.take_pending();
+        const NORMAL_DECOMMIT_BATCH: usize = 16;
+        let pending = if matches!(result, Handed::ReclaimAndRetry) || cap == 0 {
+            st.take_pending()
+        } else {
+            st.take_pending_up_to(NORMAL_DECOMMIT_BATCH)
+        };
         drop(g);
         drop(t);
         finish_decommits(pending);
@@ -1870,7 +1969,12 @@ pub unsafe fn free_map(map: *mut u8) {
     }
     let freed_budget = t.used() < used_before;
     st.warm.evict_over(cap, &mut st.pending_decommits);
-    let pending = st.take_pending();
+    const NORMAL_DECOMMIT_BATCH: usize = 16;
+    let pending = if cap == 0 {
+        st.take_pending()
+    } else {
+        st.take_pending_up_to(NORMAL_DECOMMIT_BATCH)
+    };
     drop(g);
     drop(t);
     finish_decommits(pending);

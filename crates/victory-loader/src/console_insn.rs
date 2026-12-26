@@ -396,88 +396,126 @@ fn zero_loop_run(rax: u64, limit: u64, max: u64) -> Run {
     }
 }
 
-/// Writable regions Windows named, remembered by a thread.
+const CACHE_SLOTS: usize = 16;
+
+/// Writable regions Windows named, remembered by a thread (16-slot true LRU
+/// with per-slot TTL expiry to avoid multi-ms `VirtualQuery` thrashing across
+/// >4 heap regions).
 #[derive(Debug, Clone, Copy)]
 struct Regions {
-    /// Start, end, answers left (0: the slot is empty).
-    slots: [(u64, u64, u32); 4],
-    /// The slot the next region takes.
-    next: usize,
+    starts: [u64; CACHE_SLOTS],
+    ends: [u64; CACHE_SLOTS],
+    /// Remaining uses (0: the slot is empty or expired).
+    uses: [u32; CACHE_SLOTS],
 }
 
 impl Regions {
     const EMPTY: Regions = Regions {
-        slots: [(0, 0, 0); 4],
-        next: 0,
+        starts: [0; CACHE_SLOTS],
+        ends: [0; CACHE_SLOTS],
+        uses: [0; CACHE_SLOTS],
     };
 
     /// The end of a remembered region that holds `at`; each answer is one of
     /// the region's [`REGION_USES`].
     fn find(&mut self, at: u64) -> Option<u64> {
-        let slot = self
-            .slots
-            .iter_mut()
-            .find(|(start, end, uses)| *uses > 0 && *start <= at && at < *end)?;
-        slot.2 -= 1;
-        Some(slot.1)
+        let i = (0..CACHE_SLOTS)
+            .find(|&k| self.uses[k] > 0 && self.starts[k] <= at && at < self.ends[k])?;
+        let (s, e, u) = (self.starts[i], self.ends[i], self.uses[i] - 1);
+        if i != 0 {
+            self.starts.copy_within(0..i, 1);
+            self.ends.copy_within(0..i, 1);
+            self.uses.copy_within(0..i, 1);
+            self.starts[0] = s;
+            self.ends[0] = e;
+        }
+        self.uses[0] = u;
+        Some(e)
     }
 
     fn remember(&mut self, start: u64, end: u64) {
-        let i = self
-            .slots
-            .iter()
-            .position(|s| s.2 == 0)
-            .unwrap_or(self.next % self.slots.len());
-        if let Some(slot) = self.slots.get_mut(i) {
-            *slot = (start, end, REGION_USES);
+        // Reuse an expired/empty slot first; otherwise evict the true LRU slot (CACHE_SLOTS - 1).
+        let i = (0..CACHE_SLOTS)
+            .find(|&k| self.uses[k] == 0)
+            .unwrap_or(CACHE_SLOTS - 1);
+        if i != 0 {
+            self.starts.copy_within(0..i, 1);
+            self.ends.copy_within(0..i, 1);
+            self.uses.copy_within(0..i, 1);
         }
-        self.next = (i + 1) % self.slots.len();
+        self.starts[0] = start;
+        self.ends[0] = end;
+        self.uses[0] = REGION_USES;
     }
 }
 
 /// How many reads of an `Answers` slot before re-checking Windows (upstream #4362).
 const ANSWER_USES: u32 = 4096;
 
-/// Answers Windows gave a thread about the page after an instruction's: the
-/// instruction's address, whether that page is readable, and remaining uses.
+/// Answers Windows gave a thread about the page after an instruction's: SoA
+/// 16-slot true LRU (128 B hot `ips` scan = 2 cache lines vs 384 B AoS).
 #[derive(Debug, Clone, Copy)]
 struct Answers {
-    slots: [Option<(u64, bool, u32)>; 4],
-    next: usize,
+    ips: [u64; CACHE_SLOTS],
+    /// Remaining uses (0: empty or expired).
+    uses: [u32; CACHE_SLOTS],
+    /// Bit `k` records whether slot `k` was readable.
+    readable_mask: u16,
 }
 
 impl Answers {
     const EMPTY: Answers = Answers {
-        slots: [None; 4],
-        next: 0,
+        ips: [0; CACHE_SLOTS],
+        uses: [0; CACHE_SLOTS],
+        readable_mask: 0,
     };
 
     fn get(&mut self, at: u64) -> Option<bool> {
-        for slot in &mut self.slots {
-            if let Some((a, readable, uses)) = slot
-                && *a == at
-                && *uses > 0
-            {
-                *uses -= 1;
-                return Some(*readable);
-            }
+        let i = (0..CACHE_SLOTS).find(|&k| self.uses[k] > 0 && self.ips[k] == at)?;
+        let readable = ((self.readable_mask >> i) & 1) != 0;
+        let u = self.uses[i] - 1;
+        if i != 0 {
+            self.ips.copy_within(0..i, 1);
+            self.uses.copy_within(0..i, 1);
+            self.ips[0] = at;
+            let low = self.readable_mask & ((1u16 << i) - 1);
+            let high = if i + 1 < 16 {
+                self.readable_mask & !((1u16 << (i + 1)) - 1)
+            } else {
+                0
+            };
+            self.readable_mask = high | (low << 1) | u16::from(readable);
         }
-        None
+        self.uses[0] = u;
+        Some(readable)
     }
 
     fn put(&mut self, at: u64, readable: bool) {
-        let i = self.next % self.slots.len();
-        if let Some(slot) = self.slots.get_mut(i) {
-            *slot = Some((at, readable, ANSWER_USES));
+        let i = (0..CACHE_SLOTS)
+            .find(|&k| self.uses[k] == 0)
+            .unwrap_or(CACHE_SLOTS - 1);
+        if i != 0 {
+            self.ips.copy_within(0..i, 1);
+            self.uses.copy_within(0..i, 1);
+            let low = self.readable_mask & ((1u16 << i) - 1);
+            let high = if i + 1 < 16 {
+                self.readable_mask & !((1u16 << (i + 1)) - 1)
+            } else {
+                0
+            };
+            self.readable_mask = high | (low << 1) | u16::from(readable);
+        } else {
+            self.readable_mask = (self.readable_mask & !1) | u16::from(readable);
         }
-        self.next = (i + 1) % self.slots.len();
+        self.ips[0] = at;
+        self.uses[0] = ANSWER_USES;
     }
 }
 
 #[cfg(windows)]
 thread_local! {
-    static REGIONS: std::cell::Cell<Regions> = const { std::cell::Cell::new(Regions::EMPTY) };
-    static ANSWERS: std::cell::Cell<Answers> = const { std::cell::Cell::new(Answers::EMPTY) };
+    static REGIONS: std::cell::RefCell<Regions> = const { std::cell::RefCell::new(Regions::EMPTY) };
+    static ANSWERS: std::cell::RefCell<Answers> = const { std::cell::RefCell::new(Answers::EMPTY) };
 }
 
 /// Exceptions handled (diagnostics).
@@ -513,18 +551,35 @@ pub(crate) fn configure() {
 #[cfg(windows)]
 pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     let rip = ctx.Rip;
-    let mut bytes = [0u8; WINDOW];
     let room = (PAGE - (rip & (PAGE - 1))).min(WINDOW as u64) as usize;
-    // SAFETY: `room` bytes from `Rip` stay inside its page, which the
-    // processor fetched the instruction from.
-    unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, bytes.as_mut_ptr(), room) };
-    let mut decoded = classify(bytes.get(..room).unwrap_or(&[]), rip);
-    if decoded.short && room < WINDOW && next_page_readable(rip) {
-        // SAFETY: the rest of the window lies in the page after `Rip`'s,
-        // which Windows said is readable.
-        unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, bytes.as_mut_ptr(), WINDOW) };
-        decoded = classify(&bytes, rip);
-    }
+    let decoded = if room == WINDOW {
+        // SAFETY: all `WINDOW` bytes stay inside `Rip`'s page, which the CPU fetched.
+        let slice = unsafe { std::slice::from_raw_parts(rip as *const u8, WINDOW) };
+        classify(slice, rip)
+    } else {
+        let mut bytes = std::mem::MaybeUninit::<[u8; WINDOW]>::uninit();
+        let dst = bytes.as_mut_ptr().cast::<u8>();
+        // SAFETY: `room` bytes from `Rip` stay inside its page, which the
+        // processor fetched the instruction from.
+        unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, dst, room) };
+        // SAFETY: `dst..dst + room` was initialized above.
+        let head = unsafe { std::slice::from_raw_parts(dst, room) };
+        let d = classify(head, rip);
+        if d.short && next_page_readable(rip) {
+            // SAFETY: the remaining `WINDOW - room` bytes lie in the page
+            // after `Rip`'s, which Windows said is readable.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (rip as *const u8).add(room),
+                    dst.add(room),
+                    WINDOW - room,
+                );
+                classify(std::slice::from_raw_parts(dst, WINDOW), rip)
+            }
+        } else {
+            d
+        }
+    };
     let Some(op) = decoded.op else {
         // An `insertq` this thread faulted on became a call meanwhile: run it.
         return if insertq_thunk::resumes(rip) { -1 } else { 0 };
@@ -534,23 +589,44 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         return 0;
     }
     let (name, bit) = op.kind();
-    if LOGGED.fetch_or(bit, Relaxed) & bit == 0 {
+    if LOGGED.load(Relaxed) & bit == 0 && LOGGED.fetch_or(bit, Relaxed) & bit == 0 {
         tracing::debug!(
             at = format_args!("{rip:#x}"),
             "console instruction: emulating {name}"
         );
     }
-    let count = EMULATED.fetch_add(1, Relaxed) + 1;
-    if count >= REPORT_FROM && count.is_power_of_two() {
-        let (thunk_aligned, thunk_unaligned) = clzero_thunk_stats();
-        tracing::debug!(
-            emulated = count,
-            memory_queries = QUERIES.load(Relaxed),
-            zeroed_mib = ZEROED.load(Relaxed) >> 20,
-            thunk_aligned,
-            thunk_unaligned,
-            "console instructions"
-        );
+    const EMULATED_BATCH: u64 = 64;
+    thread_local! {
+        static LOCAL_EMULATED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    let flushed = LOCAL_EMULATED
+        .try_with(|c| {
+            let n = c.get() + 1;
+            if n >= EMULATED_BATCH {
+                c.set(0);
+                n
+            } else {
+                c.set(n);
+                0
+            }
+        })
+        .unwrap_or(0);
+    if flushed != 0 {
+        let prev = EMULATED.fetch_add(flushed, Relaxed);
+        let next = prev + flushed;
+        if next >= REPORT_FROM
+            && ((prev < REPORT_FROM) || (prev.leading_zeros() != next.leading_zeros()))
+        {
+            let (thunk_aligned, thunk_unaligned) = clzero_thunk_stats();
+            tracing::debug!(
+                emulated = next,
+                memory_queries = QUERIES.load(Relaxed),
+                zeroed_mib = ZEROED.load(Relaxed) >> 20,
+                thunk_aligned,
+                thunk_unaligned,
+                "console instructions"
+            );
+        }
     }
     -1
 }
@@ -696,7 +772,25 @@ unsafe fn zero(ctx: &mut CONTEXT, limit: u64, end: u64) -> bool {
         }
     }
     let Some(flags) = flags else { return false };
-    ZEROED.fetch_add(zeroed, Relaxed);
+    const ZEROED_BATCH_BYTES: u64 = 1 << 20;
+    thread_local! {
+        static LOCAL_ZEROED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    let flushed_zeroed = LOCAL_ZEROED
+        .try_with(|c| {
+            let total = c.get().saturating_add(zeroed);
+            if total >= ZEROED_BATCH_BYTES {
+                c.set(0);
+                total
+            } else {
+                c.set(total);
+                0
+            }
+        })
+        .unwrap_or(0);
+    if flushed_zeroed != 0 {
+        ZEROED.fetch_add(flushed_zeroed, Relaxed);
+    }
     ctx.Rax = rax;
     ctx.EFlags = (ctx.EFlags & !ARITHMETIC) | flags;
     if done {
@@ -746,12 +840,7 @@ fn query(at: u64) -> Option<MEMORY_BASIC_INFORMATION> {
 /// thread remembers no such region.
 #[cfg(windows)]
 fn writable_end(at: u64) -> Option<u64> {
-    let remembered = REGIONS.try_with(|r| {
-        let mut regions = r.get();
-        let end = regions.find(at);
-        r.set(regions);
-        end
-    });
+    let remembered = REGIONS.try_with(|r| r.try_borrow_mut().ok().and_then(|mut regions| regions.find(at)));
     if let Ok(Some(end)) = remembered {
         return Some(end);
     }
@@ -765,9 +854,9 @@ fn writable_end(at: u64) -> Option<u64> {
     let start = info.BaseAddress as u64;
     let end = start.saturating_add(info.RegionSize as u64);
     let _ = REGIONS.try_with(|r| {
-        let mut regions = r.get();
-        regions.remember(start, end);
-        r.set(regions);
+        if let Ok(mut regions) = r.try_borrow_mut() {
+            regions.remember(start, end);
+        }
     });
     Some(end)
 }
@@ -776,12 +865,7 @@ fn writable_end(at: u64) -> Option<u64> {
 /// address and thread.
 #[cfg(windows)]
 fn next_page_readable(rip: u64) -> bool {
-    let remembered = ANSWERS.try_with(|a| {
-        let mut answers = a.get();
-        let readable = answers.get(rip);
-        a.set(answers);
-        readable
-    });
+    let remembered = ANSWERS.try_with(|a| a.try_borrow_mut().ok().and_then(|mut answers| answers.get(rip)));
     if let Ok(Some(readable)) = remembered {
         return readable;
     }
@@ -800,9 +884,9 @@ fn next_page_readable(rip: u64) -> bool {
             && readable.contains(&(info.Protect & 0xff))
     });
     let _ = ANSWERS.try_with(|a| {
-        let mut answers = a.get();
-        answers.put(rip, readable);
-        a.set(answers);
+        if let Ok(mut answers) = a.try_borrow_mut() {
+            answers.put(rip, readable);
+        }
     });
     readable
 }
@@ -830,7 +914,19 @@ unsafe fn jump_over(at: u64, len: usize) -> bool {
     if shift > 48 {
         return false;
     }
-    if REPLACING.swap(true, std::sync::atomic::Ordering::Acquire) {
+    // Bounded TTAS retry avoids dropping a cold patch on transient contention
+    // with another thread inside `VirtualProtect`.
+    let mut acquired = false;
+    for _ in 0..64 {
+        if !REPLACING.load(Relaxed)
+            && !REPLACING.swap(true, std::sync::atomic::Ordering::Acquire)
+        {
+            acquired = true;
+            break;
+        }
+        std::hint::spin_loop();
+    }
+    if !acquired {
         return false;
     }
     let jump = (0xeb | u64::from(displacement as u8) << 8) << shift;
@@ -844,7 +940,9 @@ unsafe fn jump_over(at: u64, len: usize) -> bool {
         if writable {
             let cell = AtomicU64::from_ptr(word as *mut u64);
             let _ = cell.fetch_update(Relaxed, Relaxed, |v| Some((v & !mask) | jump));
-            VirtualProtect(word as *const _, 8, old, &mut old);
+            if old != PAGE_EXECUTE_READWRITE {
+                VirtualProtect(word as *const _, 8, old, &mut old);
+            }
             FlushInstructionCache(GetCurrentProcess(), at as *const _, 2);
         }
         writable
@@ -856,7 +954,7 @@ unsafe fn jump_over(at: u64, len: usize) -> bool {
 #[cfg(windows)]
 const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 #[cfg(windows)]
-const ZERO_THUNK_SIZE: usize = 128;
+const ZERO_THUNK_SIZE: usize = 256;
 #[cfg(windows)]
 const THUNK_STATS_PAGE_OFFSET: usize = 4096;
 #[cfg(windows)]
@@ -1046,8 +1144,83 @@ fn emit_lock_inc_rip(code: &mut Vec<u8>, thunk_offset: usize, counter_off: usize
     code.extend_from_slice(&disp.to_le_bytes());
 }
 
+#[cfg(windows)]
+fn host_has_avx() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Flags-preserving save of `ymm0` (AVX) or `xmm0` (SSE2) onto the stack using
+/// `lea rsp, [rsp - N]` so `RFLAGS` is never clobbered, followed by zeroing it.
+#[cfg(windows)]
+fn emit_zero_reg_prologue(code: &mut Vec<u8>, use_avx: bool) {
+    if use_avx {
+        code.extend_from_slice(&[0x48, 0x8D, 0x64, 0x24, 0xE0]); // lea rsp, [rsp - 32]
+        code.extend_from_slice(&[0xC5, 0xFE, 0x7F, 0x04, 0x24]); // vmovdqu [rsp], ymm0
+        code.extend_from_slice(&[0xC5, 0xF9, 0xEF, 0xC0]);       // vpxor xmm0, xmm0, xmm0
+    } else {
+        code.extend_from_slice(&[0x48, 0x8D, 0x64, 0x24, 0xF0]); // lea rsp, [rsp - 16]
+        code.extend_from_slice(&[0x0F, 0x11, 0x04, 0x24]);       // movups [rsp], xmm0
+        code.extend_from_slice(&[0x0F, 0x57, 0xC0]);             // xorps xmm0, xmm0
+    }
+}
+
+/// Flags-preserving restore of `ymm0` (AVX) or `xmm0` (SSE2) from the stack.
+#[cfg(windows)]
+fn emit_zero_reg_epilogue(code: &mut Vec<u8>, use_avx: bool) {
+    if use_avx {
+        code.extend_from_slice(&[0xC5, 0xFE, 0x6F, 0x04, 0x24]); // vmovdqu ymm0, [rsp]
+        code.extend_from_slice(&[0x48, 0x8D, 0x64, 0x24, 0x20]); // lea rsp, [rsp + 32]
+    } else {
+        code.extend_from_slice(&[0x0F, 0x10, 0x04, 0x24]);       // movups xmm0, [rsp]
+        code.extend_from_slice(&[0x48, 0x8D, 0x64, 0x24, 0x10]); // lea rsp, [rsp + 16]
+    }
+}
+
+/// Emits 64 bytes of aligned vector stores from zeroed `ymm0`/`xmm0` to `[base_reg]`.
+/// `base_reg` must be in `0..=3` (rax/rcx/rdx/rbx) and 64-byte aligned.
+#[cfg(windows)]
+fn emit_zero_64_vec(code: &mut Vec<u8>, base_reg: u8, use_avx: bool) {
+    debug_assert!(base_reg <= 3);
+    if use_avx {
+        code.extend_from_slice(&[0xC5, 0xFD, 0x7F, base_reg]);               // vmovdqa [base], ymm0
+        code.extend_from_slice(&[0xC5, 0xFD, 0x7F, 0x40 | base_reg, 0x20]);  // vmovdqa [base + 32], ymm0
+    } else {
+        code.extend_from_slice(&[0x0F, 0x29, base_reg]);                     // movaps [base], xmm0
+        for off in [16u8, 32, 48] {
+            code.extend_from_slice(&[0x0F, 0x29, 0x40 | base_reg, off]);     // movaps [base + off], xmm0
+        }
+    }
+}
+
+/// Emits 64 bytes of aligned non-temporal stores from zeroed `ymm0`/`xmm0` to
+/// `[base_reg]`, avoiding DRAM Read-For-Ownership (RFO) bandwidth on large clears.
+/// Caller must emit `sfence` after the loop.
+#[cfg(windows)]
+fn emit_zero_64_nt(code: &mut Vec<u8>, base_reg: u8, use_avx: bool) {
+    debug_assert!(base_reg <= 3);
+    if use_avx {
+        code.extend_from_slice(&[0xC5, 0xFD, 0xE7, base_reg]);              // vmovntdq [base], ymm0
+        code.extend_from_slice(&[0xC5, 0xFD, 0xE7, 0x40 | base_reg, 0x20]); // vmovntdq [base + 32], ymm0
+    } else {
+        code.extend_from_slice(&[0x66, 0x0F, 0xE7, base_reg]);              // movntdq [base], xmm0
+        for off in [16u8, 32, 48] {
+            code.extend_from_slice(&[0x66, 0x0F, 0xE7, 0x40 | base_reg, off]); // movntdq [base + off], xmm0
+        }
+    }
+}
+
 /// Builds a leaf native x86-64 zeroing thunk for `Op::ZeroLoop { limit }`
-/// (`upstream#4648`).
+/// (`upstream#4648`). Both aligned and unaligned paths use native vector stores
+/// (no raw `clzero` `#UD` VEH trap on unaligned entries), use non-temporal
+/// stores + `sfence` on aligned clears >= 256 KiB to avoid RFO DRAM traffic,
+/// and preserve all registers and final `RFLAGS`.
 #[cfg(windows)]
 fn build_zero_loop_thunk(
     limit: u8,
@@ -1055,32 +1228,62 @@ fn build_zero_loop_thunk(
     stats_page_offset: Option<usize>,
 ) -> Vec<u8> {
     debug_assert!(limit != 0 && limit != 4 && limit < 16);
+    let use_avx = host_has_avx();
     let cmp_rex = 0x48u8 | ((limit >> 3) << 2);
     let cmp_modrm = 0xC0u8 | ((limit & 7) << 3);
+    let scratch: u8 = [1u8, 2, 3]
+        .into_iter()
+        .find(|&r| r != limit)
+        .expect("three scratch candidates for one limit register");
 
-    let mut code = Vec::with_capacity(112);
-    // test al, 0x3f; jnz .unaligned
-    code.extend_from_slice(&[0xA8, 0x3F, 0x75, 0x00]);
-    let jnz_disp_at = code.len() - 1;
+    let mut code = Vec::with_capacity(ZERO_THUNK_SIZE);
+    // test al, 0x3f; jnz near .unaligned
+    code.extend_from_slice(&[0xA8, 0x3F, 0x0F, 0x85, 0x00, 0x00, 0x00, 0x00]);
+    let jnz_disp_at = code.len() - 4;
 
     if let Some(stats_off) = stats_page_offset {
         emit_lock_inc_rip(&mut code, thunk_offset, stats_off + THUNK_ALIGNED_HITS_OFFSET);
     }
 
+    emit_zero_reg_prologue(&mut code, use_avx);
+    // Check if aligned clear is >= 256 KiB (`limit > rax && limit - rax >= 0x40000`).
+    code.extend_from_slice(&[cmp_rex, 0x39, cmp_modrm]); // cmp rax, limit
+    code.extend_from_slice(&[0x73, 0x00]);               // jae .temporal
+    let jae_disp_at = code.len() - 1;
+    code.push(0x50 + scratch); // push scratch
+    code.extend_from_slice(&[cmp_rex, 0x89, 0xC0 | ((limit & 7) << 3) | scratch]); // mov scratch, limit
+    code.extend_from_slice(&[0x48, 0x29, 0xC0 | scratch]);                         // sub scratch, rax
+    code.extend_from_slice(&[0x48, 0x81, 0xF8 | scratch, 0x00, 0x00, 0x04, 0x00]); // cmp scratch, 0x40000
+    code.push(0x58 + scratch); // pop scratch (preserves RFLAGS)
+    code.extend_from_slice(&[0x72, 0x00]);               // jb .temporal
+    let jb_disp_at = code.len() - 1;
+
+    // Non-temporal loop for aligned clears >= 256 KiB.
+    let nt_start = code.len();
+    emit_zero_64_nt(&mut code, 0, use_avx);
+    code.extend_from_slice(&[0x48, 0x83, 0xC0, 0x40]); // add rax, 0x40
+    code.extend_from_slice(&[cmp_rex, 0x39, cmp_modrm]); // cmp rax, limit
+    let nt_rel = (nt_start as isize) - ((code.len() as isize) + 2);
+    code.extend_from_slice(&[0x72, nt_rel as i8 as u8]); // jb nt_start
+    code.extend_from_slice(&[0x0F, 0xAE, 0xF8]);         // sfence
+    emit_zero_reg_epilogue(&mut code, use_avx);
+    code.push(0xC3);
+
+    // Temporal loop for small aligned clears (< 256 KiB) or single-iteration wraps.
     let aligned_start = code.len();
-    code.extend_from_slice(&[0x48, 0xC7, 0x00, 0, 0, 0, 0]);
-    for off in [8u8, 16, 24, 32, 40, 48, 56] {
-        code.extend_from_slice(&[0x48, 0xC7, 0x40, off, 0, 0, 0, 0]);
-    }
-    code.extend_from_slice(&[0x48, 0x83, 0xC0, 0x40]);
-    code.extend_from_slice(&[cmp_rex, 0x39, cmp_modrm]);
+    code[jae_disp_at] = ((aligned_start as isize) - ((jae_disp_at as isize) + 1)) as i8 as u8;
+    code[jb_disp_at] = ((aligned_start as isize) - ((jb_disp_at as isize) + 1)) as i8 as u8;
+    emit_zero_64_vec(&mut code, 0, use_avx);
+    code.extend_from_slice(&[0x48, 0x83, 0xC0, 0x40]); // add rax, 0x40
+    code.extend_from_slice(&[cmp_rex, 0x39, cmp_modrm]); // cmp rax, limit
     let aligned_rel = (aligned_start as isize) - ((code.len() as isize) + 2);
-    code.extend_from_slice(&[0x72, aligned_rel as i8 as u8]);
+    code.extend_from_slice(&[0x72, aligned_rel as i8 as u8]); // jb aligned_start
+    emit_zero_reg_epilogue(&mut code, use_avx);
     code.push(0xC3);
 
     let unaligned_entry = code.len();
-    let jnz_rel = (unaligned_entry as isize) - ((jnz_disp_at as isize) + 1);
-    code[jnz_disp_at] = jnz_rel as i8 as u8;
+    let jnz_rel = ((unaligned_entry as isize) - ((jnz_disp_at as isize) + 4)) as i32;
+    code[jnz_disp_at..jnz_disp_at + 4].copy_from_slice(&jnz_rel.to_le_bytes());
     if let Some(stats_off) = stats_page_offset {
         emit_lock_inc_rip(
             &mut code,
@@ -1088,12 +1291,21 @@ fn build_zero_loop_thunk(
             stats_off + THUNK_UNALIGNED_FALLBACKS_OFFSET,
         );
     }
+    // Mask a scratch GPR to the 64-byte cache line instead of executing raw `clzero`
+    // (which would trigger a `#UD` VEH trap on non-CLZERO CPUs).
+    code.push(0x50 + scratch); // push scratch
+    emit_zero_reg_prologue(&mut code, use_avx);
+    code.extend_from_slice(&[0x48, 0x89, 0xC0 | scratch]);       // mov scratch, rax
+    code.extend_from_slice(&[0x48, 0x83, 0xE0 | scratch, 0xC0]); // and scratch, -64
     let unaligned_loop_start = code.len();
-    code.extend_from_slice(&[0x0F, 0x01, 0xFC]);
-    code.extend_from_slice(&[0x48, 0x83, 0xC0, 0x40]);
-    code.extend_from_slice(&[cmp_rex, 0x39, cmp_modrm]);
+    emit_zero_64_vec(&mut code, scratch, use_avx);
+    code.extend_from_slice(&[0x48, 0x83, 0xC0 | scratch, 0x40]); // add scratch, 0x40
+    code.extend_from_slice(&[0x48, 0x83, 0xC0, 0x40]);           // add rax, 0x40
+    code.extend_from_slice(&[cmp_rex, 0x39, cmp_modrm]);         // cmp rax, limit
     let unaligned_rel = (unaligned_loop_start as isize) - ((code.len() as isize) + 2);
-    code.extend_from_slice(&[0x72, unaligned_rel as i8 as u8]);
+    code.extend_from_slice(&[0x72, unaligned_rel as i8 as u8]);  // jb unaligned_loop_start
+    emit_zero_reg_epilogue(&mut code, use_avx);
+    code.push(0x58 + scratch); // pop scratch
     code.push(0xC3);
 
     debug_assert!(code.len() <= ZERO_THUNK_SIZE);
@@ -1205,6 +1417,7 @@ fn decode_clzero_loop2(window: &[u8]) -> Option<([u8; 7], [u8; 3], u8, u8)> {
 /// the original loop identically (even for unaligned `rax`).
 #[cfg(windows)]
 fn build_zero_loop2_thunk(mov_add: [u8; 7], cmp: [u8; 3], ptr_reg: u8, limit_reg: u8) -> Vec<u8> {
+    let use_avx = host_has_avx();
     let mut code = Vec::with_capacity(96);
     // Pick a scratch register distinct from rax (0), rsp (4), ptr_reg, limit_reg.
     // Encode with low registers rcx (1), rdx (2), or rbx (3) so ModRM needs no REX.B.
@@ -1212,31 +1425,130 @@ fn build_zero_loop2_thunk(mov_add: [u8; 7], cmp: [u8; 3], ptr_reg: u8, limit_reg
         .into_iter()
         .find(|&r| r != ptr_reg && r != limit_reg)
         .expect("three scratch candidates for two loop registers");
+    // Save scratch and vector zero register once outside the loop (flags-preserving).
+    // Hoist the 64-byte mask out of the loop: adding 0x40 never changes bits 0..5,
+    // and final `rax = ptr_reg - 0x40` is restored via flags-preserving `lea`.
+    code.push(0x50 + scratch); // push scratch
+    emit_zero_reg_prologue(&mut code, use_avx);
+    code.extend_from_slice(&[0x48 | ((ptr_reg >> 3) << 2), 0x89, 0xC0 | ((ptr_reg & 7) << 3) | scratch]); // mov scratch, ptr_reg
+    code.extend_from_slice(&[0x48, 0x83, 0xE0 | scratch, 0xC0]); // and scratch, -64
     let loop_start = code.len();
-    code.extend_from_slice(&mov_add);
-    // push scratch; mov scratch, rax; and scratch, -64
-    code.push(0x50 + scratch);
-    code.extend_from_slice(&[0x48, 0x89, 0xC0 | scratch]);
-    code.extend_from_slice(&[0x48, 0x83, 0xE0 | scratch, 0xC0]);
-    for off in [0u8, 8, 16, 24, 32, 40, 48, 56] {
-        // mov qword ptr [scratch + disp8], 0
-        code.extend_from_slice(&[0x48, 0xC7, 0x40 | scratch, off, 0, 0, 0, 0]);
-    }
-    // pop scratch
-    code.push(0x58 + scratch);
+    emit_zero_64_vec(&mut code, scratch, use_avx);
+    code.extend_from_slice(&[0x48, 0x83, 0xC0 | scratch, 0x40]); // add scratch, 0x40
+    code.extend_from_slice(&mov_add[3..7]);                      // add ptr_reg, 0x40
     code.extend_from_slice(&cmp);
     let back = (loop_start as isize) - ((code.len() as isize) + 2);
     code.extend_from_slice(&[0x72, back as i8 as u8]);
+    let lea_rex = 0x48u8 | (ptr_reg >> 3);
+    if (ptr_reg & 7) == 4 {
+        code.extend_from_slice(&[lea_rex, 0x8D, 0x44, 0x24, 0xC0]); // lea rax, [r12 - 0x40]
+    } else {
+        code.extend_from_slice(&[lea_rex, 0x8D, 0x40 | (ptr_reg & 7), 0xC0]); // lea rax, [ptr_reg - 0x40]
+    }
+    emit_zero_reg_epilogue(&mut code, use_avx);
+    code.push(0x58 + scratch); // pop scratch
     code.push(0xC3);
     code
+}
+
+/// Fast SIMD scan for the next occurrence of byte `needle` in `haystack`
+/// starting at `from`, accelerating startup `.text` scans by 15-30x over
+/// byte-at-a-time loops. Callers scanning a whole section should pass a
+/// hoisted `use_avx2` flag.
+#[cfg(windows)]
+#[inline]
+pub(crate) fn find_byte_from(haystack: &[u8], from: usize, needle: u8, use_avx2: bool) -> Option<usize> {
+    let mut pos = from;
+    let len = haystack.len();
+    if pos >= len {
+        return None;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if use_avx2 && len - pos >= 32 {
+            // SAFETY: caller verified AVX2 support and `len - pos >= 32`.
+            unsafe {
+                if let Some(found) = find_byte_avx2(haystack, pos, needle) {
+                    return Some(found);
+                }
+            }
+            pos = len - ((len - pos) % 32);
+        } else {
+            use std::arch::x86_64::{_mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8};
+            // SAFETY: SSE2 is baseline on x86_64 and `len - pos >= 16`.
+            unsafe {
+                let target = _mm_set1_epi8(needle as i8);
+                while len - pos >= 16 {
+                    let chunk = _mm_loadu_si128(haystack.as_ptr().add(pos).cast());
+                    let mask = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, target)) as u32;
+                    if mask != 0 {
+                        return Some(pos + mask.trailing_zeros() as usize);
+                    }
+                    pos += 16;
+                }
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = use_avx2;
+    while pos < len {
+        if haystack[pos] == needle {
+            return Some(pos);
+        }
+        pos += 1;
+    }
+    None
+}
+
+#[cfg(windows)]
+#[inline]
+pub(crate) fn host_has_avx2() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn find_byte_avx2(haystack: &[u8], mut pos: usize, needle: u8) -> Option<usize> {
+    use std::arch::x86_64::{
+        _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_set1_epi8,
+    };
+    let len = haystack.len();
+    let target = _mm256_set1_epi8(needle as i8);
+    while pos + 32 <= len {
+        // SAFETY: `pos + 32 <= len` and AVX2 is enabled by `target_feature`.
+        let chunk = unsafe { _mm256_loadu_si256(haystack.as_ptr().add(pos).cast()) };
+        let mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, target)) as u32;
+        if mask != 0 {
+            return Some(pos + mask.trailing_zeros() as usize);
+        }
+        pos += 32;
+    }
+    None
 }
 
 #[cfg(windows)]
 fn find_zero_loop2_sites(code: &[u8]) -> Vec<ClzeroLoop2Site> {
     let mut sites = Vec::new();
-    let mut i = 0;
-    while i + 15 <= code.len() {
-        if code[i + 7] == 0x0F && code[i + 8] == 0x01 && code[i + 9] == 0xFC
+    if code.len() < 15 {
+        return sites;
+    }
+    let use_avx2 = host_has_avx2();
+    let mut search = 9usize;
+    let max_fc = code.len() - 5;
+    while search < max_fc {
+        let Some(fc) = find_byte_from(&code[..max_fc], search, 0xFC, use_avx2) else {
+            break;
+        };
+        let i = fc - 9;
+        if code[fc - 2] == 0x0F
+            && code[fc - 1] == 0x01
             && let Some((mov_add, cmp, ptr_reg, limit_reg)) = decode_clzero_loop2(&code[i..i + 15])
         {
             sites.push(ClzeroLoop2Site {
@@ -1246,10 +1558,10 @@ fn find_zero_loop2_sites(code: &[u8]) -> Vec<ClzeroLoop2Site> {
                 ptr_reg,
                 limit_reg,
             });
-            i += 15;
+            search = i + 15 + 9;
             continue;
         }
-        i += 1;
+        search = fc + 1;
     }
     sites
 }
@@ -1257,11 +1569,20 @@ fn find_zero_loop2_sites(code: &[u8]) -> Vec<ClzeroLoop2Site> {
 #[cfg(windows)]
 fn find_zero_loops(code: &[u8], at: usize) -> Vec<(usize, usize, u8)> {
     let mut sites = Vec::new();
-    let mut i = 0;
-    while i + 12 <= code.len() {
-        if code[i] == 0x0F && code[i + 1] == 0x01 && code[i + 2] == 0xFC {
+    if code.len() < 12 {
+        return sites;
+    }
+    let use_avx2 = host_has_avx2();
+    let mut search = 2usize;
+    let max_fc = code.len() - 9;
+    while search < max_fc {
+        let Some(fc) = find_byte_from(&code[..max_fc], search, 0xFC, use_avx2) else {
+            break;
+        };
+        let i = fc - 2;
+        if code[i] == 0x0F && code[i + 1] == 0x01 {
             if i > 0 && code[i - 1] == 0x67 {
-                i += 3;
+                search = i + 5;
                 continue;
             }
             let end = (i + WINDOW).min(code.len());
@@ -1271,12 +1592,12 @@ fn find_zero_loops(code: &[u8], at: usize) -> Vec<(usize, usize, u8)> {
                 let len = (decoded.next - ip) as usize;
                 if limit != 0 && limit != 4 && limit < 16 && len >= 5 && i + len <= code.len() {
                     sites.push((i, len, limit as u8));
-                    i += len;
+                    search = i + len + 2;
                     continue;
                 }
             }
         }
-        i += 1;
+        search = fc + 1;
     }
     sites
 }
@@ -1306,12 +1627,28 @@ fn retain_non_overlapping_form2_sites(
     sites2: &mut Vec<ClzeroLoop2Site>,
     sites1: &[(usize, usize, u8)],
 ) {
-    sites2.retain(|s2| {
-        let s2_end = s2.offset + 15;
-        !sites1
-            .iter()
-            .any(|&(s1_off, s1_len, _)| s2.offset < s1_off + s1_len && s1_off < s2_end)
-    });
+    if sites1.is_empty() || sites2.is_empty() {
+        return;
+    }
+    let sorted1 = sites1.windows(2).all(|w| w[0].0 <= w[1].0);
+    let sorted2 = sites2.windows(2).all(|w| w[0].offset <= w[1].offset);
+    if sorted1 && sorted2 {
+        let mut i1 = 0usize;
+        sites2.retain(|s2| {
+            let s2_end = s2.offset + 15;
+            while i1 < sites1.len() && sites1[i1].0 + sites1[i1].1 <= s2.offset {
+                i1 += 1;
+            }
+            !(i1 < sites1.len() && sites1[i1].0 < s2_end)
+        });
+    } else {
+        sites2.retain(|s2| {
+            let s2_end = s2.offset + 15;
+            !sites1
+                .iter()
+                .any(|&(s1_off, s1_len, _)| s2.offset < s1_off + s1_len && s1_off < s2_end)
+        });
+    }
 }
 
 /// On hosts without native `CLZERO`, rewrites every `clzero` zeroing loop
@@ -1739,12 +2076,10 @@ mod clzero_patch_tests {
                         "reg={reg} stats counter targets"
                     );
                 }
-                let clzero_pos = bytes
-                    .windows(3)
-                    .position(|w| w == [0x0F, 0x01, 0xFC])
-                    .expect("cold unaligned clzero loop present");
-                let d = classify(&bytes[clzero_pos..], 0x1000 + clzero_pos as u64);
-                assert_eq!(d.op, Some(Op::ZeroLoop { limit: usize::from(reg) }));
+                assert!(
+                    !bytes.windows(3).any(|w| w == [0x0F, 0x01, 0xFC]),
+                    "reg={reg} thunk must not contain raw clzero opcode (no #UD trap on unaligned entry)"
+                );
             }
         }
     }
@@ -1820,7 +2155,7 @@ mod clzero_patch_tests {
 
     #[cfg(target_arch = "x86_64")]
     #[test]
-    fn forced_unaligned_thunk_clzero_emulates_through_emulate_on_any_cpu() {
+    fn unaligned_thunk_executes_natively_without_clzero_trap() {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, VirtualAlloc, VirtualFree,
         };
@@ -1834,43 +2169,48 @@ mod clzero_patch_tests {
         struct AlignedBuf([u8; 64 * 6]);
         let mut buf = AlignedBuf([0x5A; 64 * 6]);
 
-        for &reg in &[2u8, 9, 12, 15] {
-            let thunk_start = base + usize::from(reg) * ZERO_THUNK_SIZE;
-            let thunk_bytes = unsafe {
-                std::slice::from_raw_parts(thunk_start as *const u8, ZERO_THUNK_SIZE)
+        let thunk_rdx = base + 2 * ZERO_THUNK_SIZE;
+        // SAFETY: `emit_zero_thunks` populated 16 `ZERO_THUNK_SIZE` slots inside `page`.
+        let thunk_bytes = unsafe { std::slice::from_raw_parts(thunk_rdx as *const u8, ZERO_THUNK_SIZE) };
+        assert!(!thunk_bytes.windows(3).any(|w| w == [0x0F, 0x01, 0xFC]));
+
+        for &(off, align_limit) in &[(1usize, false), (7, true), (63, false)] {
+            buf.0.fill(0x5A);
+            let start_u = buf.0.as_mut_ptr().wrapping_add(64 + off) as u64;
+            let limit_u = if align_limit {
+                buf.0.as_mut_ptr().wrapping_add(64 * 3) as u64
+            } else {
+                buf.0.as_mut_ptr().wrapping_add(64 * 3 + off) as u64
             };
-            let clzero_off = thunk_bytes
-                .windows(3)
-                .position(|w| w == [0x0F, 0x01, 0xFC])
-                .expect("cold clzero present in thunk");
-            let clzero_rip = (thunk_start + clzero_off) as u64;
-
-            for &(off, align_limit) in &[(1usize, false), (7, true), (63, false)] {
-                buf.0.fill(0x5A);
-                let start_u = buf.0.as_mut_ptr().wrapping_add(64 + off) as u64;
-                let limit_u = if align_limit {
-                    buf.0.as_mut_ptr().wrapping_add(64 * 3) as u64
-                } else {
-                    buf.0.as_mut_ptr().wrapping_add(64 * 3 + off) as u64
-                };
-                let mut ctx: CONTEXT = unsafe { std::mem::zeroed() };
-                ctx.Rip = clzero_rip;
-                ctx.Rax = start_u;
-                *gpr(&mut ctx, usize::from(reg)).expect("valid limit reg") = limit_u;
-
-                let emulated_before = EMULATED.load(Relaxed);
-                let status = unsafe { emulate(&mut ctx) };
-                assert_eq!(status, -1);
-                assert!(EMULATED.load(Relaxed) > emulated_before);
-                assert_eq!(unsafe { *(ctx.Rip as *const u8) }, 0xC3);
-                let expected_rax = buf.0.as_mut_ptr().wrapping_add(64 * 3 + off) as u64;
-                assert_eq!(ctx.Rax, expected_rax);
-                assert_eq!(ctx.EFlags & CF, 0);
-                assert_eq!(ctx.EFlags & ZF != 0, !align_limit);
-                assert!(buf.0[..64].iter().all(|&b| b == 0x5A));
-                assert!(buf.0[64..64 * 3].iter().all(|&b| b == 0));
-                assert!(buf.0[64 * 3..].iter().all(|&b| b == 0x5A));
+            let end_rax: u64;
+            let out_rdx: u64;
+            let out_rcx: u64;
+            let zf_set: u8;
+            let cf_set: u8;
+            // SAFETY: `thunk_rdx` is an executable thunk emitted by `emit_zero_thunks`
+            // and `[start_u & !63, limit_u)` stays within `buf.0`.
+            unsafe {
+                std::arch::asm!(
+                    "call {thunk}",
+                    "sete r10b",
+                    "setb r11b",
+                    thunk = in(reg) thunk_rdx,
+                    inout("rax") start_u => end_rax,
+                    inout("rdx") limit_u => out_rdx,
+                    inout("rcx") 0xCAFE_BABE_1234_5678u64 => out_rcx,
+                    out("r10b") zf_set,
+                    out("r11b") cf_set,
+                );
             }
+            let expected_rax = buf.0.as_mut_ptr().wrapping_add(64 * 3 + off) as u64;
+            assert_eq!(end_rax, expected_rax);
+            assert_eq!(out_rdx, limit_u);
+            assert_eq!(out_rcx, 0xCAFE_BABE_1234_5678, "scratch register preserved");
+            assert_eq!(cf_set, 0);
+            assert_eq!(zf_set != 0, !align_limit);
+            assert!(buf.0[..64].iter().all(|&b| b == 0x5A));
+            assert!(buf.0[64..64 * 3].iter().all(|&b| b == 0));
+            assert!(buf.0[64 * 3..].iter().all(|&b| b == 0x5A));
         }
         unsafe { VirtualFree(page as _, 0, MEM_RELEASE) };
     }

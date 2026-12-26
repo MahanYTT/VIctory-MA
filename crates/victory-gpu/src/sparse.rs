@@ -390,41 +390,122 @@ impl Sparse {
         let end = (at + len.max(1)).min(self.width);
         let (first, last) = ((at / self.chunk) as u32, ((end - 1) / self.chunk) as u32);
         let host = crate::host::host()?;
-        let mut r = registry();
-        let Registry { buffers, to_map, .. } = &mut *r;
-        let entry = buffers.get_mut(&self.id)?;
-        for c in first..=last {
-            if let Some(k) = entry.chunks.get_mut(&c) {
-                k.users += 1;
-                k.idle_at = None;
-                continue;
+
+        // Phase 1: ref already-present chunks and collect missing indices.
+        let mut missing: smallvec::SmallVec<[u32; 8]> = smallvec::SmallVec::new();
+        let mut incremented: smallvec::SmallVec<[u32; 8]> = smallvec::SmallVec::new();
+        {
+            let mut r = registry();
+            let entry = r.buffers.get_mut(&self.id)?;
+            for c in first..=last {
+                if let Some(k) = entry.chunks.get_mut(&c) {
+                    k.users += 1;
+                    k.idle_at = None;
+                    incremented.push(c);
+                } else {
+                    missing.push(c);
+                }
             }
+        }
+        if missing.is_empty() {
+            return Some(Span { sparse: self.clone(), first, last });
+        }
+
+        // Phase 2: allocate backing tiles outside SPARSE so `device.CreateHeap`
+        // never blocks `Host::submit` (`sparse::send`) or concurrent Span drops.
+        // Roll back Phase 1 user increments if Phase 2 unwinds.
+        struct Phase2Rollback<'a> {
+            id: u64,
+            incremented: &'a [u32],
+            active: bool,
+        }
+        impl Drop for Phase2Rollback<'_> {
+            fn drop(&mut self) {
+                if !self.active || self.incremented.is_empty() {
+                    return;
+                }
+                let mut dropped: smallvec::SmallVec<[crate::heaps::Tiles; 8]> = smallvec::SmallVec::new();
+                {
+                    let mut r = registry();
+                    for &c in self.incremented {
+                        release(&mut r, self.id, c, c, &mut dropped);
+                    }
+                }
+                drop(dropped);
+            }
+        }
+        let mut rollback = Phase2Rollback { id: self.id, incremented: &incremented, active: true };
+        let mut allocated: smallvec::SmallVec<[(u32, crate::heaps::Tiles); 8]> =
+            smallvec::SmallVec::new();
+        let mut alloc_ok = true;
+        for &c in &missing {
             match crate::heaps::tiles(&host.device, crate::heaps::Kind::Card, self.class.pool(), self.chunk) {
-                Some(tiles) => {
+                Some(tiles) => allocated.push((c, tiles)),
+                None => {
+                    alloc_ok = false;
+                    break;
+                }
+            }
+        }
+
+        // Phase 3: install under SPARSE; drop raced/unused tiles strictly outside the lock.
+        let mut unused: smallvec::SmallVec<[crate::heaps::Tiles; 8]> = smallvec::SmallVec::new();
+        {
+            let mut r = registry();
+            rollback.active = false;
+            let unallocated = &missing[allocated.len()..];
+            let all_present = alloc_ok
+                || r.buffers
+                    .get(&self.id)
+                    .is_some_and(|e| unallocated.iter().all(|c| e.chunks.contains_key(c)));
+            if !all_present {
+                for &c in &incremented {
+                    release(&mut r, self.id, c, c, &mut unused);
+                }
+                for (_, tiles) in allocated {
+                    unused.push(tiles);
+                }
+                REFUSED[self.class as usize].fetch_add(1, Ordering::Relaxed);
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::warn!(
+                        bytes = self.chunk,
+                        "no heap memory for a chunk of a reserved buffer: what would use it is refused (said once, \
+                         counted)"
+                    );
+                });
+                drop(r);
+                drop(unused);
+                return None;
+            }
+            let Registry { buffers, to_map, .. } = &mut *r;
+            let Some(entry) = buffers.get_mut(&self.id) else {
+                drop(r);
+                drop(allocated);
+                return None;
+            };
+            for &c in unallocated {
+                if let Some(k) = entry.chunks.get_mut(&c) {
+                    k.users += 1;
+                    k.idle_at = None;
+                }
+            }
+            for (c, tiles) in allocated {
+                if let Some(k) = entry.chunks.get_mut(&c) {
+                    k.users += 1;
+                    k.idle_at = None;
+                    unused.push(tiles);
+                } else {
                     entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
                     to_map.insert((self.id, c));
                     HELD[self.class as usize].fetch_add(self.chunk, Ordering::Relaxed);
                 }
-                None => {
-                    if c > first {
-                        release(&mut r, self.id, first, c - 1);
-                    }
-                    REFUSED[self.class as usize].fetch_add(1, Ordering::Relaxed);
-                    static SAID: std::sync::Once = std::sync::Once::new();
-                    SAID.call_once(|| {
-                        tracing::warn!(
-                            bytes = self.chunk,
-                            "no heap memory for a chunk of a reserved buffer: what would use it is refused (said once, \
-                             counted)"
-                        );
-                    });
-                    return None;
-                }
+            }
+            if !to_map.is_empty() {
+                URGENT.store(true, Ordering::Release);
             }
         }
-        if !r.to_map.is_empty() {
-            URGENT.store(true, Ordering::Release);
-        }
+        drop(unused);
         Some(Span { sparse: self.clone(), first, last })
     }
 }
@@ -434,24 +515,41 @@ impl Drop for Sparse {
     /// NULL at the next [`send`], and the buffer goes then. (No span of it is left: each holds
     /// it.)
     fn drop(&mut self) {
+        let mut dropped_tiles: Vec<crate::heaps::Tiles> = Vec::new();
         let ended = {
             let mut r = registry();
-            let Some(entry) = r.buffers.get_mut(&self.id) else { return };
-            let before = entry.chunks.len() as u64;
-            entry.chunks.retain(|_, k| k.mapped);
-            let freed = before - entry.chunks.len() as u64;
-            HELD[self.class as usize].fetch_sub(freed * self.chunk, Ordering::Relaxed);
+            let Registry { buffers, to_map, dead, .. } = &mut *r;
+            let Some(entry) = buffers.get_mut(&self.id) else { return };
+            let mut unmapped: smallvec::SmallVec<[u32; 16]> = smallvec::SmallVec::new();
+            for (&c, k) in &entry.chunks {
+                if !k.mapped {
+                    unmapped.push(c);
+                }
+            }
+            for c in unmapped {
+                if let Some(removed) = entry.chunks.remove(&c) {
+                    to_map.remove(&(self.id, c));
+                    dropped_tiles.push(removed.tiles);
+                }
+            }
+            let freed = dropped_tiles.len() as u64;
+            if freed != 0 {
+                HELD[self.class as usize].fetch_sub(freed * self.chunk, Ordering::Relaxed);
+            }
             if entry.chunks.is_empty() {
                 RESERVED[self.class as usize].fetch_sub(self.width, Ordering::Relaxed);
                 BUFFERS[self.class as usize].fetch_sub(1, Ordering::Relaxed);
-                r.buffers.remove(&self.id).map(|e| e.resource)
+                buffers.remove(&self.id).map(|e| e.resource)
             } else {
                 entry.dead = true;
-                r.dead.push(self.id);
+                dead.push(self.id);
                 URGENT.store(true, Ordering::Release);
                 None
             }
         };
+        // Drop unmapped tiles outside SPARSE so `heaps::put_back` / WDDM Release
+        // never stalls `Host::submit` (`sparse::send`).
+        drop(dropped_tiles);
         // (a submission running now may have used it)
         if let Some(resource) = ended {
             crate::host::retire(resource);
@@ -468,17 +566,28 @@ impl Span {
 
 impl Drop for Span {
     fn drop(&mut self) {
-        release(&mut registry(), self.sparse.id, self.first, self.last);
+        let mut dropped: smallvec::SmallVec<[crate::heaps::Tiles; 8]> = smallvec::SmallVec::new();
+        {
+            let mut r = registry();
+            release(&mut r, self.sparse.id, self.first, self.last, &mut dropped);
+        }
+        drop(dropped);
     }
 }
 
 /// Chunks `first` to `last` of buffer `id` count a user less (under [`SPARSE`]'s lock). One
-/// left with none gives its piece back if it is not mapped (nothing on a queue maps it), else
-/// stands idle from now.
-fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
+/// left with none collects its piece into `dropped` if it is not mapped (dropped outside
+/// [`SPARSE`]), else stands idle from now.
+fn release(
+    r: &mut Registry,
+    id: u64,
+    first: u32,
+    last: u32,
+    dropped: &mut smallvec::SmallVec<[crate::heaps::Tiles; 8]>,
+) {
     let Registry { buffers, to_map, idle, .. } = r;
     let Some(entry) = buffers.get_mut(&id) else { return };
-    let now = crate::host::now_us();
+    let mut now: Option<u64> = None;
     for c in first..=last {
         let Some(k) = entry.chunks.get_mut(&c) else { continue };
         k.users = k.users.saturating_sub(1);
@@ -486,23 +595,24 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
             continue;
         }
         if k.mapped {
-            k.idle_at = Some(now);
-            idle.push_back((now, id, c));
+            let t = *now.get_or_insert_with(crate::host::now_us);
+            k.idle_at = Some(t);
+            idle.push_back((t, id, c));
             if idle.len() == 1 {
-                NEXT_IDLE_US.store(now, Ordering::Release);
+                NEXT_IDLE_US.store(t, Ordering::Release);
             }
-        } else {
-            entry.chunks.remove(&c);
+        } else if let Some(removed) = entry.chunks.remove(&c) {
             to_map.remove(&(id, c));
             HELD[entry.class as usize].fetch_sub(entry.chunk, Ordering::Relaxed);
+            dropped.push(removed.tiles);
         }
     }
 }
 
-/// A mapping to send: tiles of `resource` from `tile`, `tiles` of them, to a heap's tiles from
-/// the second of `heap`, or to NULL.
+/// A mapping to send: tiles of `resources[res_idx]` from `tile`, `tiles` of them,
+/// to a heap's tiles from the second of `heap`, or to NULL.
 struct Op {
-    resource: ID3D12Resource,
+    res_idx: usize,
     tile: u32,
     tiles: u32,
     heap: Option<(ID3D12Heap, u32)>,
@@ -526,15 +636,32 @@ pub(crate) fn send(host: &crate::host::Host) {
         return;
     }
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
+    let mut resources: Vec<ID3D12Resource> = Vec::new();
     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
     let mut geometry = false;
     let mut idle_geometry = false;
     let mut back: Vec<crate::heaps::Tiles> = Vec::new();
     let mut ended: Vec<ID3D12Resource> = Vec::new();
+    let (mut mapped_inc, mut mapped_dec) = ([0u64; CLASSES], [0u64; CLASSES]);
+    let (mut maps_inc, mut unmaps_inc) = ([0u64; CLASSES], [0u64; CLASSES]);
+    let mut held_dec = [0u64; CLASSES];
+    let mut reserved_dec = [0u64; CLASSES];
+    let mut buffers_dec = [0u64; CLASSES];
     let defer_rt = rt_defer_unmap();
     {
         let mut r = registry();
         let Registry { buffers, to_map, idle, dead, .. } = &mut *r;
+        // Deduplicate COM `AddRef`/`Release` per buffer across multi-chunk batches.
+        let mut res_slots: Vec<(u64, usize)> = Vec::new();
+        let mut slot_of = |id: u64, res: &ID3D12Resource| -> usize {
+            if let Some(&(_, idx)) = res_slots.iter().find(|&&(k, _)| k == id) {
+                return idx;
+            }
+            let idx = resources.len();
+            resources.push(res.clone());
+            res_slots.push((id, idx));
+            idx
+        };
         for (id, c) in std::mem::take(to_map) {
             let Some(e) = buffers.get_mut(&id) else { continue };
             let Some(k) = e.chunks.get_mut(&c) else { continue };
@@ -544,14 +671,16 @@ pub(crate) fn send(host: &crate::host::Host) {
             k.mapped = true;
             geometry |= e.class == Class::Geometry;
             let tiles = (e.chunk / TILE) as u32;
+            let res_idx = slot_of(id, &e.resource);
             maps.push(Op {
-                resource: e.resource.clone(),
+                res_idx,
                 tile: c * tiles,
                 tiles,
                 heap: Some((k.tiles.heap().clone(), (k.tiles.at() / TILE) as u32)),
             });
-            MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
-            MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
+            let class = e.class as usize;
+            mapped_inc[class] += 1;
+            maps_inc[class] += 1;
         }
         let mut deferred_idle = Vec::new();
         while let Some(&(at, id, c)) = idle.front() {
@@ -571,12 +700,13 @@ pub(crate) fn send(host: &crate::host::Host) {
             let Some(k) = e.chunks.remove(&c) else { continue };
             idle_geometry |= e.class == Class::Geometry;
             let tiles = (e.chunk / TILE) as u32;
-            unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
+            let res_idx = slot_of(id, &e.resource);
+            unmaps.push(Op { res_idx, tile: c * tiles, tiles, heap: None });
             back.push(k.tiles);
             let class = e.class as usize;
-            MAPPED[class].fetch_sub(1, Ordering::Relaxed);
-            UNMAPS[class].fetch_add(1, Ordering::Relaxed);
-            HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
+            mapped_dec[class] += 1;
+            unmaps_inc[class] += 1;
+            held_dec[class] += e.chunk;
         }
         for item in deferred_idle.into_iter().rev() {
             idle.push_front(item);
@@ -584,25 +714,51 @@ pub(crate) fn send(host: &crate::host::Host) {
         for id in std::mem::take(dead) {
             let Some(e) = buffers.remove(&id) else { continue };
             let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
-            for (c, k) in e.chunks {
-                unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
-                back.push(k.tiles);
-                MAPPED[class].fetch_sub(1, Ordering::Relaxed);
-                UNMAPS[class].fetch_add(1, Ordering::Relaxed);
-                HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
+            let n_chunks = e.chunks.len() as u64;
+            if n_chunks != 0 {
+                let res_idx = slot_of(id, &e.resource);
+                for (c, k) in e.chunks {
+                    unmaps.push(Op { res_idx, tile: c * tiles, tiles, heap: None });
+                    back.push(k.tiles);
+                }
+                mapped_dec[class] += n_chunks;
+                unmaps_inc[class] += n_chunks;
+                held_dec[class] += n_chunks * e.chunk;
             }
-            RESERVED[class].fetch_sub(e.width, Ordering::Relaxed);
-            BUFFERS[class].fetch_sub(1, Ordering::Relaxed);
+            reserved_dec[class] += e.width;
+            buffers_dec[class] += 1;
             ended.push(e.resource);
         }
         URGENT.store(!to_map.is_empty() || !dead.is_empty(), Ordering::Release);
         NEXT_IDLE_US.store(idle.front().map_or(u64::MAX, |&(at, _, _)| at), Ordering::Release);
+        for c in 0..CLASSES {
+            if mapped_inc[c] > mapped_dec[c] {
+                MAPPED[c].fetch_add(mapped_inc[c] - mapped_dec[c], Ordering::Relaxed);
+            } else if mapped_dec[c] > mapped_inc[c] {
+                MAPPED[c].fetch_sub(mapped_dec[c] - mapped_inc[c], Ordering::Relaxed);
+            }
+            if maps_inc[c] != 0 {
+                MAPS[c].fetch_add(maps_inc[c], Ordering::Relaxed);
+            }
+            if unmaps_inc[c] != 0 {
+                UNMAPS[c].fetch_add(unmaps_inc[c], Ordering::Relaxed);
+            }
+            if held_dec[c] != 0 {
+                HELD[c].fetch_sub(held_dec[c], Ordering::Relaxed);
+            }
+            if reserved_dec[c] != 0 {
+                RESERVED[c].fetch_sub(reserved_dec[c], Ordering::Relaxed);
+            }
+            if buffers_dec[c] != 0 {
+                BUFFERS[c].fetch_sub(buffers_dec[c], Ordering::Relaxed);
+            }
+        }
     }
     if !unmaps.is_empty() {
-        host.tiles_send(true, |queue| update(queue, &mut unmaps));
+        host.tiles_send(true, |queue| update(queue, &resources, &mut unmaps));
     }
     if !maps.is_empty() {
-        host.tiles_send(false, |queue| update(queue, &mut maps));
+        host.tiles_send(false, |queue| update(queue, &resources, &mut maps));
     }
     if geometry || (idle_geometry && host.tiles_after_copies()) {
         host.geometry_tiles_sent();
@@ -622,8 +778,8 @@ struct TileRun {
 }
 
 /// Coalesces adjacent contiguous tile runs sorted by `tile` within one `(resource, heap)` group.
-fn coalesce_runs(sorted: impl IntoIterator<Item = TileRun>) -> Vec<TileRun> {
-    let mut out: Vec<TileRun> = Vec::new();
+fn coalesce_runs_into(sorted: impl IntoIterator<Item = TileRun>, out: &mut Vec<TileRun>) {
+    out.clear();
     for run in sorted {
         if let Some(prev) = out.last_mut()
             && prev.tile.checked_add(prev.tiles) == Some(run.tile)
@@ -641,46 +797,82 @@ fn coalesce_runs(sorted: impl IntoIterator<Item = TileRun>) -> Vec<TileRun> {
         }
         out.push(run);
     }
+}
+
+#[cfg(test)]
+fn coalesce_runs(sorted: impl IntoIterator<Item = TileRun>) -> Vec<TileRun> {
+    let mut out = Vec::new();
+    coalesce_runs_into(sorted, &mut out);
     out
 }
 
 /// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer),
-/// with contiguous tile runs coalesced into fewer regions/ranges.
-fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
-    let group_key = |o: &Op| (o.resource.as_raw() as usize, o.heap.as_ref().map_or(0, |h| h.0.as_raw() as usize));
-    ops.sort_by_key(|o| (group_key(o), o.tile));
-    for group in ops.chunk_by(|a, b| group_key(a) == group_key(b)) {
-        let runs = coalesce_runs(group.iter().map(|o| TileRun {
-            tile: o.tile,
-            tiles: o.tiles,
-            heap_tile: o.heap.as_ref().map(|h| h.1),
-        }));
-        let coords: Vec<D3D12_TILED_RESOURCE_COORDINATE> =
-            runs.iter().map(|r| D3D12_TILED_RESOURCE_COORDINATE { X: r.tile, Y: 0, Z: 0, Subresource: 0 }).collect();
-        let sizes: Vec<D3D12_TILE_REGION_SIZE> =
-            runs.iter().map(|r| D3D12_TILE_REGION_SIZE { NumTiles: r.tiles, UseBox: false.into(), ..Default::default() }).collect();
-        let flag = if group[0].heap.is_some() { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL };
-        let flags: Vec<D3D12_TILE_RANGE_FLAGS> = vec![flag; runs.len()];
-        let offsets: Vec<u32> = runs.iter().map(|r| r.heap_tile.unwrap_or(0)).collect();
-        let counts: Vec<u32> = runs.iter().map(|r| r.tiles).collect();
-        let n = runs.len() as u32;
-        // SAFETY: our queue, a live reserved buffer and heap; arrays of `n` each; the regions lie
-        // in the buffer and the heap ranges in the heap (pieces of it).
-        unsafe {
-            queue.UpdateTileMappings(
-                &group[0].resource,
-                n,
-                Some(coords.as_ptr()),
-                Some(sizes.as_ptr()),
-                group[0].heap.as_ref().map(|h| &h.0),
-                n,
-                Some(flags.as_ptr()),
-                Some(offsets.as_ptr()),
-                Some(counts.as_ptr()),
-                D3D12_TILE_MAPPING_FLAG_NONE,
-            );
-        }
+/// with contiguous tile runs coalesced into fewer regions/ranges using reused TLS scratch.
+fn update(queue: &ID3D12CommandQueue, resources: &[ID3D12Resource], ops: &mut [Op]) {
+    #[derive(Default)]
+    struct UpdateScratch {
+        runs: Vec<TileRun>,
+        coords: Vec<D3D12_TILED_RESOURCE_COORDINATE>,
+        sizes: Vec<D3D12_TILE_REGION_SIZE>,
+        flags: Vec<D3D12_TILE_RANGE_FLAGS>,
+        offsets: Vec<u32>,
+        counts: Vec<u32>,
     }
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<UpdateScratch> = std::cell::RefCell::new(UpdateScratch::default());
+    }
+
+    let group_key = |o: &Op| (o.res_idx, o.heap.as_ref().map_or(0, |h| h.0.as_raw() as usize));
+    ops.sort_unstable_by_key(|o| (group_key(o), o.tile));
+    SCRATCH.with(|cell| {
+        let s = &mut *cell.borrow_mut();
+        for group in ops.chunk_by(|a, b| group_key(a) == group_key(b)) {
+            coalesce_runs_into(
+                group.iter().map(|o| TileRun {
+                    tile: o.tile,
+                    tiles: o.tiles,
+                    heap_tile: o.heap.as_ref().map(|h| h.1),
+                }),
+                &mut s.runs,
+            );
+            let len = s.runs.len();
+            s.coords.clear();
+            s.sizes.clear();
+            s.offsets.clear();
+            s.counts.clear();
+            s.coords.reserve(len);
+            s.sizes.reserve(len);
+            s.offsets.reserve(len);
+            s.counts.reserve(len);
+            for r in &s.runs {
+                s.coords.push(D3D12_TILED_RESOURCE_COORDINATE { X: r.tile, Y: 0, Z: 0, Subresource: 0 });
+                s.sizes.push(D3D12_TILE_REGION_SIZE { NumTiles: r.tiles, UseBox: false.into(), ..Default::default() });
+                s.offsets.push(r.heap_tile.unwrap_or(0));
+                s.counts.push(r.tiles);
+            }
+            let flag = if group[0].heap.is_some() { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL };
+            s.flags.clear();
+            s.flags.resize(len, flag);
+            let n = len as u32;
+            // SAFETY: our queue, a live reserved buffer and heap; all scratch slices contain `n`
+            // initialized entries for this group; the regions lie in the buffer and the heap
+            // ranges in the heap (pieces of it).
+            unsafe {
+                queue.UpdateTileMappings(
+                    &resources[group[0].res_idx],
+                    n,
+                    Some(s.coords.as_ptr()),
+                    Some(s.sizes.as_ptr()),
+                    group[0].heap.as_ref().map(|h| &h.0),
+                    n,
+                    Some(s.flags.as_ptr()),
+                    Some(s.offsets.as_ptr()),
+                    Some(s.counts.as_ptr()),
+                    D3D12_TILE_MAPPING_FLAG_NONE,
+                );
+            }
+        }
+    });
 }
 
 /// A class's counts for the ray-tracing report.

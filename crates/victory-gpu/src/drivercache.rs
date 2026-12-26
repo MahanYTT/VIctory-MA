@@ -84,17 +84,26 @@ struct BurstTimer {
 
 impl BurstTimer {
     const DEBOUNCE: Duration = Duration::from_millis(150);
+    /// When physical RAM is healthy, wait for an emote/VFX shader-compile
+    /// burst to finish before running `VirtualUnlock` so trimming never
+    /// evicts hot DXCache pages mid-burst.
+    const HEALTHY_DEBOUNCE: Duration = Duration::from_millis(2500);
     const COOLDOWN: Duration = Duration::from_secs(5);
 
-    fn delay(&mut self, now: Instant, pending: bool) -> Option<Duration> {
+    fn delay_with(&mut self, now: Instant, pending: bool, debounce: Duration) -> Option<Duration> {
         if !pending {
             return None;
         }
         let due = *self.due.get_or_insert_with(|| {
-            let first = now + Self::DEBOUNCE;
+            let first = now + debounce;
             self.allowed.map_or(first, |allowed| allowed.max(first))
         });
         Some(due.saturating_duration_since(now))
+    }
+
+    #[cfg(test)]
+    fn delay(&mut self, now: Instant, pending: bool) -> Option<Duration> {
+        self.delay_with(now, pending, Self::DEBOUNCE)
     }
 
     fn completed(&mut self, now: Instant) {
@@ -110,7 +119,13 @@ impl BurstTimer {
             if until.is_some_and(|end| now >= end) {
                 return;
             }
-            let delay = self.delay(now, PENDING.load(Ordering::Acquire));
+            let pending = PENDING.load(Ordering::Acquire);
+            let debounce = if pending && under_physical_ram_pressure() {
+                Self::DEBOUNCE
+            } else {
+                Self::HEALTHY_DEBOUNCE
+            };
+            let delay = self.delay_with(now, pending, debounce);
             if delay == Some(Duration::ZERO) {
                 PENDING.store(false, Ordering::Relaxed);
                 inspect();
@@ -124,6 +139,13 @@ impl BurstTimer {
             }
         }
     }
+}
+
+fn under_physical_ram_pressure() -> bool {
+    physical_pressure(
+        crate::pipeline::avail_memory_headroom(),
+        crate::pipeline::drawn_preload_floor(),
+    ) || crate::pipeline::compile_budget(usize::MAX).1 == Some(crate::pipeline::MemoryLimit::Ram)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -372,6 +394,8 @@ fn probe() -> &'static str {
 
 pub(crate) fn warm_at_startup() {
     let started = Instant::now();
+    let schedule = Schedule::parse(std::env::var("VICTORY_DRIVER_CACHE_TRIM").ok().as_deref());
+    let allow_trim = schedule.is_some_and(|s| s != Schedule::Report) && under_physical_ram_pressure();
     let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
     let mut views = find();
     let forced = needs_probe(&views);
@@ -384,12 +408,20 @@ pub(crate) fn warm_at_startup() {
     }
     done.retain(|view| views.contains(view));
     let fresh: Vec<_> = views.iter().filter(|v| !done.contains(v)).collect();
-    let skipped = trim_views(&mut done, &fresh, false, take_out);
-    let mapped = !needs_probe(&done);
+    let (skipped, mapped) = if allow_trim {
+        let skipped = trim_views(&mut done, &fresh, false, take_out);
+        (skipped, !needs_probe(&done))
+    } else {
+        // Healthy physical RAM (or trim disabled/report-only): keep hot driver
+        // shader cache pages resident instead of stalling startup with
+        // VirtualUnlock, while leaving `done` empty so future RAM pressure
+        // still trims these views.
+        (0, !needs_probe(&views))
+    };
     WARM_MAPPED.store(mapped, Ordering::Relaxed);
     tracing::info!(
         forced, status, views = views.len(), mapped_mb = last_mapped_mb(), warm_mapped = mapped,
-        skipped, elapsed_ms = started.elapsed().as_millis(),
+        trimmed = allow_trim, skipped, elapsed_ms = started.elapsed().as_millis(),
         "driver shader cache: startup warm-map"
     );
 }
@@ -410,7 +442,22 @@ fn run(schedule: Schedule, mut adaptive: bool) {
     let step = Duration::from_millis(if trial { 500 } else { 1000 });
     let inspect = |look: Option<u32>, early: bool| {
         let t0 = Instant::now();
-        let retrim = take_retrim(look);
+        // Gate gameplay retrims on genuine physical RAM pressure so machines
+        // with ample free RAM never evict hot NVIDIA DXCache pages mid-gameplay.
+        let pressure = under_physical_ram_pressure();
+        let retrim = take_retrim(look) && pressure;
+        // Check skip_gameplay_trim *before* locking DONE and walking the entire
+        // virtual address space in `find()` (which sleeps 1 ms per 128 regions
+        // and contends on Windows VAD locks after every gameplay PSO burst).
+        let skip_gameplay_trim = trim
+            && look.is_none()
+            && !retrim
+            && !early
+            && WARM_MAPPED.load(Ordering::Relaxed)
+            && !pressure;
+        if skip_gameplay_trim {
+            return;
+        }
         let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
         let views = find();
         done.retain(|view| views.contains(view));
@@ -433,7 +480,11 @@ fn run(schedule: Schedule, mut adaptive: bool) {
             0
         };
         let earlier = done.len();
-        let mut skipped = if trim { trim_views(&mut done, &fresh, retrim, take_out) } else { 0 };
+        let mut skipped = if trim {
+            trim_views(&mut done, &fresh, retrim, take_out)
+        } else {
+            0
+        };
         // A fresh cache may first reach full size after the startup probe.
         // Only a successfully trimmed view in DONE can open the claim gate.
         if !needs_probe(&done) {

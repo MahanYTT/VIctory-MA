@@ -67,15 +67,15 @@ const DEFAULT_ZLIB_CAP_MB: u64 = 8192;
 // Allow for allocation rounding on both the data and index files.
 const DISK_MARGIN: u64 = 4 << 20;
 /// Payloads up to this size are merged with their record header into one write.
-const WRITE_MERGE_MAX: usize = 64 << 10;
+const WRITE_MERGE_MAX: usize = 256 << 10;
 /// Group adjacent records in writer scratch.
 /// A single record header and its merged payload can exceed this.
-const WRITE_GROUP_BYTES: usize = 256 << 10;
+const WRITE_GROUP_BYTES: usize = 1 << 20;
 /// Maximum entries and payload bytes coalesced into one index write.
 const WRITE_BATCH_MAX: usize = 32;
 const WRITE_BATCH_BYTES: usize = 16 << 20;
-/// Records read per chunk when loading `index.bin` at startup (~64 KiB).
-const INDEX_CHUNK_RECORDS: usize = (64 << 10) / INDEX_RECORD;
+/// Records read per chunk when loading `index.bin` at startup (~4 MiB).
+const INDEX_CHUNK_RECORDS: usize = (4 << 20) / INDEX_RECORD;
 
 const FILE_SHARE_READ: u32 = 1;
 const FILE_SHARE_WRITE: u32 = 2;
@@ -386,8 +386,10 @@ fn write_all_at(file: &std::fs::File, mut bytes: &[u8], mut at: u64) -> std::io:
 fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
     let open = |name: &str| {
         const ERROR_SHARING_VIOLATION: i32 = 32;
+        const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
         const MAX_RETRIES: u32 = 25;
         let path = dir.join(name);
+        let flags = if name == "index.bin" { FILE_FLAG_SEQUENTIAL_SCAN } else { 0 };
         let mut attempt = 0u32;
         loop {
             match OpenOptions::new()
@@ -397,6 +399,7 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
                 .truncate(false)
                 // A second process does not write the same store.
                 .share_mode(FILE_SHARE_READ)
+                .custom_flags(flags)
                 .open(&path)
             {
                 Ok(file) => return Ok(file),
@@ -611,7 +614,7 @@ fn append_batch_with(
     let mut stored_bytes = 0u64;
 
     for entry in pending {
-        let bytes = &entry.bytes.data;
+        let bytes = entry.bytes.as_slice();
         let (Ok(path_len), Ok(len)) = (u32::try_from(entry.path.len()), u32::try_from(bytes.len())) else {
             oversized += 1;
             continue;
@@ -687,7 +690,7 @@ fn append_batch_with(
     }
 
     flush_data(write_buf, next_data_end)?;
-    if write_buf.capacity() > RETAIN_CAP {
+    if write_buf.capacity() > RETAIN_CAP.max(WRITE_GROUP_BYTES) {
         *write_buf = Vec::new();
     }
     if over_cap > 0 {
@@ -730,7 +733,7 @@ fn take_batch(queue: &mut VecDeque<Entry>, batch: &mut Vec<Entry>) {
     let mut bytes = 0;
     let mut count = 0;
     for entry in queue.iter().take(WRITE_BATCH_MAX) {
-        let next = bytes + entry.bytes.data.len();
+        let next = bytes + entry.bytes.len;
         if count != 0 && next > WRITE_BATCH_BYTES {
             break;
         }
@@ -895,11 +898,13 @@ impl Reader {
     }
 
     fn file_for(&mut self, path: &Path) -> Option<&std::fs::File> {
+        const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
         let matches = self.open.as_ref().is_some_and(|(p, _)| p == path);
         if !matches {
             self.open = OpenOptions::new()
                 .read(true)
                 .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_RANDOM_ACCESS)
                 .open(path)
                 .ok()
                 .map(|file| (path.to_path_buf(), file));
@@ -932,19 +937,58 @@ enum Unread {
     Bad,
 }
 
+#[derive(Debug)]
+enum KeptBytes {
+    Owned(Vec<u8>),
+    Shared(std::sync::Arc<Vec<u8>>),
+}
+
+impl std::ops::Deref for KeptBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            KeptBytes::Owned(v) => v,
+            KeptBytes::Shared(v) => v,
+        }
+    }
+}
+
+impl PartialEq<Vec<u8>> for KeptBytes {
+    fn eq(&self, other: &Vec<u8>) -> bool {
+        &**self == other.as_slice()
+    }
+}
+
+impl PartialEq<KeptBytes> for &[u8] {
+    fn eq(&self, other: &KeptBytes) -> bool {
+        *self == &**other
+    }
+}
+
 /// Decoded bytes held for the writer; their room in its queue is given
 /// back when they are dropped.
 pub(crate) struct Kept {
-    data: Vec<u8>,
+    data: KeptBytes,
+    len: usize,
     store: &'static Store,
+}
+
+impl Kept {
+    fn as_slice(&self) -> &[u8] {
+        match &self.data {
+            KeptBytes::Owned(v) => v,
+            KeptBytes::Shared(v) => v,
+        }
+    }
 }
 
 impl Drop for Kept {
     fn drop(&mut self) {
-        let n = self.data.len() as u64;
+        let n = self.len as u64;
         // Return the reservation only after freeing the payload. Another
         // producer may claim the entire allowance immediately.
-        drop(std::mem::take(&mut self.data));
+        self.data = KeptBytes::Owned(Vec::new());
         self.store.pending.fetch_sub(n, Relaxed);
     }
 }
@@ -972,7 +1016,23 @@ impl Store {
             return None;
         }
         data.extend_from_slice(bytes);
-        Some(Kept { data, store: self })
+        Some(Kept { data: KeptBytes::Owned(data), len: bytes.len(), store: self })
+    }
+
+    fn keep_arc(&'static self, bytes: std::sync::Arc<Vec<u8>>) -> Option<Kept> {
+        if !self.writing.load(Acquire) {
+            return None;
+        }
+        let len = bytes.len();
+        let n = len as u64;
+        let reserved = self.pending.fetch_update(Relaxed, Relaxed, |used| {
+            used.checked_add(n).filter(|&total| total <= QUEUE_BYTES)
+        });
+        if reserved.is_err() {
+            self.dropped.fetch_add(1, Relaxed);
+            return None;
+        }
+        Some(Kept { data: KeptBytes::Shared(bytes), len, store: self })
     }
 }
 
@@ -1048,6 +1108,21 @@ impl Wanted<'_> {
             return None;
         }
         store.keep(bytes)
+    }
+
+    /// Zero-copy handoff of an already-allocated `Arc<Vec<u8>>` for the writer.
+    pub(crate) fn keep_arc(&self, bytes: std::sync::Arc<Vec<u8>>) -> Option<Kept> {
+        let store = current_store()?;
+        let remaining = if self.key.plain_zlib() {
+            store.zlib_cap.saturating_sub(store.zlib_bytes.load(Relaxed))
+        } else {
+            store.bcpack_cap.saturating_sub(store.bcpack_bytes.load(Relaxed))
+        };
+        if (RECORD_HEAD + self.file.path.len() + bytes.len()) as u64 > remaining {
+            store.over_cap.fetch_add(1, Relaxed);
+            return None;
+        }
+        store.keep_arc(bytes)
     }
 
     /// Hands a request's decoded bytes (its decode and destination done) to
@@ -1921,12 +1996,12 @@ mod tests {
         let mut files = load(&store, &dir.0).unwrap();
         let file = fake_file("limit.rpf");
         let head = RECORD_HEAD + file.path.len();
-        let long = fake_file(&"a".repeat(256 << 10));
+        let long = fake_file(&"a".repeat(WRITE_GROUP_BYTES));
         let mut batch: Vec<_> = (0..4)
-            .map(|i| make_entry(&file, i, &vec![1; (64 << 10) - head]))
+            .map(|i| make_entry(&file, i, &vec![1; WRITE_MERGE_MAX - head]))
             .collect();
-        batch.push(make_entry(&file, 4, &vec![2; 64 << 10]));
-        batch.push(make_entry(&file, 5, &vec![3; (64 << 10) + 1]));
+        batch.push(make_entry(&file, 4, &vec![2; WRITE_MERGE_MAX]));
+        batch.push(make_entry(&file, 5, &vec![3; WRITE_MERGE_MAX + 1]));
         batch.push(make_entry(&long, 6, &[4]));
         batch.push(make_entry(&file, 7, &[5]));
         let writes = RefCell::new(Vec::new());
@@ -1940,7 +2015,13 @@ mod tests {
         ).unwrap();
         let mut offset = HEADER;
         let mut expected = Vec::new();
-        for len in [256 << 10, 2 * head + (64 << 10), (64 << 10) + 1, RECORD_HEAD + long.path.len() + 1, head + 1] {
+        for len in [
+            WRITE_GROUP_BYTES,
+            2 * head + WRITE_MERGE_MAX,
+            WRITE_MERGE_MAX + 1,
+            RECORD_HEAD + long.path.len() + 1,
+            head + 1,
+        ] {
             expected.push((offset, len));
             offset += len as u64;
         }
@@ -1960,7 +2041,14 @@ mod tests {
     #[test]
     fn partial_data_and_torn_index_writes_publish_nothing_and_reopen_only_complete_records() {
         let file = fake_file("failure.rpf");
-        let batch: Vec<_> = [65536, 65536, 65536, 65536, 65537, 7]
+        let batch: Vec<_> = [
+            WRITE_MERGE_MAX,
+            WRITE_MERGE_MAX,
+            WRITE_MERGE_MAX,
+            WRITE_MERGE_MAX,
+            WRITE_MERGE_MAX + 1,
+            7,
+        ]
             .into_iter()
             .enumerate()
             .map(|(i, len)| {

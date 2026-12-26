@@ -205,13 +205,18 @@ type TextureWrites = smallvec::SmallVec<[usize; 32]>;
 /// to the card is counted among the writes: copies that meet the flights'
 /// writes, and the bytes other copies' flights write under a refresh (a
 /// refresh followed by card copies closes them as that copy's writes).
-fn summary(
+fn summary_into(
+    s: &mut Summary,
     hosts: &[crate::list::Borrowed],
     line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>,
     textures: &mut TextureWrites,
-) -> Summary {
+) {
     use super::Step;
-    let mut s = Summary::default();
+    s.weight = 0;
+    s.run = false;
+    s.reads.clear();
+    s.writes.clear();
+    s.title_writes.clear();
     for h in hosts {
         let d = h.deferred();
         // HostList::wrote would lock again and clone every host texture.
@@ -264,7 +269,17 @@ fn summary(
             }
         }
     }
-    s
+}
+
+#[cfg(feature = "diagnostics")]
+fn clone_summary(s: &Summary) -> Summary {
+    Summary {
+        weight: s.weight,
+        run: s.run,
+        reads: s.reads.clone(),
+        writes: s.writes.clone(),
+        title_writes: s.title_writes.clone(),
+    }
 }
 
 /// The prefix's writes and reads, joined, for the checks of what follows.
@@ -346,6 +361,9 @@ struct PlanScratch {
     seen: super::FastSet<This>,
     written: Vec<(usize, usize)>,
     by_copy: Vec<(usize, usize, usize)>,
+    summaries: Vec<Summary>,
+    prefix: Prefix,
+    textures: TextureWrites,
 }
 
 impl PlanScratch {
@@ -354,6 +372,17 @@ impl PlanScratch {
         self.seen.reuse();
         self.written.reuse();
         self.by_copy.reuse();
+        for s in &mut self.summaries {
+            s.weight = 0;
+            s.run = false;
+            s.reads.reuse();
+            s.writes.reuse();
+            s.title_writes.reuse();
+        }
+        self.prefix.written.reuse();
+        self.prefix.by_copy.reuse();
+        self.prefix.read.reuse();
+        self.textures.clear();
     }
 }
 
@@ -404,7 +433,7 @@ fn plan_with(lists: &[This], threshold: u64) -> Plan {
 }
 
 fn plan_in(lists: &[This], threshold: u64, scratch: &mut PlanScratch) -> Plan {
-    let PlanScratch { seen, written, by_copy } = scratch;
+    let PlanScratch { seen, written, by_copy, summaries, prefix, textures } = scratch;
     if lists.iter().copied().filter(|list| !list.is_null()).any(|list| !seen.insert(list)) {
         add(CUT_TWICE, 1);
         return Plan {
@@ -414,47 +443,53 @@ fn plan_in(lists: &[This], threshold: u64, scratch: &mut PlanScratch) -> Plan {
             summaries: Vec::new(),
         };
     }
-    let hosts: Vec<_> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
-    let counts: Vec<usize> = hosts.iter().map(|parts| parts.len()).collect();
+    if summaries.len() < lists.len() {
+        summaries.resize_with(lists.len(), Summary::default);
+    }
+    let mut counts = Vec::with_capacity(lists.len());
     {
         let line = super::line();
         written.extend_from_slice(&line.written);
         by_copy.extend_from_slice(&line.by_copy);
     }
-    let mut textures = TextureWrites::new();
-    let sums: Vec<Summary> = lists.iter().zip(hosts).map(|(&list, hosts)| {
-        let mut summary = summary(&hosts, Some((written, by_copy)), &mut textures);
+    let line_slice = Some((written.as_slice(), by_copy.as_slice()));
+    for (&list, sum) in lists.iter().zip(summaries[..lists.len()].iter_mut()) {
+        let parts = crate::list::host_lists_of(list);
+        counts.push(parts.len());
+        summary_into(sum, &parts, line_slice, textures);
         // Keep setup syncs in the first group because they order the whole
         // submission behind earlier work on the other queue.
-        summary.run |= crate::list::has_setup_sync(list);
-        summary
-    }).collect();
+        sum.run |= crate::list::has_setup_sync(list);
+    }
+    let sums = &summaries[..lists.len()];
     // Check at the last planning step under host.submitted, after releasing
     // line and every deferred lock. Never hold the registry across submit.
-    let cuts = cut_bounds_with(&sums, parts(), threshold, || {
-        crate::copyback::buffers::will_copy(&textures)
+    let cuts = cut_bounds_in(sums, parts(), threshold, prefix, || {
+        crate::copyback::buffers::will_copy(textures)
     });
     Plan {
         cuts,
         hosts: counts,
         #[cfg(feature = "diagnostics")]
-        summaries: sums,
+        summaries: sums.iter().map(clone_summary).collect(),
     }
 }
 
 #[cfg(test)]
 fn cut_bounds(sums: &[Summary], groups: usize) -> Vec<usize> {
-    match cut_bounds_with(sums, groups, 256, || false) {
+    let mut prefix = Prefix::default();
+    match cut_bounds_in(sums, groups, 256, &mut prefix, || false) {
         Cuts::Split(bounds) => bounds,
         Cuts::Fallback => vec![0, sums.len()],
         Cuts::Whole => unreachable!(),
     }
 }
 
-fn cut_bounds_with(
+fn cut_bounds_in(
     sums: &[Summary],
     groups: usize,
     threshold: u64,
+    prefix: &mut Prefix,
     will_copy: impl FnOnce() -> bool,
 ) -> Cuts {
     let n = sums.len();
@@ -469,7 +504,9 @@ fn cut_bounds_with(
     let mut bounds = Vec::with_capacity(groups + 1);
     bounds.push(0);
     let mut weight = 0u64;
-    let mut prefix = Prefix::default();
+    prefix.written.clear();
+    prefix.by_copy.clear();
+    prefix.read.clear();
     let mut covered = 0;
     let mut tries = 0;
     for j in 1..n {
@@ -514,6 +551,16 @@ fn cut_bounds_with(
     Cuts::Split(bounds)
 }
 
+#[cfg(test)]
+fn cut_bounds_with(
+    sums: &[Summary],
+    groups: usize,
+    threshold: u64,
+    will_copy: impl FnOnce() -> bool,
+) -> Cuts {
+    cut_bounds_in(sums, groups, threshold, &mut Prefix::default(), will_copy)
+}
+
 /// The call this thread is sending, for the hooks in `Host::submit`.
 struct Call {
     mode: u8,
@@ -531,17 +578,21 @@ struct Call {
     sends: Vec<Instant>,
     /// The submission under way: its start, and each run's preparation's end.
     begun: Option<Instant>,
+    first_prepared: Option<Instant>,
+    last_prepared: Option<Instant>,
     prepared: Vec<Instant>,
 }
 
 thread_local! {
     static CALL: RefCell<Option<Call>> = const { RefCell::new(None) };
+    static IN_CALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Clears this thread's call when the send is over, however it ends.
 struct Clear;
 impl Drop for Clear {
     fn drop(&mut self) {
+        IN_CALL.set(false);
         CALL.with(|c| *c.borrow_mut() = None);
     }
 }
@@ -573,8 +624,8 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         add(SMALL, 1);
         return false;
     }
-    let planning = Instant::now();
     let mut submitted = Some(host.submitted.lock().unwrap_or_else(|e| e.into_inner()));
+    let planning = Instant::now();
     let plan = plan_with(lists, threshold);
     add(PLAN_US, planning.elapsed().as_micros() as u64);
     let bounds = match plan.cuts {
@@ -612,9 +663,12 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
                     last_sent: None,
                     sends: Vec::new(),
                     begun: None,
+                    first_prepared: None,
+                    last_prepared: None,
                     prepared: Vec::new(),
                 })
             });
+            IN_CALL.set(true);
         } else {
             add(UNMATCHED, 1);
         }
@@ -634,9 +688,12 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
             last_sent: None,
             sends: Vec::new(),
             begun: None,
+            first_prepared: None,
+            last_prepared: None,
             prepared: Vec::new(),
         })
     });
+    IN_CALL.set(true);
     for g in 0..groups {
         CALL.with(|c| {
             if let Some(call) = c.borrow_mut().as_mut() {
@@ -662,25 +719,37 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
 
 /// `Host::submit`, on entry.
 pub(super) fn begin() {
-    if mode() == OFF {
+    if !IN_CALL.get() {
         return;
     }
     CALL.with(|c| {
         if let Some(call) = c.borrow_mut().as_mut() {
             call.begun = Some(Instant::now());
-            call.prepared.clear();
+            call.first_prepared = None;
+            call.last_prepared = None;
+            if call.mode == REPORT {
+                call.prepared.clear();
+            }
         }
     });
 }
 
 /// `Host::submit`: a run's steps have run.
 pub(super) fn prepared() {
-    if mode() == OFF {
+    if !IN_CALL.get() {
         return;
     }
     CALL.with(|c| {
         if let Some(call) = c.borrow_mut().as_mut() {
-            call.prepared.push(Instant::now());
+            let now = Instant::now();
+            if call.mode == REPORT {
+                call.prepared.push(now);
+            } else {
+                if call.first_prepared.is_none() {
+                    call.first_prepared = Some(now);
+                }
+                call.last_prepared = Some(now);
+            }
         }
     });
 }
@@ -691,7 +760,7 @@ pub(super) fn prepared() {
 /// results low). Counted for the later groups of a split call: the cost the
 /// checks did not foresee.
 pub(super) fn blocked() {
-    if mode() != LIVE {
+    if !IN_CALL.get() || mode() != LIVE {
         return;
     }
     CALL.with(|c| {
@@ -705,7 +774,7 @@ pub(super) fn blocked() {
 
 /// `Host::submit`: the group was sent with its fence signalled behind it.
 pub(super) fn sent(sent: &super::Sent, runs: usize) {
-    if mode() == OFF {
+    if !IN_CALL.get() {
         return;
     }
     let super::Sent { queue, fence, .. } = sent;
@@ -714,8 +783,13 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
         let Some(call) = c.as_mut() else { return };
         let now = Instant::now();
         if let Some(begun) = call.begun.take() {
-            let outside = match (call.prepared.first(), call.prepared.last()) {
-                (Some(&first), Some(&last)) => first.duration_since(begun) + now.duration_since(last),
+            let (first, last) = if call.mode == REPORT {
+                (call.prepared.first().copied(), call.prepared.last().copied())
+            } else {
+                (call.first_prepared.take(), call.last_prepared.take())
+            };
+            let outside = match (first, last) {
+                (Some(first), Some(last)) => first.duration_since(begun) + now.duration_since(last),
                 _ => now.duration_since(begun),
             };
             add(SUBMITS, 1);

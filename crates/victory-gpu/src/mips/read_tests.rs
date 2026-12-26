@@ -51,11 +51,16 @@ fn open_volume() -> u64 {
 fn assert_half_pending(handle: u64, at: usize) {
     assert!(reads_pending(handle));
     with_mips(|m| {
-        let b = &m.buffers[&at];
+        let buffers = BUFFERS_MAP.read().unwrap();
+        let b = &buffers[&at];
         assert_eq!(b.handle, handle);
-        assert!(b.failed);
-        assert_eq!(b.covered, HALF);
-        assert_eq!(b.landed, BTreeMap::from([(HALF, 2 * HALF)]));
+        {
+            let st = b.progress.lock().unwrap();
+            assert!(st.failed);
+            assert_eq!(st.covered, HALF);
+            assert_eq!(st.landed.as_slice(), &[(HALF, 2 * HALF)]);
+        }
+        drop(buffers);
         let r = mip_record(m, handle).unwrap();
         assert_eq!(r.changes.len(), 1);
         let c = &r.changes[0];
@@ -73,7 +78,7 @@ fn cancelled_split_read_closes_only_after_both_halves_land_in_reverse_order() {
     let high = destination(at + HALF, HALF);
     issued(handle);
     let (memory, texture) = with_mips(|m| {
-        let memory = Arc::downgrade(&m.buffers[&at].memory);
+        let memory = Arc::downgrade(&BUFFERS_MAP.read().unwrap()[&at].memory);
         let change = &mip_record(m, handle).unwrap().changes[0];
         (memory, Arc::downgrade(change.hosted.as_ref().unwrap()))
     });

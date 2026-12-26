@@ -34,22 +34,28 @@
 //! one-dimensional mesh dispatches, the budget) cut legitimate work beyond them; raise them if
 //! the title needs more.
 
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::s;
 
 use crate::host::{HostList, host};
 
+// Hillis-Steele prefix sums add two values clamped to `BUDGET + 1` in u32:
+// `(BUDGET + 1) * 2` must not wrap u32, so `BUDGET + 1 <= 0x7FFF_FFFF`.
+const _: () = assert!(BUDGET < 0x7FFF_FFFF);
+
 // Build once when compiling the clamp. The shader writes exactly the records
 // draw.rs executes, with the same group bases and scratch stride.
 fn clamp_source(parts: u32) -> String {
+    let diag = u32::from(cfg!(any(feature = "diagnostics", test)));
     format!(
         "static const uint SPLIT = {parts}u;\n\
          static const uint BUDGET = {BUDGET}u;\n\
          static const uint FINAL_GATHER = {FINAL_GATHER}u;\n\
          static const uint PART = {PART}u;\n\
-         static const uint PART_WORDS = {}u;\n{SOURCE}",
+         static const uint PART_WORDS = {}u;\n\
+         static const uint CLAMP_DIAG = {diag}u;\n{SOURCE}",
         PART_BYTES / 4
     )
 }
@@ -83,20 +89,17 @@ RWStructuredBuffer<uint> budget : register(u1);
 static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
-// Each group charges the budget once: the costs of its records go here,
-// one thread charges their sum, saturating as each record would in lane
-// order, and every thread then reads whether its own record fitted. A
-// compare and swap per record, 64 threads racing for one word, cost a
-// round for each record, and in memory the CPU maps (where the
-// budget was) every atomic crosses the bus on a card of its own.
-groupshared uint costs[64];
-groupshared uint fits[64];
-groupshared uint group_all_fit;
+// Each group computes an inclusive saturating prefix sum over its 64 lanes in
+// 6 parallel steps, lane 63 charges the group's total cost to `budget[0]` once,
+// and every lane checks its own prefix against the remaining budget in O(1).
+groupshared uint costs_a[64];
+groupshared uint costs_b[64];
+groupshared uint group_before;
 groupshared uint largest_asked;
 groupshared uint all_asked;
 groupshared uint changed_count;
 [numthreads(64, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
     uint eff_count = records;
     // Bit 3: the check of one dispatch record executed as made (one group,
     // diagnostics): budget word 7 counts a record that asks more than
@@ -148,9 +151,165 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         return;
     }
+    // Single-record uniform fast path: when `records == 1u`, only thread 0 can ever be
+    // active, so skip all three group barriers and groupshared reductions. Keep the
+    // return outside `if (id.x == 0u)` so FXC sees uniform control flow reaching the
+    // group barriers below.
+    if (records == 1u) {
+        if (id.x == 0u) {
+            bool split = (has_count & 4u) != 0;
+            uint one_count = eff_count;
+            if ((has_count & 1u) != 0) {
+                one_count = min(one_count, count_buf[count_offset / 4u]);
+            }
+            if (one_count != 0u) {
+                uint stride_words = stride / 4u;
+                uint src_at = args_offset / 4u;
+                uint rkind = kind;
+                uint cost = 0u;
+                uint asked = 0u;
+                uint2 draw_counts = uint2(0u, 0u);
+                uint3 groups = uint3(0u, 0u, 0u);
+                uint3 orig = uint3(0u, 0u, 0u);
+                uint tail2 = 0u, tail3 = 0u, tail4 = 0u;
+                if (rkind <= 1u) {
+                    uint2 want = uint2(src_args[src_at], src_args[src_at + 1u]);
+                    tail2 = src_args[src_at + 2u];
+                    tail3 = src_args[src_at + 3u];
+                    if (rkind == 1u) {
+                        tail4 = src_args[src_at + 4u];
+                    }
+                    orig = uint3(want.x, want.y, 0u);
+                    if (want.x >= MOST_DRAW) {
+                        want = uint2(0u, 0u);
+                    }
+                    uint count = want.x;
+                    uint instances = want.y;
+                    if (instances > 8u) {
+                        instances = min(instances, (1u << 26) / max(count, 1u));
+                    }
+                    cost = count * instances;
+                    draw_counts = uint2(count, instances);
+                } else if (rkind == 2u) {
+                    uint3 given = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
+                    orig = given;
+                    if ((has_count & FINAL_GATHER) != 0 && given.y == 1u && given.z == 1u) {
+                        uint was;
+                        InterlockedMax(budget[3], given.x, was);
+                        if (given.x > SPLIT * PART) {
+                            InterlockedAdd(budget[4], 1u, was);
+                        }
+                    }
+                    uint3 g = min(given, uint3(PART, PART, PART));
+                    if (split && g.y <= 1u && g.z <= 1u && given.x <= SPLIT * PART) {
+                        g.x = given.x;
+                    }
+                    if (g.z > 1u) {
+                        if (g.x * g.y > GROUPS / g.z) {
+                            g = uint3(0u, 0u, 0u);
+                        }
+                    } else if (g.z == 1u && g.x * g.y > GROUPS) {
+                        g = uint3(0u, 0u, 0u);
+                    }
+                    cost = g.x * g.y * g.z * 64u;
+                    groups = g;
+                } else {
+                    uint3 g = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
+                    orig = g;
+                    if (g.x > PART) {
+                        g = uint3(0u, 0u, 0u);
+                    }
+                    asked = g.x;
+                    g = uint3(g.x, min(g.y, 1u), min(g.z, 1u));
+                    cost = g.x * g.y * g.z * 128u;
+                    groups = g;
+                }
+                bool over = false;
+                if (cost > 0u) {
+                    over = true;
+                    uint before;
+                    InterlockedOr(budget[0], 0u, before);
+                    while (before < BUDGET) {
+                        uint next = (BUDGET - before <= cost) ? BUDGET : (before + cost);
+                        uint prev;
+                        InterlockedCompareExchange(budget[0], before, next, prev);
+                        if (prev == before) {
+                            over = (BUDGET - before < cost);
+                            break;
+                        }
+                        before = prev;
+                    }
+                }
+                if (CLAMP_DIAG != 0u) {
+                    uint was;
+                    if (rkind > 2u && asked != 0u) {
+                        InterlockedMax(budget[1], asked, was);
+                        InterlockedAdd(budget[2], min(asked, 1u << 24), was);
+                    }
+                    InterlockedAdd(budget[6], 1u, was);
+                }
+                if (rkind <= 1u) {
+                    if (over) {
+                        draw_counts = uint2(0u, 0u);
+                    }
+                    if (CLAMP_DIAG != 0u && (draw_counts.x != orig.x || draw_counts.y != orig.y)) {
+                        uint was;
+                        InterlockedAdd(budget[5], 1u, was);
+                    }
+                    dst_args[0] = draw_counts.x;
+                    dst_args[1] = draw_counts.y;
+                    dst_args[2] = tail2;
+                    dst_args[3] = tail3;
+                    if (rkind == 1u) {
+                        dst_args[4] = tail4;
+                        for (uint off = 5u; off < stride_words; off += 1u) {
+                            dst_args[off] = src_args[src_at + off];
+                        }
+                    } else {
+                        for (uint off = 4u; off < stride_words; off += 1u) {
+                            dst_args[off] = src_args[src_at + off];
+                        }
+                    }
+                } else {
+                    if (over) {
+                        groups = uint3(0u, 0u, 0u);
+                    }
+                    if (CLAMP_DIAG != 0u && (groups.x != orig.x || groups.y != orig.y || groups.z != orig.z)) {
+                        uint was;
+                        InterlockedAdd(budget[5], 1u, was);
+                    }
+                    if (split) {
+                        for (uint part = 0u; part < SPLIT; part++) {
+                            uint before_p = part * PART;
+                            uint x = groups.x > before_p ? min(groups.x - before_p, PART) : 0u;
+                            uint at = part * PART_WORDS;
+                            dst_args[at] = x;
+                            dst_args[at + 1u] = groups.y;
+                            dst_args[at + 2u] = groups.z;
+                        }
+                    } else {
+                        dst_args[0] = groups.x;
+                        dst_args[1] = groups.y;
+                        dst_args[2] = groups.z;
+                        for (uint off = 3u; off < stride_words; off += 1u) {
+                            dst_args[off] = src_args[src_at + off];
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
     bool split = (has_count & 4u) != 0;
     if ((has_count & 1u) != 0) {
         eff_count = min(eff_count, count_buf[count_offset / 4u]);
+    }
+    // Threadgroup-uniform early exit: groups wholly past `eff_count` (including
+    // diagnostics check bit 3 where `eff_count == 0` and over-dispatched count-buffer
+    // indirect calls) skip all three group barriers and groupshared traffic.
+    uint first = gid.x * 64u;
+    if (first >= eff_count) {
+        return;
     }
     // Threads past the records take part in the group's charge (cost 0)
     // and store nothing.
@@ -164,15 +323,21 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint2 draw_counts = uint2(0, 0);
     uint3 groups = uint3(0, 0, 0);
     uint3 orig = uint3(0, 0, 0);
-    if (gi == 0) {
-        largest_asked = 0;
-        all_asked = 0;
-        changed_count = 0;
-        group_all_fit = 0;
+    uint tail2 = 0u, tail3 = 0u, tail4 = 0u;
+    if (CLAMP_DIAG != 0u && gi == 0u) {
+        largest_asked = 0u;
+        all_asked = 0u;
+        changed_count = 0u;
     }
     if (active && rkind <= 1) {
-        // Draws: vertex or index count, then instances.
+        // Draws: vertex or index count, then instances; prefetch tail words
+        // from the same cache line before the LDS prefix-sum barriers and CAS.
         uint2 want = uint2(src_args[src_at], src_args[src_at + 1u]);
+        tail2 = src_args[src_at + 2u];
+        tail3 = src_args[src_at + 3u];
+        if (rkind == 1u) {
+            tail4 = src_args[src_at + 4u];
+        }
         orig = uint3(want.x, want.y, 0u);
         // A record of MOST_DRAW vertices or indices an instance, or more, is
         // no draw of the title's (a slot it has not filled): it runs empty
@@ -182,7 +347,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             want = uint2(0, 0);
         }
         uint count = want.x;
-        uint instances = min(want.y, (1u << 26) / max(count, 1u));
+        uint instances = want.y;
+        if (instances > 8u) {
+            instances = min(instances, (1u << 26) / max(count, 1u));
+        }
         cost = count * instances;
         draw_counts = uint2(count, instances);
     } else if (active && rkind == 2) {
@@ -203,8 +371,12 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (split && g.y <= 1u && g.z <= 1u && given.x <= SPLIT * PART) {
             g.x = given.x;
         }
-        // x * y fits 32 bits; the whole count may not.
-        if (g.z != 0 && g.x * g.y > GROUPS / g.z) {
+        // x * y fits 32 bits; the whole count may not. Avoid software udiv on 1D/2D dispatches.
+        if (g.z > 1u) {
+            if (g.x * g.y > GROUPS / g.z) {
+                g = uint3(0, 0, 0);
+            }
+        } else if (g.z == 1u && g.x * g.y > GROUPS) {
             g = uint3(0, 0, 0);
         }
         cost = g.x * g.y * g.z * 64u;
@@ -225,9 +397,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
-    costs[gi] = cost;
+    costs_a[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
-    if (active && rkind > 2 && asked != 0) {
+    if (CLAMP_DIAG != 0u && active && rkind > 2u && asked != 0u) {
         // Diagnostics, in the budget buffer's next words (below): the
         // largest group count a mesh record asked for, and the groups
         // asked in all.
@@ -235,92 +407,74 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         InterlockedMax(largest_asked, asked, was);
         InterlockedAdd(all_asked, min(asked, 1u << 24), was);
     }
-    // The group's own records: none for a group past a count buffer's
-    // count (an execution may ask for thousands and count a few), which
-    // touches the budget not at all, as its threads did not before.
-    uint first = id.x - gi;
-    uint n = eff_count > first ? min(64u, eff_count - first) : 0u;
-    if (gi == 0 && n > 0) {
-        // Pre-sum the group's cost once; when the whole group fits, retry CAS in O(1) (#1477).
-        uint total_cost = 0;
-        for (uint j = 0; j < n; j++) {
-            uint c = costs[j];
-            if (c > BUDGET - total_cost) {
-                total_cost = BUDGET + 1u;
-                break;
-            }
-            total_cost += c;
-        }
-        if (total_cost == 0) {
-            group_all_fit = 1u;
-        } else {
-            uint before;
-            InterlockedOr(budget[0], 0, before);
-            bool all_fit = false;
+    // 6-step Hillis-Steele saturating inclusive prefix sum over all 64 lanes.
+    // Inactive lanes contribute 0 so lane 63 holds `min(sum_group_cost, BUDGET + 1)`.
+    uint s1 = costs_a[gi] + (gi >= 1u ? costs_a[gi - 1u] : 0u);
+    costs_b[gi] = min(s1, BUDGET + 1u);
+    GroupMemoryBarrierWithGroupSync();
+    uint s2 = costs_b[gi] + (gi >= 2u ? costs_b[gi - 2u] : 0u);
+    costs_a[gi] = min(s2, BUDGET + 1u);
+    GroupMemoryBarrierWithGroupSync();
+    uint s4 = costs_a[gi] + (gi >= 4u ? costs_a[gi - 4u] : 0u);
+    costs_b[gi] = min(s4, BUDGET + 1u);
+    GroupMemoryBarrierWithGroupSync();
+    uint s8 = costs_b[gi] + (gi >= 8u ? costs_b[gi - 8u] : 0u);
+    costs_a[gi] = min(s8, BUDGET + 1u);
+    GroupMemoryBarrierWithGroupSync();
+    uint s16 = costs_a[gi] + (gi >= 16u ? costs_a[gi - 16u] : 0u);
+    costs_b[gi] = min(s16, BUDGET + 1u);
+    GroupMemoryBarrierWithGroupSync();
+    uint pref = min(costs_b[gi] + (gi >= 32u ? costs_b[gi - 32u] : 0u), BUDGET + 1u);
+    if (gi == 63u) {
+        uint total_cost = pref;
+        uint before = 0u;
+        if (total_cost != 0u) {
+            InterlockedOr(budget[0], 0u, before);
             while (before < BUDGET) {
-                uint next;
-                if (total_cost <= BUDGET - before) {
-                    next = before + total_cost;
-                    all_fit = true;
-                } else {
-                    all_fit = false;
-                    next = before;
-                    for (uint j = 0; j < n; j++) {
-                        uint c = costs[j];
-                        if (c > 0 && next < BUDGET) {
-                            next = (BUDGET - next <= c) ? BUDGET : (next + c);
-                        }
-                    }
-                }
-                if (next == before) break;
+                // Saturating addition in lane order reaches `before + total_cost` if the
+                // group fits, and otherwise saturates identically to `BUDGET`.
+                uint next = (total_cost <= BUDGET - before) ? (before + total_cost) : BUDGET;
                 uint prev;
                 InterlockedCompareExchange(budget[0], before, next, prev);
-                if (prev == before) break;
+                if (prev == before) {
+                    break;
+                }
                 before = prev;
             }
-            if (all_fit && before < BUDGET) {
-                group_all_fit = 1u;
+        }
+        group_before = before;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint rem = (group_before < BUDGET) ? (BUDGET - group_before) : 0u;
+    bool over = active && cost > 0u && pref > rem;
+    if (CLAMP_DIAG != 0u) {
+        if (active) {
+            // Aggregate changed records in groupshared memory instead of per-thread global atomics (#1477).
+            bool changed;
+            if (rkind <= 1u) {
+                uint2 out2 = over ? uint2(0u, 0u) : draw_counts;
+                changed = out2.x != orig.x || out2.y != orig.y;
             } else {
-                uint at = before;
-                for (uint k = 0; k < n; k++) {
-                    uint c = costs[k];
-                    uint fit = 1;
-                    if (c > 0) {
-                        fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
-                        at = (at >= BUDGET || BUDGET - at <= c) ? BUDGET : (at + c);
-                    }
-                    fits[k] = fit;
-                }
+                uint3 out3 = over ? uint3(0u, 0u, 0u) : groups;
+                changed = out3.x != orig.x || out3.y != orig.y || out3.z != orig.z;
+            }
+            if (changed) {
+                uint was;
+                InterlockedAdd(changed_count, 1u, was);
             }
         }
-    }
-    GroupMemoryBarrierWithGroupSync();
-    bool over = active && group_all_fit == 0u && fits[gi] == 0u;
-    if (active) {
-        // Aggregate changed records in groupshared memory instead of per-thread global atomics (#1477).
-        bool changed;
-        if (rkind <= 1) {
-            uint2 out2 = over ? uint2(0, 0) : draw_counts;
-            changed = out2.x != orig.x || out2.y != orig.y;
-        } else {
-            uint3 out3 = over ? uint3(0, 0, 0) : groups;
-            changed = out3.x != orig.x || out3.y != orig.y || out3.z != orig.z;
-        }
-        if (changed) {
+        GroupMemoryBarrierWithGroupSync();
+        uint n = min(64u, eff_count - first);
+        if (gi == 0u && n > 0u) {
             uint was;
-            InterlockedAdd(changed_count, 1u, was);
-        }
-    }
-    GroupMemoryBarrierWithGroupSync();
-    if (gi == 0 && n > 0) {
-        uint was;
-        if (rkind > 2 && all_asked != 0) {
-            InterlockedMax(budget[1], largest_asked, was);
-            InterlockedAdd(budget[2], all_asked, was);
-        }
-        InterlockedAdd(budget[6], n, was);
-        if (changed_count != 0) {
-            InterlockedAdd(budget[5], changed_count, was);
+            if (rkind > 2u && all_asked != 0u) {
+                InterlockedMax(budget[1], largest_asked, was);
+                InterlockedAdd(budget[2], all_asked, was);
+            }
+            InterlockedAdd(budget[6], n, was);
+            if (changed_count != 0u) {
+                InterlockedAdd(budget[5], changed_count, was);
+            }
         }
     }
     if (!active) {
@@ -332,8 +486,17 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         dst_args[dst_at] = draw_counts.x;
         dst_args[dst_at + 1u] = draw_counts.y;
-        for (uint off = 2u; off < stride_words; off += 1u) {
-            dst_args[dst_at + off] = src_args[src_at + off];
+        dst_args[dst_at + 2u] = tail2;
+        dst_args[dst_at + 3u] = tail3;
+        if (rkind == 1u) {
+            dst_args[dst_at + 4u] = tail4;
+            for (uint off = 5u; off < stride_words; off += 1u) {
+                dst_args[dst_at + off] = src_args[src_at + off];
+            }
+        } else {
+            for (uint off = 4u; off < stride_words; off += 1u) {
+                dst_args[dst_at + off] = src_args[src_at + off];
+            }
         }
     } else {
         if (over) {
@@ -383,6 +546,15 @@ fn clamp() -> Option<&'static Clamp> {
         .as_ref()
 }
 
+/// Pre-compiles the argument clamp PSO off the first-use recording path.
+/// Only call once `crate::host::host()` is initialized.
+#[allow(dead_code)]
+pub(crate) fn warm() {
+    if host().is_some() {
+        let _ = clamp();
+    }
+}
+
 /// The clamp's pipeline: one of our own that any run can make, for what
 /// the host says of itself in a pipeline's cached blob
 /// (`crate::pipeline::blobs`).
@@ -413,7 +585,7 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
             None,
             s!("main"),
             s!("cs_5_1"),
-            0,
+            D3DCOMPILE_OPTIMIZATION_LEVEL3,
             0,
             &mut code,
             Some(&mut errors),
@@ -1512,7 +1684,7 @@ mod tests {
                 None,
                 s!("main"),
                 s!("cs_5_1"),
-                0,
+                D3DCOMPILE_OPTIMIZATION_LEVEL3,
                 0,
                 &mut code,
                 Some(&mut errors),

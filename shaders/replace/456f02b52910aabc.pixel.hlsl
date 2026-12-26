@@ -100,6 +100,15 @@ float4 main(PSInput input) : SV_Target0
     float alpha;
     float3 dofParams = float3(0.0f, 0.0f, 0.0f);
     bool haveDofParams = false;
+    uint4 cachedDcMode = uint4(0u, 0u, 0u, 0u);
+    bool haveDcMode = false;
+    float2 cachedArtistic = float2(0.0f, 0.0f);
+    bool haveArtistic = false;
+    float4 cachedLens = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    bool haveLens = false;
+    float cachedInvLensDiff = 0.0f;
+    float cachedInfCocNorm = 0.0f;
+    bool haveInfCocNorm = false;
     // Win 1B: Whenever cocBias < -0.5, since |physCoc| >= 0 > cocBias, min(cocBias, |physCoc|) == cocBias
     // unconditionally. Compute alpha directly and skip dofBuf, depthTex, and all physCoc math.
     [branch]
@@ -133,9 +142,11 @@ float4 main(PSInput input) : SV_Target0
         float linDepth = depthProj.x * rcp(depthProj.y + (1.0f - rawDepth));
 
         // Load cb_dc (0xdc) and dofMode (0xe8) in a single Load4 at +220.
-        uint4 cb_dc_mode = cb1.Load4(min(cb1Base + 220u, RAW_MAX_OFFSET));
-        uint dofMode = cb_dc_mode.w;
-        float2 artisticScale = asfloat(cb1.Load2(min(cb1Base + 144u, RAW_MAX_OFFSET))); // 0x90 (.xy)
+        cachedDcMode = cb1.Load4(min(cb1Base + 220u, RAW_MAX_OFFSET));
+        haveDcMode = true;
+        uint dofMode = cachedDcMode.w;
+        cachedArtistic = asfloat(cb1.Load2(min(cb1Base + 144u, RAW_MAX_OFFSET))); // 0x90 (.xy)
+        haveArtistic = true;
 
         float coc = 0.0f;
         [branch]
@@ -146,49 +157,52 @@ float4 main(PSInput input) : SV_Target0
             {
                 float t = saturate((linDepth - ranges.x) * rcp(ranges.y - ranges.x));
                 float s = mad(t * t, mad(-2.0f, t, 3.0f), -1.0f);
-                coc = artisticScale.x * s;
+                coc = cachedArtistic.x * s;
             }
             else if (linDepth > ranges.z)
             {
                 float t = saturate((linDepth - ranges.z) * rcp(ranges.w - ranges.z));
-                coc = (artisticScale.y * (t * t)) * mad(-2.0f, t, 3.0f);
+                coc = (cachedArtistic.y * (t * t)) * mad(-2.0f, t, 3.0f);
             }
         }
         else
         {
             // Load sensorScale (0xa8) and cb_b4 (0xb4) in a single Load4 at +168.
-            float4 cb_lens = asfloat(cb1.Load4(min(cb1Base + 168u, RAW_MAX_OFFSET)));
-            const float sensorScale = cb_lens.x;
-            const float cb_b4       = cb_lens.w;
-            const float cb_dc       = asfloat(cb_dc_mode.x);
-            const float invLensDiff = rcp(focusDist - focalLen);
+            cachedLens = asfloat(cb1.Load4(min(cb1Base + 168u, RAW_MAX_OFFSET)));
+            haveLens = true;
+            const float sensorScale = cachedLens.x;
+            const float cb_b4       = cachedLens.w;
+            const float cb_dc       = asfloat(cachedDcMode.x);
+            cachedInvLensDiff = rcp(focusDist - focalLen);
 
             const float aperScale = aperInv * sensorScale;
-            const float lensScale = focalLen * invLensDiff;
+            const float lensScale = focalLen * cachedInvLensDiff;
             const float lensGain  = aperScale * lensScale;
+            cachedInfCocNorm = clamp(lensGain, -1.0f, 1.0f);
+            haveInfCocNorm = true;
 
             if (lensGain != 0.0f)
             {
                 float d_mm = 1000.0f * linDepth;
-                float ratio = mad(1000.0f, linDepth, -focusDist) * rcp(d_mm);
+                float ratio = (d_mm - focusDist) * rcp(d_mm);
                 float cocNorm = clamp(lensGain * ratio, -1.0f, 1.0f);
                 coc = cb_b4 * (0.5f * (cb_dc * cocNorm));
             }
 
             [branch]
-            if (!(artisticScale.x <= 0.0f && artisticScale.y <= 0.0f))
+            if (!(cachedArtistic.x <= 0.0f && cachedArtistic.y <= 0.0f))
             {
                 float4 ranges = asfloat(cb1.Load4(min(cb1Base + 80u, RAW_MAX_OFFSET))); // 0x50
                 if (linDepth < ranges.y)
                 {
                     float t = saturate((linDepth - ranges.x) * rcp(ranges.y - ranges.x));
-                    float nearCoc = artisticScale.x * mad(t * t, mad(-2.0f, t, 3.0f), -1.0f);
+                    float nearCoc = cachedArtistic.x * mad(t * t, mad(-2.0f, t, 3.0f), -1.0f);
                     coc = min(coc, nearCoc);
                 }
                 else if (linDepth > ranges.z)
                 {
                     float t = saturate((linDepth - ranges.z) * rcp(ranges.w - ranges.z));
-                    float farCoc = (artisticScale.y * (t * t)) * mad(-2.0f, t, 3.0f);
+                    float farCoc = (cachedArtistic.y * (t * t)) * mad(-2.0f, t, 3.0f);
                     coc = max(coc, farCoc);
                 }
             }
@@ -230,18 +244,20 @@ float4 main(PSInput input) : SV_Target0
 
         float maxCoc = 0.0f;
         [branch]
-        if (focalLen < focusDist)
+        if (haveDofParams || (focalLen < focusDist))
         {
-            uint4 cb_dc_mode = cb1.Load4(min(cb1Base + 220u, RAW_MAX_OFFSET));
+            uint4 cb_dc_mode = haveDcMode ? cachedDcMode : cb1.Load4(min(cb1Base + 220u, RAW_MAX_OFFSET));
             float rawMax;
             if (cb_dc_mode.w != 0u)
             {
-                rawMax = asfloat(cb1.Load(min(cb1Base + 148u, RAW_MAX_OFFSET)));
+                rawMax = haveArtistic ? cachedArtistic.y : asfloat(cb1.Load(min(cb1Base + 148u, RAW_MAX_OFFSET)));
             }
             else
             {
-                float4 cb_lens = asfloat(cb1.Load4(min(cb1Base + 168u, RAW_MAX_OFFSET)));
-                float infCocNorm = clamp(cb_lens.x * ((focalLen * aperInv) * rcp(focusDist - focalLen)), -1.0f, 1.0f);
+                float4 cb_lens = haveLens ? cachedLens : asfloat(cb1.Load4(min(cb1Base + 168u, RAW_MAX_OFFSET)));
+                float infCocNorm = haveInfCocNorm
+                    ? cachedInfCocNorm
+                    : clamp(cb_lens.x * ((focalLen * aperInv) * (haveLens ? cachedInvLensDiff : rcp(focusDist - focalLen))), -1.0f, 1.0f);
                 rawMax = cb_lens.w * (0.5f * (asfloat(cb_dc_mode.x) * infCocNorm));
             }
             maxCoc = clamp(rawMax, -23.0f, 23.0f);

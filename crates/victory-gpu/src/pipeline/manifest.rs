@@ -35,13 +35,12 @@
 //! off; `verify` makes each pipeline the manifest would pass over anyway and
 //! warns of an entry whose name differs. Any other value warns and is on.
 
-use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, Once, OnceLock};
+use std::sync::{Mutex, Once, OnceLock, RwLock};
 
 use victory_shader::emit::Strips;
 
@@ -397,6 +396,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORY_RT_BATCH_DECODE",
     "VICTORY_RT_REHYDRATE_FAST_BUILD",
     "VICTORY_NR_HDR_DELTA",
+    "VICTORY_WARM_SPECULATIVE_QUADS",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["VICTORY_PRELOAD_", "VICTORY_LOG_", "VICTORY_FRAME_WARP"];
@@ -464,13 +464,13 @@ pub(crate) fn warm_decision(mode: Mode, warming: bool, listed: bool, on_disk: bo
 pub(crate) static SKIPPED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static MISMATCHED: AtomicU64 = AtomicU64::new(0);
 
-type Entries = HashMap<[u8; 16], [u8; 16]>;
+type Entries = crate::host::FastMap<[u8; 16], [u8; 16]>;
 
 struct Loaded {
     mode: Mode,
     path: PathBuf,
     identity: [u8; IDENTITY],
-    state: Mutex<State>,
+    state: RwLock<State>,
     trimmed: Once,
 }
 
@@ -484,8 +484,12 @@ static MANIFEST: OnceLock<Loaded> = OnceLock::new();
 /// One save at a time, in the order their contents were taken.
 static FLUSHING: Mutex<()> = Mutex::new(());
 
-fn state(loaded: &Loaded) -> std::sync::MutexGuard<'_, State> {
-    loaded.state.lock().unwrap_or_else(|e| e.into_inner())
+fn state_read(loaded: &Loaded) -> std::sync::RwLockReadGuard<'_, State> {
+    loaded.state.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn state(loaded: &Loaded) -> std::sync::RwLockWriteGuard<'_, State> {
+    loaded.state.write().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Reads the manifest of this build, if it is on (`make::listed`, before
@@ -507,7 +511,7 @@ pub(crate) fn load() {
     let began = std::time::Instant::now();
     let Some(identity) = identity_now(dir) else { return };
     let (loaded, found) = load_from(dir, identity, mode);
-    let count = state(&loaded).entries.len();
+    let count = state_read(&loaded).entries.len();
     if MANIFEST.set(loaded).is_err() {
         return;
     }
@@ -555,9 +559,9 @@ fn load_from(dir: &Path, identity: [u8; IDENTITY], mode: Mode) -> (Loaded, &'sta
             }
             (entries, "current")
         }
-        Err(reason) => (Entries::new(), reason),
+        Err(reason) => (Entries::default(), reason),
     };
-    let state = Mutex::new(State { entries, dirty: false });
+    let state = RwLock::new(State { entries, dirty: false });
     (Loaded { mode, path, identity, state, trimmed: Once::new() }, found)
 }
 
@@ -570,7 +574,7 @@ pub(crate) fn mode() -> Mode {
 pub(crate) fn expected(key: &str) -> Option<String> {
     let loaded = MANIFEST.get()?;
     let key = hex16(key)?;
-    let name = *state(loaded).entries.get(&key)?;
+    let name = *state_read(loaded).entries.get(&key)?;
     Some(to_hex(&name))
 }
 
@@ -632,7 +636,7 @@ pub(crate) fn verified(key: &str, expected: &str, actual: Option<&str>) -> bool 
 /// An executable change can rebuild the manifest entirely from existing
 /// blobs. Neither new blob writes nor new title creations are required.
 pub(super) fn waiting() -> bool {
-    MANIFEST.get().is_some_and(|loaded| state(loaded).dirty)
+    MANIFEST.get().is_some_and(|loaded| state_read(loaded).dirty)
 }
 
 /// Writes the manifest if it changed (`blobs::save_created`): the number of
@@ -685,7 +689,7 @@ fn decode(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<Entries> {
     if !matches_header(header, identity) || !tail.is_empty() || blake3::hash(body).as_bytes() != digest {
         return None;
     }
-    let mut entries = Entries::with_capacity(records.len());
+    let mut entries = Entries::with_capacity_and_hasher(records.len(), Default::default());
     let mut previous = None;
     for record in records {
         let (key, name) = record.split_first_chunk::<16>()?;
@@ -705,14 +709,14 @@ fn snapshot(
     entries: impl ExactSizeIterator<Item = ([u8; 16], [u8; 16])>,
 ) -> Vec<u8> {
     let end = HEADER + entries.len() * RECORD;
-    let mut bytes = vec![0; end + blake3::OUT_LEN];
-    bytes[..MAGIC.len()].copy_from_slice(MAGIC);
-    bytes[MAGIC.len()..HEADER].copy_from_slice(identity);
-    let (records, _) = bytes[HEADER..end].as_chunks_mut::<RECORD>();
-    for (record, (key, name)) in records.iter_mut().zip(entries) {
-        record[..16].copy_from_slice(&key);
-        record[16..].copy_from_slice(&name);
+    let mut bytes = Vec::with_capacity(end + blake3::OUT_LEN);
+    bytes.extend_from_slice(MAGIC);
+    bytes.extend_from_slice(identity);
+    for (key, name) in entries {
+        bytes.extend_from_slice(&key);
+        bytes.extend_from_slice(&name);
     }
+    bytes.resize(end + blake3::OUT_LEN, 0);
     bytes
 }
 
@@ -803,11 +807,14 @@ fn hex16(text: &str) -> Option<[u8; 16]> {
 }
 
 fn to_hex(bytes: &[u8; 16]) -> String {
-    use std::fmt::Write;
-    bytes.iter().fold(String::with_capacity(32), |mut text, b| {
-        let _ = write!(text, "{b:02x}");
-        text
-    })
+    const LUT: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 32];
+    for (i, &b) in bytes.iter().enumerate() {
+        out[i * 2] = LUT[(b >> 4) as usize];
+        out[i * 2 + 1] = LUT[(b & 0xf) as usize];
+    }
+    // SAFETY: `LUT` contains only ASCII hex digits.
+    unsafe { String::from_utf8_unchecked(out.to_vec()) }
 }
 
 /// What a blob's name follows from, beyond the title pipeline's key.
@@ -870,16 +877,28 @@ impl Parts {
 
 /// This run's identity, `None` (no manifest) if the executable cannot be read.
 fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
-    let exe = match exe_hash() {
+    // Key the same active shadow variant as the pipeline workers. Without a
+    // selected adapter there is no reliable replacement identity to reuse.
+    // Ensure the host device (and Agility SDK D3D12Core.dll) is loaded before
+    // hashing the loaded runtime modules in parallel with the executable.
+    crate::host::host()?;
+    let (exe, d3d12, d3d12_core) = std::thread::scope(|s| {
+        let exe_h = s.spawn(exe_hash);
+        let d3d12_h = s.spawn(|| module("d3d12.dll"));
+        let core_h = s.spawn(|| module("D3D12Core.dll"));
+        (
+            exe_h.join().unwrap_or_else(|_| Err(io::Error::other("exe hash panicked"))),
+            d3d12_h.join().unwrap_or_else(|_| b"d3d12.dll: panic".to_vec()),
+            core_h.join().unwrap_or_else(|_| b"D3D12Core.dll: panic".to_vec()),
+        )
+    });
+    let exe = match exe {
         Ok(exe) => exe,
         Err(e) => {
             tracing::warn!(error = %e, "pipeline warm manifest: off, the executable cannot be read");
             return None;
         }
     };
-    // Key the same active shadow variant as the pipeline workers. Without a
-    // selected adapter there is no reliable replacement identity to reuse.
-    crate::host::host()?;
     let parts = Parts {
         dir: dir.as_os_str().as_encoded_bytes().to_vec(),
         exe,
@@ -892,7 +911,7 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
         // After the host is made: its device primes the samplers.
         samplers: super::samplers::identity(),
         aniso16: crate::sampler::aniso16(),
-        modules: [module("d3d12.dll"), module("D3D12Core.dll")],
+        modules: [d3d12, d3d12_core],
         env: blob_env(std::env::vars_os()),
     };
     Some(parts.identity())
@@ -934,11 +953,22 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
-fn exe_hash() -> io::Result<[u8; 32]> {
-    let file = File::open(std::env::current_exe()?)?;
+fn hash_file(path: &Path) -> io::Result<[u8; 32]> {
+    let mut file = File::open(path)?;
     let mut hash = blake3::Hasher::new();
-    hash.update_reader(file)?;
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+    }
     Ok(*hash.finalize().as_bytes())
+}
+
+fn exe_hash() -> io::Result<[u8; 32]> {
+    hash_file(&std::env::current_exe()?)
 }
 
 /// The loaded module `name`: its path and the bytes of its file, or that it
@@ -981,10 +1011,7 @@ fn module(name: &str) -> Vec<u8> {
 /// The bytes of the file at `path`, hashed: a replaced module changes this
 /// even when its size and modification time are put back.
 fn module_bytes(path: &Path) -> std::io::Result<[u8; 32]> {
-    let mut file = File::open(path)?;
-    let mut hash = blake3::Hasher::new();
-    hash.update_reader(&mut file)?;
-    Ok(*hash.finalize().as_bytes())
+    hash_file(path)
 }
 
 /// Whether the variable `key` may change what a pipeline is described as.
@@ -1301,7 +1328,7 @@ mod tests {
             let (loaded, _) = load_from(&dir, id, Mode::On);
             assert!(state(&loaded).entries.is_empty());
             assert!(flush_loaded(&loaded).is_none());
-            *state(&loaded) = State { entries: Entries::from([(name(1), blob)]), dirty: true };
+            *state(&loaded) = State { entries: [(name(1), blob)].into_iter().collect(), dirty: true };
             assert_eq!(flush_loaded(&loaded).unwrap()?, 1);
         }
         for (id, blob) in [(a, name(2)), (b, name(3))] {
@@ -1335,7 +1362,7 @@ mod tests {
         assert_eq!(loaded.path, dir.join(format!("warm-manifest-v2-{hex}.bin")));
         assert!(state(&loaded).entries.is_empty());
         assert!(flush_loaded(&loaded).is_none());
-        *state(&loaded) = State { entries: Entries::from([(name(1), name(3))]), dirty: true };
+        *state(&loaded) = State { entries: [(name(1), name(3))].into_iter().collect(), dirty: true };
         // Block the final rename after the temporary file was written.
         std::fs::create_dir(&loaded.path)?;
         assert!(flush_loaded(&loaded).unwrap().is_err());
@@ -1379,10 +1406,10 @@ mod tests {
             let listed = state(&loaded).entries.contains_key(&name(1));
             assert_eq!(warm_decision(loaded.mode, true, listed, true), Warm::Normal);
             assert!(flush_loaded(&loaded).is_none());
-            *state(&loaded) = State { entries: Entries::from([(name(1), name(4))]), dirty: true };
+            *state(&loaded) = State { entries: [(name(1), name(4))].into_iter().collect(), dirty: true };
             assert_eq!(flush_loaded(&loaded).unwrap()?, 1);
             let (recovered, _) = load_from(&dir, id, Mode::On);
-            assert_eq!(state(&recovered).entries, Entries::from([(name(1), name(4))]));
+            assert_eq!(state(&recovered).entries, [(name(1), name(4))].into_iter().collect());
             assert!(flush_loaded(&recovered).is_none());
         }
         std::fs::remove_dir_all(dir)
@@ -1430,7 +1457,7 @@ mod tests {
     fn manifest_only_checkpoint_retries_after_a_write_error() -> io::Result<()> {
         let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
         let dir = std::env::temp_dir().join(format!("victory-checkpoint-{}-{nonce}", std::process::id()));
-        let entries = Entries::from([(name(1), name(2))]);
+        let entries: Entries = [(name(1), name(2))].into_iter().collect();
         let (loaded, _) = load_from(&dir, [7; IDENTITY], Mode::On);
         *state(&loaded) = State { entries: entries.clone(), dirty: true };
         // A file in the directory's place forces a real failed write.
@@ -1460,7 +1487,7 @@ mod tests {
         assert_eq!(bytes, encode(&identity, entries.iter().rev().copied().collect()));
         assert_eq!(decode(&bytes, &[8u8; IDENTITY]), None);
         let empty = encode(&identity, vec![]);
-        assert_eq!(decode(&empty, &identity), Some(Entries::new()));
+        assert_eq!(decode(&empty, &identity), Some(Entries::default()));
 
         let dir = fixture("replace")?;
         let path = manifest_path(&dir, &identity);
@@ -1514,7 +1541,7 @@ mod tests {
         let key = "0123456789abcdef0123456789abcdef";
         let name = "fedcba9876543210fedcba9876543210";
         assert_eq!(hex16(key).map(|b| to_hex(&b)).as_deref(), Some(key));
-        let mut entries = Entries::new();
+        let mut entries = Entries::default();
         assert!(note_into(&mut entries, key, name));
         assert!(!note_into(&mut entries, key, name), "the same entry is no change");
         for bad in [
@@ -1537,7 +1564,7 @@ mod tests {
         let key = "0123456789abcdef0123456789abcdef";
         let name = "fedcba9876543210fedcba9876543210";
         let later = "00112233445566778899aabbccddeeff";
-        let mut entries = Entries::new();
+        let mut entries = Entries::default();
         assert!(!described_into(&mut entries, key, Some(name), true));
         assert!(described_into(&mut entries, key, Some(name), false));
         assert!(!described_into(&mut entries, key, None, false));

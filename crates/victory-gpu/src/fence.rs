@@ -126,11 +126,18 @@ fn drain_active_signals(fence: &Fence) {
     }
 }
 
+/// Zero-sized marker forcing the following field in a `#[repr(C)]` struct onto
+/// a fresh 64-byte cache line without altering any field names or types.
+#[repr(align(64))]
+struct Align64([u8; 0]);
+
 #[repr(C)]
 struct Fence {
     object: Object,
     /// Titles also read it straight from memory, at the fence's GPU
-    /// address.
+    /// address. Isolated on its own cache line so contended `waiters` traffic
+    /// never invalidates polling cores.
+    _value_line: Align64,
     value: AtomicU64,
     flags: u32,
     /// Even during normal monotonic operation; odd while a rare D3D12 fence
@@ -142,7 +149,11 @@ struct Fence {
     /// fence rewinds cannot wake a waiter registered after a rewind.
     /// Strict leaf lock with respect to Win32 `SetEvent` (which runs unlocked
     /// unless TLS is already tearing down).
+    _wait_line: Align64,
     waiters: Mutex<Vec<(u64, usize)>>,
+    /// Number of threads currently waiting inside `wait_null_event_with`;
+    /// updated under `waiters` so `set()` skips `changed.notify_all()` when 0.
+    null_waiters: AtomicUsize,
     /// Signalled whenever [`set`] publishes a new fence value so null-event
     /// blocking callers of `SetEventOnCompletion` wake without lost signals.
     changed: Condvar,
@@ -163,10 +174,13 @@ pub(crate) extern "system" fn create(
     tracing::debug!(initial, flags, "fence: made");
     let fence = Box::new(Fence {
         object: Object::new(&FUNCTIONS),
+        _value_line: Align64([]),
         value: AtomicU64::new(initial),
         flags,
         rewind_seq: AtomicU64::new(0),
+        _wait_line: Align64([]),
         waiters: Mutex::new(Vec::new()),
+        null_waiters: AtomicUsize::new(0),
         changed: Condvar::new(),
     });
     object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
@@ -312,7 +326,15 @@ impl Fence {
         settle();
         #[cfg(feature = "diagnostics")]
         let mut timer = waits::NullEvent::new();
+        struct NullWaiterGuard<'a>(&'a AtomicUsize);
+        impl Drop for NullWaiterGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
         let waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        self.null_waiters.fetch_add(1, Ordering::Relaxed);
+        let _null_guard = NullWaiterGuard(&self.null_waiters);
         let waiters = self
             .changed
             .wait_while(waiters, |_| {
@@ -322,6 +344,7 @@ impl Fence {
                 pending
             })
             .unwrap_or_else(|e| e.into_inner());
+        drop(_null_guard);
         drop(waiters);
         #[cfg(feature = "diagnostics")]
         timer.finish();
@@ -392,7 +415,7 @@ pub(crate) fn set(this: This, value: u64) {
     let mut inline = [0usize; 8];
     let mut inline_len = 0usize;
     let mut overflow: Vec<usize> = Vec::new();
-    {
+    let has_null_waiters = {
         let mut waiters = Some(fence.waiters.lock().unwrap_or_else(|e| e.into_inner()));
         let prev = fence.value.load(Ordering::Relaxed);
         let clear_rewind = if value < prev {
@@ -410,6 +433,7 @@ pub(crate) fn set(this: This, value: u64) {
         // concurrent D3D12 fence rewind can never let an older signal wake a
         // waiter registered after the rewind.
         fence.value.store(value, Ordering::Release);
+        let has_null_waiters = fence.null_waiters.load(Ordering::Relaxed) != 0;
         wake_address((&raw const fence.value).cast());
         {
             let list = waiters.as_mut().unwrap();
@@ -448,11 +472,14 @@ pub(crate) fn set(this: This, value: u64) {
             }
         }
         drop(waiters);
-    }
+        has_null_waiters
+    };
     // Wake blocking null-event waiters and run post-signal hooks strictly after
     // `with_signal_guard` and `waiters` have both been released so no lock is
     // acquired while pinned.
-    fence.changed.notify_all();
+    if has_null_waiters {
+        fence.changed.notify_all();
+    }
     crate::framewaits::reached(this as usize, value);
     #[cfg(feature = "diagnostics")]
     for &event in inline[..inline_len].iter().chain(overflow.iter()) {

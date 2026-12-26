@@ -38,15 +38,47 @@ const MIB: usize = 1 << 20;
 /// Standard memory the title has handed to the system.
 static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
 
+use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
+
+#[derive(Default)]
+struct PtrHasher(u64);
+
+impl Hasher for PtrHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut h = self.0;
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^= h >> 33;
+        h
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = i as u64;
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i;
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+}
+
+type RegistryMap = HashMap<usize, Layout, BuildHasherDefault<PtrHasher>>;
+
 /// The layout of every live `XMemAllocDefault` block, by the user pointer
 /// handed out: the trusted record a free is checked against (the header
 /// below the pointer is the title's to corrupt and proves nothing).
-static REGISTRY: [LazyLock<Mutex<HashMap<usize, Layout>>>; 32] =
-    [const { LazyLock::new(|| Mutex::new(HashMap::new())) }; 32];
+static REGISTRY: [LazyLock<Mutex<RegistryMap>>; 64] =
+    [const { LazyLock::new(|| Mutex::new(HashMap::with_hasher(BuildHasherDefault::new()))) }; 64];
 
-fn registry_for(user: usize) -> &'static Mutex<HashMap<usize, Layout>> {
-    // Mix in higher bits so page-aligned blocks also spread across shards.
-    &REGISTRY[((user >> 6) ^ (user >> 14)) & (REGISTRY.len() - 1)]
+fn registry_for(user: usize) -> &'static Mutex<RegistryMap> {
+    // Mix in 2 MiB-aligned bits (`>> 21`) alongside page bits so large
+    // XMemAllocDefault blocks also spread evenly across all 64 shards.
+    &REGISTRY[((user >> 6) ^ (user >> 14) ^ (user >> 21)) & (REGISTRY.len() - 1)]
 }
 
 /// Records `user`'s layout in `registry`, reserving room for the entry
@@ -55,11 +87,11 @@ fn registry_for(user: usize) -> &'static Mutex<HashMap<usize, Layout>> {
 /// `XMemAllocDefault`, an `extern "system"` allocator: an infallible
 /// `insert` that had to grow the map under memory pressure would abort
 /// across that boundary instead of letting the caller return null.
-fn register_block(
-    registry: &Mutex<HashMap<usize, Layout>>,
+fn register_block<S: BuildHasher>(
+    registry: &Mutex<HashMap<usize, Layout, S>>,
     user: usize,
     layout: Layout,
-    reserve: impl FnOnce(&mut HashMap<usize, Layout>) -> Result<(), std::collections::TryReserveError>,
+    reserve: impl FnOnce(&mut HashMap<usize, Layout, S>) -> Result<(), std::collections::TryReserveError>,
 ) -> bool {
     let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
     if reserve(&mut registry).is_err() {
@@ -670,28 +702,45 @@ struct Places {
     next: usize,
 }
 
+fn take_one_locked(places: &mut Places, n: usize, wanted: Option<usize>) -> usize {
+    if places.taken.is_empty() {
+        places.taken = vec![0; n.div_ceil(64)];
+    }
+    let at = match wanted.filter(|&i| i < n && (places.taken[i / 64] >> (i % 64)) & 1 == 0) {
+        Some(i) => i,
+        None => {
+            let mut found = n.saturating_sub(1);
+            let mut w = places.next / 64;
+            let mut shift = places.next % 64;
+            while w < places.taken.len() {
+                let avail = !places.taken[w] & (u64::MAX << shift);
+                shift = 0;
+                if avail != 0 {
+                    let cand = w * 64 + avail.trailing_zeros() as usize;
+                    if cand < n {
+                        found = cand;
+                    }
+                    break;
+                }
+                w += 1;
+            }
+            places.next = (found + 1).min(n);
+            found
+        }
+    };
+    places.taken[at / 64] |= 1 << (at % 64);
+    at
+}
+
 impl Section {
     /// Takes a place for a page: `wanted` if it is in the section and
     /// free, else the first free one. There is one for every page of the
     /// allocation, and none is given back.
+    #[allow(dead_code)]
     fn take(&self, wanted: Option<usize>) -> usize {
         let n = self.2 / PAGE;
         let mut places = self.3.lock().unwrap_or_else(|e| e.into_inner());
-        if places.taken.is_empty() {
-            places.taken = vec![0; n.div_ceil(64)];
-        }
-        let free = |places: &Places, i: usize| places.taken[i / 64] >> (i % 64) & 1 == 0;
-        let at = match wanted.filter(|&i| i < n && free(&places, i)) {
-            Some(i) => i,
-            None => {
-                while places.next < n && !free(&places, places.next) {
-                    places.next += 1;
-                }
-                places.next.min(n.saturating_sub(1))
-            }
-        };
-        places.taken[at / 64] |= 1 << (at % 64);
-        at
+        take_one_locked(&mut places, n, wanted)
     }
 }
 
@@ -715,17 +764,24 @@ struct Slice {
     index: usize,
 }
 
-/// A page the title holds: its section, and its place in it once it has
-/// one ([`Physical::slice`]).
-struct Page {
+const UNPLACED: u32 = u32::MAX;
+const FREED: u32 = u32::MAX - 1;
+
+/// Contiguous allocation of physical pages sharing one [`Section`]. Replaces
+/// per-page `HashMap` entries and per-page `Arc<Section>` clones with a compact
+/// 4-byte-per-page slice-index array.
+struct PageSlab {
     section: Arc<Section>,
-    place: Option<usize>,
+    count: usize,
+    /// `UNPLACED`, `FREED`, or the 64 KiB slice index in `section`.
+    places: Box<[u32]>,
+    live: usize,
 }
 
 #[derive(Default)]
 struct Physical {
     next_page: usize,
-    pages: HashMap<usize, Page>,
+    slabs: BTreeMap<usize, PageSlab>,
     /// The title's reservations that take physical pages, by base: their
     /// length ([`Physical::wanted`]).
     reservations: BTreeMap<usize, usize>,
@@ -756,8 +812,21 @@ fn forget_overlaps(ranges: &mut BTreeMap<usize, usize>, base: usize, len: usize)
     {
         ranges.remove(&at);
     }
-    let inside: Vec<usize> = ranges.range(base..end).map(|(&at, _)| at).collect();
-    for at in inside {
+    let mut small = [0usize; 8];
+    let mut small_len = 0usize;
+    let mut overflow = Vec::new();
+    for (&at, _) in ranges.range(base..end) {
+        if small_len < small.len() {
+            small[small_len] = at;
+            small_len += 1;
+        } else {
+            overflow.push(at);
+        }
+    }
+    for &at in &small[..small_len] {
+        ranges.remove(&at);
+    }
+    for at in overflow {
         ranges.remove(&at);
     }
 }
@@ -766,6 +835,14 @@ impl Placeholders {
     /// Whether `[base, base + len)` is known to be exactly one placeholder.
     fn exact(&self, base: usize, len: usize) -> bool {
         self.0.get(&base) == Some(&len)
+    }
+
+    /// Whether our tracked map records a placeholder boundary strictly inside
+    /// `[base, base + len)` so a single split/replace cannot succeed without joining.
+    fn spans_multiple(&self, base: usize, len: usize) -> bool {
+        let end = base + len;
+        self.0.get(&base).is_some_and(|&size| size < len)
+            || self.0.range((base + 1)..end).next().is_some()
     }
 
     /// Whether a placeholder is known to start at `at`.
@@ -825,31 +902,70 @@ impl Physical {
         }
     }
 
-    /// Where `page` lives. A page gets its place in its section the first
-    /// time it is asked for: `wanted` if that place is free, else the
-    /// first free one. The title chooses which of an allocation's pages go
-    /// where, and maps one allocation over a whole reservation in an order
-    /// of its own (its graphics heap: the fourth region first); with the
-    /// place taken from the address ([`Physical::wanted`]) the section
-    /// follows the addresses, and memory that is consecutive for the
-    /// title is consecutive in the section.
-    fn slice(&mut self, page: usize, wanted: Option<usize>) -> Option<Slice> {
-        let p = self.pages.get_mut(&page)?;
-        let index = match p.place {
-            Some(index) => index,
-            None => {
-                let index = p.section.take(wanted);
-                p.place = Some(index);
-                index
+    /// Ensure every page in `pages` has a place in its section, locking each
+    /// contiguous run within the same [`PageSlab`] once instead of once per page.
+    fn ensure_placed_slice(&mut self, pages: &[usize], wanted: Option<usize>) {
+        let mut k = 0usize;
+        while k < pages.len() {
+            let page = pages[k];
+            let Some((&first, slab)) = self.slabs.range_mut(..=page).next_back() else {
+                k += 1;
+                continue;
+            };
+            let slab_end = first + slab.count * FRAMES;
+            if page >= slab_end || !(page - first).is_multiple_of(FRAMES) {
+                k += 1;
+                continue;
             }
-        };
-        Some(Slice { section: p.section.clone(), index })
+            let idx = (page - first) / FRAMES;
+            if slab.places[idx] != UNPLACED {
+                // Fast-skip already-placed or freed pages inside the same slab.
+                k += 1;
+                while k < pages.len() {
+                    let p = pages[k];
+                    if p < first || p >= slab_end || !(p - first).is_multiple_of(FRAMES) {
+                        break;
+                    }
+                    if slab.places[(p - first) / FRAMES] == UNPLACED {
+                        break;
+                    }
+                    k += 1;
+                }
+                continue;
+            }
+            let n = slab.section.2 / PAGE;
+            let mut places = slab.section.3.lock().unwrap_or_else(|e| e.into_inner());
+            while k < pages.len() {
+                let p = pages[k];
+                if p < first || p >= slab_end || !(p - first).is_multiple_of(FRAMES) {
+                    break;
+                }
+                let j = (p - first) / FRAMES;
+                if slab.places[j] == UNPLACED {
+                    slab.places[j] = take_one_locked(&mut places, n, wanted.map(|w| w + k)) as u32;
+                }
+                k += 1;
+            }
+        }
     }
 
     /// Where `page` lives, if it has a place yet.
     fn placed(&self, page: usize) -> Option<Slice> {
-        let p = self.pages.get(&page)?;
-        Some(Slice { section: p.section.clone(), index: p.place? })
+        let (section, index) = self.placed_ref(page)?;
+        Some(Slice { section: section.clone(), index })
+    }
+
+    /// Borrowed view of where `page` lives (zero `Arc::clone` refcount traffic).
+    #[inline]
+    fn placed_ref(&self, page: usize) -> Option<(&Arc<Section>, usize)> {
+        let (&first, slab) = self.slabs.range(..=page).next_back()?;
+        let diff = page - first;
+        if !diff.is_multiple_of(FRAMES) {
+            return None;
+        }
+        let idx = diff / FRAMES;
+        let place = *slab.places.get(idx)?;
+        (place < FREED).then_some((&slab.section, place as usize))
     }
 
     /// The place that keeps a page mapped at `address` in the order of
@@ -858,6 +974,54 @@ impl Physical {
     fn wanted(&self, address: usize) -> Option<usize> {
         let (&base, &len) = self.reservations.range(..=address).next_back()?;
         (address < base + len).then(|| (address - base) / PAGE)
+    }
+}
+
+/// Caches the active [`PageSlab`] across consecutive physical page lookups
+/// under `PHYSICAL`, turning per-page `BTreeMap` walks into O(1) indexing.
+struct SlabCursor<'a> {
+    first: usize,
+    end: usize,
+    slab: Option<&'a PageSlab>,
+}
+
+impl<'a> SlabCursor<'a> {
+    #[inline]
+    fn new() -> Self {
+        Self { first: 0, end: 0, slab: None }
+    }
+
+    #[inline]
+    fn placed_ref(
+        &mut self,
+        slabs: &'a BTreeMap<usize, PageSlab>,
+        page: usize,
+    ) -> Option<(&'a Arc<Section>, usize)> {
+        if let Some(slab) = self.slab
+            && page >= self.first
+            && page < self.end
+        {
+            let diff = page - self.first;
+            if !diff.is_multiple_of(FRAMES) {
+                return None;
+            }
+            let place = *slab.places.get(diff / FRAMES)?;
+            return (place < FREED).then_some((&slab.section, place as usize));
+        }
+        let (&first, slab) = slabs.range(..=page).next_back()?;
+        let end = first + slab.count * FRAMES;
+        self.first = first;
+        self.end = end;
+        self.slab = Some(slab);
+        if page >= end {
+            return None;
+        }
+        let diff = page - first;
+        if !diff.is_multiple_of(FRAMES) {
+            return None;
+        }
+        let place = *slab.places.get(diff / FRAMES)?;
+        (place < FREED).then_some((&slab.section, place as usize))
     }
 }
 
@@ -884,7 +1048,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     }
     // SAFETY: checked non-null.
     let n = unsafe { *count };
-    let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
+    let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0 && n < FREED as usize) else {
         return 0;
     };
     // A pagefile-backed section of `size` bytes, committed whole. Under
@@ -930,17 +1094,31 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         flags = format_args!("{flags:#x}"),
         "XMemAllocatePhysicalPages: allocated"
     );
-    // Every page of a section committed whole is committed.
-    let committed = (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 })).collect();
+    // Whole-committed sections need no per-page commit bitmap (`commit` treats
+    // an empty slice as already committed).
+    let committed: Box<[std::sync::atomic::AtomicU64]> = if whole {
+        Box::new([])
+    } else {
+        (0..n.div_ceil(64))
+            .map(|_| std::sync::atomic::AtomicU64::new(0))
+            .collect()
+    };
     let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool));
     let mut physical = physical();
     let first = physical.next_page;
     physical.next_page += n * FRAMES;
+    physical.slabs.insert(
+        first,
+        PageSlab {
+            section,
+            count: n,
+            places: vec![UNPLACED; n].into_boxed_slice(),
+            live: n,
+        },
+    );
     for index in 0..n {
-        let number = first + index * FRAMES;
-        physical.pages.insert(number, Page { section: section.clone(), place: None });
         // SAFETY: the title passes room for `n` page numbers.
-        unsafe { pages.add(index).write(number) };
+        unsafe { pages.add(index).write(first + index * FRAMES) };
     }
     1
 }
@@ -956,9 +1134,48 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
         return 0;
     }
     let mut physical = physical();
-    for i in 0..n {
+    let mut i = 0usize;
+    while i < n {
         // SAFETY: the title passes `n` page numbers.
-        physical.pages.remove(&unsafe { *pages.add(i) });
+        let page = unsafe { *pages.add(i) };
+        let empty = if let Some((&first, slab)) = physical.slabs.range_mut(..=page).next_back() {
+            let slab_end = first + slab.count * FRAMES;
+            if page < slab_end {
+                let mut emptied = None;
+                // Process consecutive pages within the same slab without repeating `BTreeMap` lookups.
+                while i < n {
+                    // SAFETY: the title passes `n` page numbers.
+                    let p = unsafe { *pages.add(i) };
+                    if p < first || p >= slab_end {
+                        break;
+                    }
+                    let diff = p - first;
+                    if diff.is_multiple_of(FRAMES) {
+                        let idx = diff / FRAMES;
+                        if idx < slab.count && slab.places[idx] != FREED {
+                            slab.places[idx] = FREED;
+                            slab.live -= 1;
+                            if slab.live == 0 {
+                                emptied = Some(first);
+                                i += 1;
+                                break;
+                            }
+                        }
+                    }
+                    i += 1;
+                }
+                emptied
+            } else {
+                i += 1;
+                None
+            }
+        } else {
+            i += 1;
+            None
+        };
+        if let Some(first) = empty {
+            physical.slabs.remove(&first);
+        }
     }
     1
 }
@@ -981,6 +1198,28 @@ fn empty_clear(physical: &Physical, base: usize, n: usize) -> bool {
     })
 }
 
+fn remapping_span(
+    physical: &Physical,
+    base: usize,
+    n: usize,
+    pages: Option<&[usize]>,
+) -> (usize, usize) {
+    let len = n * PAGE;
+    let (from, to) = reach(physical, base, len);
+    match pages {
+        None => (from, to),
+        Some(slice) => joins(
+            physical,
+            base,
+            base + len,
+            from,
+            to,
+            slice.first().copied(),
+            slice.last().copied(),
+        ),
+    }
+}
+
 /// Maps `n` pages at `address`, in place of what is mapped there; null
 /// `pages` unmaps. Returns `address`, or null if a page or the host fails.
 pub extern "system" fn XMemMapPhysicalPages(
@@ -988,60 +1227,75 @@ pub extern "system" fn XMemMapPhysicalPages(
     n: usize,
     pages: *const usize,
 ) -> *mut c_void {
+    map_physical_pages(address, n, pages, true)
+}
+
+fn map_physical_pages(
+    address: *mut c_void,
+    n: usize,
+    pages: *const usize,
+    check_shown: bool,
+) -> *mut c_void {
     let base = address as usize;
     #[cfg(feature = "diagnostics")]
     count_change(n, !pages.is_null());
-    let mut physical = physical();
-    if pages.is_null() && empty_clear(&physical, base, n) {
-        return address;
-    }
-    // Pages already shown where the title maps them are left as they are.
-    // Each change of mapping takes whole views away and maps them again,
-    // and under Wine each of those holds the lock over the process's memory
-    // map across wineserver requests, which every write-watch asking and
-    // protection change of ours waits for. Pages that stay where they are
-    // show the same bytes: nothing is told to the GPU side either.
-    if !pages.is_null() && n > 0 {
+    let unmap_only = pages.is_null();
+    let page_slice = if unmap_only {
+        None
+    } else {
         // SAFETY: the title passes `n` page numbers.
-        let wanted = unsafe { std::slice::from_raw_parts(pages, n) };
-        if shown_already(&physical, base, wanted) {
+        Some(unsafe { std::slice::from_raw_parts(pages, n) })
+    };
+    // Lock order is strictly `title_memory_remapping` before `PHYSICAL`:
+    // compute the guarded span under `PHYSICAL`, release `PHYSICAL` before
+    // waiting for concurrent readers in place, then re-acquire `PHYSICAL` and
+    // verify the current span still lies inside the waited union.
+    let (mut wait_from, mut wait_to) = {
+        let physical = physical();
+        if unmap_only && empty_clear(&physical, base, n) {
+            return address;
+        }
+        if let Some(wanted) = page_slice
+            && check_shown
+            && !wanted.is_empty()
+            && shown_already(&physical, base, wanted)
+        {
             victory_gpu::mapping_note(3, n as u64);
             return address;
         }
-    }
-    // Until the pages are mapped again: `unmap` takes whole views away and
-    // maps what stays of them again, and a mapped view is a reservation
-    // until it is committed. A read of title memory in place must not fall
-    // into that gap (`victory_gpu::title_memory_remapping`); reads of other
-    // bytes go on.
-    //
-    // The table is held across that wait, so a change that waits for a
-    // reader in place stops every other mapping call (and `mapped_pages`
-    // gives nothing) until the read ends. What that costs is the log's
-    // "ms of them waiting for reads in place" on the line of changes of
-    // title memory's mapping. No exception handler needs the table
-    // (`alias_pool_pages`), so a fault never waits on it. When
-    // that figure is no longer zero, the steps that lift it: under the table,
-    // compute the range and whether it is shown already; let the table go;
-    // wait for the readers holding nothing; take the table again and compute
-    // the range again; go on if it lies inside the range waited for, else
-    // wait again over the union of the two. The lock order is then the
-    // spans' wait before the table, never the table and then the wait.
-    let (from, to) = reach(&physical, base, n * PAGE);
-    let (from, to) = if pages.is_null() { (from, to) } else { joins(&physical, from, to) };
-    let changing = victory_gpu::title_memory_remapping(from, to - from);
+        remapping_span(&physical, base, n, page_slice)
+    };
+    let (changing, mut physical) = loop {
+        let changing = victory_gpu::title_memory_remapping(wait_from, wait_to - wait_from);
+        let physical = physical();
+        if unmap_only && empty_clear(&physical, base, n) {
+            return address;
+        }
+        if let Some(wanted) = page_slice
+            && check_shown
+            && !wanted.is_empty()
+            && shown_already(&physical, base, wanted)
+        {
+            victory_gpu::mapping_note(3, n as u64);
+            return address;
+        }
+        let (from, to) = remapping_span(&physical, base, n, page_slice);
+        if from >= wait_from && to <= wait_to {
+            break (changing, physical);
+        }
+        drop(physical);
+        drop(changing);
+        wait_from = wait_from.min(from);
+        wait_to = wait_to.max(to);
+    };
     unmap(&mut physical, base, n * PAGE);
-    if pages.is_null() {
+    let Some(pages) = page_slice else {
         return address;
-    }
-    // SAFETY: the title passes `n` page numbers.
-    let pages = unsafe { std::slice::from_raw_parts(pages, n) };
+    };
     // Pages mapped for the first time take their places by their
-    // addresses (`Physical::slice`).
+    // addresses (`Physical::ensure_placed_slice`).
     let wanted = physical.wanted(base);
-    for (k, page) in pages.iter().enumerate() {
-        physical.slice(*page, wanted.map(|w| w + k));
-    }
+    physical.ensure_placed_slice(pages, wanted);
     let mut i = 0;
     while i < n {
         let Some(first) = physical.placed(pages[i]) else {
@@ -1049,26 +1303,37 @@ pub extern "system" fn XMemMapPhysicalPages(
             return std::ptr::null_mut();
         };
         // One view per run of consecutive slices of one section.
-        let run = 1 + pages[i + 1..]
-            .iter()
-            .zip(1..)
-            .take_while(|&(page, k)| {
-                physical.placed(*page).is_some_and(|s| {
-                    Arc::ptr_eq(&s.section, &first.section) && s.index == first.index + k
-                })
-            })
-            .count();
-        if let Some(next) = pages.get(i + run).and_then(|page| physical.placed(*page)) {
-            let why = if Arc::ptr_eq(&next.section, &first.section) {
-                victory_gpu::ViewShort::Place
-            } else {
-                victory_gpu::ViewShort::Section
-            };
+        let (run, next_why) = {
+            let mut cursor = SlabCursor::new();
+            let mut run = 1usize;
+            while i + run < n {
+                if let Some((sec, idx)) = cursor.placed_ref(&physical.slabs, pages[i + run])
+                    && Arc::ptr_eq(sec, &first.section)
+                    && idx == first.index + run
+                {
+                    run += 1;
+                } else {
+                    break;
+                }
+            }
+            let next_why = pages
+                .get(i + run)
+                .and_then(|&page| cursor.placed_ref(&physical.slabs, page))
+                .map(|(next_sec, _)| {
+                    if Arc::ptr_eq(next_sec, &first.section) {
+                        victory_gpu::ViewShort::Place
+                    } else {
+                        victory_gpu::ViewShort::Section
+                    }
+                });
+            (run, next_why)
+        };
+        if let Some(why) = next_why {
             victory_gpu::title_memory_view_short(why, 1);
         }
         if let Err(error) = map_joined(&mut physical, base + i * PAGE, run * PAGE, first) {
-            drop(changing);
             drop(physical);
+            drop(changing);
             // SAFETY: report the original mapping failure after all recovery and cleanup.
             unsafe { SetLastError(error) };
             return std::ptr::null_mut();
@@ -1140,6 +1405,7 @@ fn mapped_pages(from: usize, to: usize, out: &mut Vec<(usize, [usize; 2])>) -> b
 /// Whether every page of `pages` is shown at `base` on, page after page, by
 /// the views mapped now: mapping them there again changes nothing.
 fn shown_already(physical: &Physical, base: usize, pages: &[usize]) -> bool {
+    let mut cursor = SlabCursor::new();
     let mut k = 0usize;
     while k < pages.len() {
         let at = base + k * PAGE;
@@ -1157,10 +1423,10 @@ fn shown_already(physical: &Physical, base: usize, pages: &[usize]) -> bool {
         }
         let mut expected_idx = slice.index + (at - start) / PAGE;
         for &page in &pages[k..k + run] {
-            let Some(want) = physical.placed(page) else {
+            let Some((want_sec, want_idx)) = cursor.placed_ref(&physical.slabs, page) else {
                 return false;
             };
-            if !Arc::ptr_eq(&slice.section, &want.section) || expected_idx != want.index {
+            if !Arc::ptr_eq(&slice.section, want_sec) || expected_idx != want_idx {
                 return false;
             }
             expected_idx += 1;
@@ -1223,26 +1489,89 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     let clear = |i: usize| pages.is_null() || unsafe { *pages.add(i) } == 0;
     // Pages shown already where the title maps them stay out of the runs
     // (a run with one of them inside would be taken away and mapped again
-    // whole, a gap over a page that does not change).
-    let shown: Vec<bool> = {
-        let physical = physical();
-        (0..n)
-            .map(|i| {
-                // SAFETY: inside the title's `n` pages.
-                !clear(i) && shown_already(&physical, address(i) as usize, unsafe { std::slice::from_raw_parts(pages.add(i), 1) })
-            })
-            .collect()
+    // whole, a gap over a page that does not change). Keep up to 512 bits on
+    // the stack and cache the enclosing view across consecutive addresses.
+    let words = n.div_ceil(64);
+    let mut inline_shown = [0u64; 8];
+    let mut heap_shown = Vec::new();
+    let shown_bits: &mut [u64] = if words <= inline_shown.len() {
+        &mut inline_shown[..words]
+    } else {
+        heap_shown.resize(words, 0);
+        &mut heap_shown
     };
+    let mut inline_empty = [0u64; 8];
+    let mut heap_empty = Vec::new();
+    let empty_bits: &mut [u64] = if words <= inline_empty.len() {
+        &mut inline_empty[..words]
+    } else {
+        heap_empty.resize(words, 0);
+        &mut heap_empty
+    };
+    if n > 0 {
+        let physical = physical();
+        let mut cursor = SlabCursor::new();
+        let mut v_start = 0usize;
+        let mut v_end = 0usize;
+        let mut v_slice: Option<&Slice> = None;
+        let mut saw_non_clear = false;
+        for i in 0..n {
+            let at = address(i) as usize;
+            if at == 0 || !at.is_multiple_of(PAGE) {
+                continue;
+            }
+            if !(at >= v_start && at < v_end) {
+                if let Some((&start, &(size, ref slice))) = physical
+                    .views
+                    .range(..=at)
+                    .next_back()
+                    .filter(|(s, (sz, _))| at < **s + *sz)
+                {
+                    (v_start, v_end, v_slice) = (start, start + size, Some(slice));
+                } else {
+                    (v_start, v_end, v_slice) = (0, 0, None);
+                }
+            }
+            if clear(i) {
+                // Already unmapped: skip without re-locking `PHYSICAL` per clear run.
+                // Once any earlier entry in the same scatter call mapped a page, defer
+                // to `map_physical_pages` in case this clear targets a duplicate address.
+                if !saw_non_clear && v_slice.is_none() {
+                    empty_bits[i / 64] |= 1u64 << (i % 64);
+                }
+                continue;
+            }
+            saw_non_clear = true;
+            if let Some(slice) = v_slice {
+                // SAFETY: inside the title's `n` pages.
+                let page = unsafe { *pages.add(i) };
+                let want_idx = slice.index + (at - v_start) / PAGE;
+                if let Some((sec, idx)) = cursor.placed_ref(&physical.slabs, page)
+                    && Arc::ptr_eq(&slice.section, sec)
+                    && idx == want_idx
+                {
+                    shown_bits[i / 64] |= 1u64 << (i % 64);
+                }
+            }
+        }
+    }
+    let is_shown = |i: usize| (shown_bits[i / 64] >> (i % 64)) & 1 != 0;
+    let is_empty_clear = |i: usize| (empty_bits[i / 64] >> (i % 64)) & 1 != 0;
+    let is_skipped = |i: usize| is_shown(i) || is_empty_clear(i);
     let mut i = 0;
     while i < n {
-        if shown[i] {
+        if is_shown(i) {
             victory_gpu::mapping_note(3, 1);
+            i += 1;
+            continue;
+        }
+        if is_empty_clear(i) {
             i += 1;
             continue;
         }
         let mut run = 1;
         while i + run < n
-            && !shown[i + run]
+            && !is_skipped(i + run)
             && address(i + run) as usize == address(i) as usize + run * PAGE
             && clear(i + run) == clear(i)
         {
@@ -1250,7 +1579,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         }
         // SAFETY: inside the title's `n` pages.
         let page = if clear(i) { std::ptr::null() } else { unsafe { pages.add(i) } };
-        if XMemMapPhysicalPages(address(i), run, page).is_null() {
+        if map_physical_pages(address(i), run, page, false).is_null() {
             return 0;
         }
         i += run;
@@ -1283,26 +1612,39 @@ fn map_joined(
 ) -> Result<(), u32> {
     let fresh = (base, base + len);
     let mut joined = 0;
-    if let Some((&at, (size, s))) = physical.views.range(..base).next_back()
-        && at + size == base
-        && size + len <= VIEW_MOST
-        && Arc::ptr_eq(&s.section, &slice.section)
-        && s.index + size / PAGE == slice.index
-    {
-        // Same section. Keep our reference and move its start back.
-        (base, len, slice.index) = (at, len + size, s.index);
-        lift(physical, at);
-        joined += 1;
-    }
-    if let Some((size, s)) = physical.views.get(&(base + len))
-        && size + len <= VIEW_MOST
-        && Arc::ptr_eq(&s.section, &slice.section)
-        && s.index == slice.index + len / PAGE
-    {
-        let size = *size;
-        lift(physical, base + len);
-        len += size;
-        joined += 1;
+    // Buddy/doubling coalescing: only lift a neighbour when `size <= len`,
+    // then cascade so sequential single-page fills collapse to `VIEW_MOST`
+    // in O(N log N) page remaps instead of O(N^2).
+    loop {
+        let mut step = false;
+        if let Some((&at, (size, s))) = physical.views.range(..base).next_back()
+            && at + size == base
+            && *size <= len
+            && *size + len <= VIEW_MOST
+            && Arc::ptr_eq(&s.section, &slice.section)
+            && s.index + *size / PAGE == slice.index
+        {
+            let size = *size;
+            (base, len, slice.index) = (at, len + size, s.index);
+            lift(physical, at);
+            joined += 1;
+            step = true;
+        }
+        if let Some((size, s)) = physical.views.get(&(base + len))
+            && *size <= len
+            && *size + len <= VIEW_MOST
+            && Arc::ptr_eq(&s.section, &slice.section)
+            && s.index == slice.index + len / PAGE
+        {
+            let size = *size;
+            lift(physical, base + len);
+            len += size;
+            joined += 1;
+            step = true;
+        }
+        if !step {
+            break;
+        }
     }
     if joined == 0 {
         return map(physical, base, len, slice, fresh);
@@ -1362,21 +1704,84 @@ fn map_lifted(
     Err(original)
 }
 
-/// The bytes a mapping of `[from, to)` changes with the neighbours
-/// [`map_joined`] may join: the view ending at `from` and the one starting
-/// at `to`, where they could still grow.
-fn joins(physical: &Physical, from: usize, to: usize) -> (usize, usize) {
+/// The bytes a mapping of `[base, base_end)` (reaching `[from, to)` after view
+/// cuts) changes with the neighbours [`map_joined`] may join (including buddy
+/// cascades up to `< VIEW_MOST` on either side, skipping neighbours larger than
+/// `VIEW_MOST / 2` or provably non-contiguous with already-placed edge pages).
+fn joins(
+    physical: &Physical,
+    base: usize,
+    base_end: usize,
+    from: usize,
+    to: usize,
+    first_page: Option<usize>,
+    last_page: Option<usize>,
+) -> (usize, usize) {
+    let base_len = base_end - base;
+    let left_want = first_page.and_then(|p| physical.placed_ref(p));
+    let right_want = last_page.and_then(|p| physical.placed_ref(p));
+    const MAX_LIFT: usize = VIEW_MOST / 2;
+    // Upper bound on `len` reachable inside `map_joined` via buddy doubling
+    // (`size <= len` and `size + len <= VIEW_MOST`), accounting for any cut
+    // tails left by `unmap` on either side without over-expanding past
+    // unliftable larger neighbours.
+    let left_tail = base - from;
+    let right_tail = to - base_end;
+    let mut cur_len = base_len;
+    let (mut added_left, mut added_right) = (false, false);
     let mut reach = (from, to);
-    if let Some((&at, &(size, _))) = physical.views.range(..from).next_back()
-        && at + size == from
-        && size < VIEW_MOST
-    {
-        reach.0 = at;
-    }
-    if let Some(&(size, _)) = physical.views.get(&to)
-        && size < VIEW_MOST
-    {
-        reach.1 = to + size;
+    loop {
+        let mut extended = false;
+        if !added_left
+            && left_tail > 0
+            && left_tail <= cur_len
+            && cur_len.saturating_add(left_tail) <= VIEW_MOST
+        {
+            cur_len += left_tail;
+            added_left = true;
+            extended = true;
+        }
+        if !added_right
+            && right_tail > 0
+            && right_tail <= cur_len
+            && cur_len.saturating_add(right_tail) <= VIEW_MOST
+        {
+            cur_len += right_tail;
+            added_right = true;
+            extended = true;
+        }
+        let max_lift = cur_len.min(MAX_LIFT);
+        if from - reach.0 < VIEW_MOST
+            && let Some((&at, &(size, ref s))) = physical.views.range(..reach.0).next_back()
+            && at + size == reach.0
+            && size <= max_lift
+            && (from - at) < VIEW_MOST
+            && (reach.0 != base
+                || left_want.is_none_or(|(sec, idx)| {
+                    Arc::ptr_eq(&s.section, sec) && s.index + size / PAGE == idx
+                }))
+        {
+            reach.0 = at;
+            cur_len = cur_len.saturating_add(size);
+            extended = true;
+        }
+        let max_lift = cur_len.min(MAX_LIFT);
+        if reach.1 - to < VIEW_MOST
+            && let Some(&(size, ref s)) = physical.views.get(&reach.1)
+            && size <= max_lift
+            && (reach.1 + size - to) < VIEW_MOST
+            && (reach.1 != base_end
+                || right_want.is_none_or(|(sec, idx)| {
+                    Arc::ptr_eq(&s.section, sec) && s.index == idx + 1
+                }))
+        {
+            reach.1 += size;
+            cur_len = cur_len.saturating_add(size);
+            extended = true;
+        }
+        if !extended {
+            break;
+        }
     }
     reach
 }
@@ -1496,6 +1901,8 @@ fn map(
     // If that fails the belief was wrong; it is forgotten and the mapping
     // goes on as it would have: split, map.
     let mut view = Err(0);
+    let mut joined_ok = false;
+    let mut join_tried = false;
     if physical.placeholders.exact(base, len) {
         victory_gpu::mapping_note(4, 1);
         view = replace();
@@ -1503,8 +1910,18 @@ fn map(
             victory_gpu::mapping_note(5, 1);
             physical.placeholders.forget(base, len);
         }
+    } else if len > PAGE && physical.placeholders.spans_multiple(base, len) {
+        // Known multi-placeholder span: join directly instead of paying two
+        // guaranteed-failing Split + MapViewOfFile3 syscalls first.
+        join_tried = true;
+        if join(physical, base, len) {
+            joined_ok = true;
+            view = replace();
+        } else {
+            physical.placeholders.forget(base, len);
+        }
     }
-    if view.is_err() {
+    if view.is_err() && !joined_ok {
         // SAFETY: splits the placeholder around the range (failing
         // harmlessly when the range is the whole placeholder or lies over
         // several); acts only on placeholders.
@@ -1521,7 +1938,7 @@ fn map(
     // A range of several pages may lie over several placeholders (pages
     // taken away one by one leave one each, and the split above only works
     // inside one): they are joined into one, which the view replaces.
-    if view.is_err() && len > PAGE && join(physical, base, len) {
+    if view.is_err() && !joined_ok && !join_tried && len > PAGE && join(physical, base, len) {
         view = replace();
     }
     // Still not: page by page, each inside the placeholder that holds it.
@@ -1572,23 +1989,35 @@ fn map(
     Ok(())
 }
 
+fn each_word_mask(start: usize, end: usize) -> impl Iterator<Item = (usize, u64)> {
+    let first = start / 64;
+    let last = (end - 1) / 64;
+    (first..=last).map(move |w| {
+        let lo = if w == first { start % 64 } else { 0 };
+        let hi = if w == last { (end - 1) % 64 } else { 63 };
+        let width = hi - lo + 1;
+        let mask = if width == 64 { u64::MAX } else { ((1u64 << width) - 1) << lo };
+        (w, mask)
+    })
+}
+
 /// Commits the section pages a view shows, `slice` and those after it (once
 /// per page, whichever view: a page committed through one view is committed
 /// in the section, for all).
 fn commit(base: usize, len: usize, slice: &Slice) -> Result<(), u32> {
     use std::sync::atomic::Ordering::{Acquire, Release};
-    let pages = slice.index..slice.index + len.div_ceil(PAGE);
-    if slice.section.4 {
+    let end = slice.index + len.div_ceil(PAGE);
+    if slice.section.4 || slice.section.1.is_empty() || slice.index >= end {
         return Ok(());
     }
     let committed = &slice.section.1;
-    if pages.clone().all(|i| committed[i / 64].load(Acquire) >> (i % 64) & 1 != 0) {
+    if each_word_mask(slice.index, end).all(|(w, mask)| committed[w].load(Acquire) & mask == mask) {
         return Ok(());
     }
     // SAFETY: `[base, base + len)` is a view of a reserved section.
     if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
-        for i in pages {
-            committed[i / 64].fetch_or(1 << (i % 64), Release);
+        for (w, mask) in each_word_mask(slice.index, end) {
+            committed[w].fetch_or(mask, Release);
         }
         return Ok(());
     }
@@ -1674,11 +2103,25 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         .next_back()
         .filter(|(at, (size, _))| *at + size > base)
         .map(|(at, _)| *at);
-    let hit: Vec<usize> = first
+    let mut hit_small = [0usize; 8];
+    let mut hit_small_len = 0usize;
+    let mut hit_overflow = Vec::new();
+    for at in first
         .into_iter()
         .chain(physical.views.range(base + 1..end).map(|(at, _)| *at))
-        .collect();
-    for at in hit {
+    {
+        if hit_small_len < hit_small.len() {
+            hit_small[hit_small_len] = at;
+            hit_small_len += 1;
+        } else {
+            hit_overflow.push(at);
+        }
+    }
+    for at in hit_small[..hit_small_len]
+        .iter()
+        .copied()
+        .chain(hit_overflow)
+    {
         let Some((size, slice)) = physical.views.remove(&at) else {
             continue;
         };

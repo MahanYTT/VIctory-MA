@@ -246,11 +246,36 @@ fn chain_hash(prev: &[u8; 32], packet: &[u8]) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
+/// Identity hasher for BLAKE3-keyed [`PcmKey`]: reads `chain_hash[1..9]`
+/// (orthogonal to the 4-bit shard index `chain_hash[0] & 15`) and mixes in
+/// `channels`, avoiding redundant SipHash-1-3 over an existing BLAKE3 digest.
+#[derive(Default)]
+struct PcmKeyHasher(u64);
+
+impl std::hash::Hasher for PcmKeyHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        if bytes.len() == 32 {
+            let h = u64::from_ne_bytes(bytes[1..9].try_into().unwrap());
+            self.0 ^= h;
+        } else {
+            for &b in bytes {
+                self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct PcmShard {
     used: usize,
     order: VecDeque<PcmKey>,
-    entries: HashMap<PcmKey, (Arc<[f32]>, bool)>,
+    entries: HashMap<PcmKey, (Arc<[f32]>, bool), std::hash::BuildHasherDefault<PcmKeyHasher>>,
 }
 
 impl PcmShard {
@@ -261,6 +286,7 @@ impl PcmShard {
     }
 
     fn insert(&mut self, key: PcmKey, pcm: Arc<[f32]>, budget: usize) {
+        use std::collections::hash_map::Entry;
         let cost = std::mem::size_of_val::<[f32]>(&pcm);
         if cost == 0 || cost > budget || self.entries.contains_key(&key) {
             return;
@@ -269,13 +295,12 @@ impl PcmShard {
             let Some(old) = self.order.pop_front() else {
                 return;
             };
-            if let Some((_, referenced)) = self.entries.get_mut(&old)
-                && std::mem::take(referenced)
-            {
-                self.order.push_back(old);
-                continue;
-            }
-            if let Some((evicted, _)) = self.entries.remove(&old) {
+            if let Entry::Occupied(mut occ) = self.entries.entry(old) {
+                if std::mem::take(&mut occ.get_mut().1) {
+                    self.order.push_back(old);
+                    continue;
+                }
+                let (evicted, _) = occ.remove();
                 self.used = self.used.saturating_sub(std::mem::size_of_val::<[f32]>(&evicted));
             }
         }
@@ -330,9 +355,11 @@ struct Stream {
     decoder: Decoder,
     prefix_hash: [u8; 32],
     packet_index: u32,
-    /// Raw packets served from the PCM cache since the decoder last ran.
-    /// Replayed lazily only if a later packet in this same stream misses cache.
-    deferred: Vec<Vec<u8>>,
+    /// Flat zero-alloc arena of raw packets served from the PCM cache since the
+    /// decoder last ran. Replayed lazily only if a later packet in this same
+    /// stream misses cache.
+    deferred_bytes: Vec<u8>,
+    deferred_lens: Vec<u32>,
     live: bool,
 }
 
@@ -342,7 +369,8 @@ impl Stream {
             decoder,
             prefix_hash: [0u8; 32],
             packet_index: 0,
-            deferred: Vec::new(),
+            deferred_bytes: Vec::new(),
+            deferred_lens: Vec::new(),
             live: !cache_enabled,
         }
     }
@@ -351,15 +379,37 @@ impl Stream {
         self.decoder.reset_state();
         self.prefix_hash = [0u8; 32];
         self.packet_index = 0;
-        self.deferred.clear();
+        self.deferred_bytes.clear();
+        self.deferred_lens.clear();
         self.live = !cache_enabled;
     }
 
+    #[inline]
+    fn push_deferred(&mut self, packet: &[u8]) {
+        self.deferred_bytes.extend_from_slice(packet);
+        self.deferred_lens.push(packet.len() as u32);
+    }
+
+    #[inline]
+    fn clear_deferred(&mut self) {
+        self.deferred_bytes.clear();
+        self.deferred_lens.clear();
+    }
+
     fn replay_deferred(&mut self, pcm: &mut [f32]) -> Result<(), String> {
-        for packet in self.deferred.drain(..) {
-            let _ = self.decoder.decode(&packet, MAX_FRAMES, pcm)?;
+        let mut off = 0usize;
+        let mut res = Ok(());
+        for len in self.deferred_lens.drain(..) {
+            let end = off + len as usize;
+            if res.is_ok()
+                && let Err(e) = self.decoder.decode(&self.deferred_bytes[off..end], MAX_FRAMES, pcm)
+            {
+                res = Err(e);
+            }
+            off = end;
         }
-        Ok(())
+        self.deferred_bytes.clear();
+        res
     }
 }
 
@@ -367,7 +417,7 @@ struct Shared {
     event: usize,
     options: u32,
     streams: Vec<Mutex<Option<Stream>>>,
-    spare: Mutex<Vec<Decoder>>,
+    spare: Mutex<Vec<Stream>>,
     /// Commands queued and not yet run: disconnecting waits for them.
     in_flight: AtomicU32,
     /// Signalled results done and not yet dequeued (upstream `#3858`).
@@ -378,6 +428,7 @@ struct State {
     /// Results not yet dequeued, per stream.
     queued: Vec<u32>,
     results: VecDeque<Arc<Slot>>,
+    free_slots: Vec<Arc<Slot>>,
     commands: u32,
     dequeued: u32,
 }
@@ -388,12 +439,12 @@ struct Slot {
     result: UnsafeCell<ApuResult>,
 }
 
-// SAFETY: enqueue initializes a fresh slot and gives exactly one non-Clone
-// Job to run (inline fallback only receives an unsent job). Only that job
-// accesses result until it publishes done with Release, including on decode
-// failure or caught panic. The queue reads only after an Acquire of true and
-// pops once under the state lock. Slots are never reset. Counting, dropping
-// a job and disconnecting never read the cell; each owner keeps an Arc alive.
+// SAFETY: enqueue initializes a fresh (or uniquely owned `Arc::get_mut`
+// recycled) slot and gives exactly one non-Clone Job to run (inline fallback
+// only receives an unsent job). Only that job accesses result until it
+// publishes done with Release, including on decode failure or caught panic.
+// The queue reads only after an Acquire of true and pops once under the state
+// lock. Slots are only recycled once `Arc::get_mut` proves unique ownership.
 unsafe impl Sync for Slot {}
 
 impl Slot {
@@ -482,12 +533,12 @@ fn execute(shared: &Shared, stream: usize, command: Command, before: ApuResult) 
                     let mut spare = shared.spare.lock().unwrap_or_else(|e| e.into_inner());
                     spare
                         .iter()
-                        .rposition(|d| d.channels() == channels as usize)
+                        .rposition(|s| s.decoder.channels() == channels as usize)
                         .map(|at| spare.swap_remove(at))
                 };
-                if let Some(mut d) = reused {
-                    d.reset_state();
-                    *slot = Some(Stream::new(d, cache_on));
+                if let Some(mut s) = reused {
+                    s.reset(cache_on);
+                    *slot = Some(s);
                     S_OK
                 } else {
                     match Decoder::new(48_000, channels as usize) {
@@ -504,8 +555,9 @@ fn execute(shared: &Shared, stream: usize, command: Command, before: ApuResult) 
             };
         }
         Command::Deactivate => {
-            if let Some(s) = slot.take() {
-                shared.spare.lock().unwrap_or_else(|e| e.into_inner()).push(s.decoder);
+            if let Some(mut s) = slot.take() {
+                s.clear_deferred();
+                shared.spare.lock().unwrap_or_else(|e| e.into_inner()).push(s);
             }
         }
         Command::Reset => {
@@ -597,6 +649,7 @@ pub extern "system" fn XApuConnect(
         state: Mutex::new(State {
             queued: vec![0; streams],
             results: VecDeque::with_capacity(streams * input.commands_per_stream as usize),
+            free_slots: Vec::new(),
             commands: 0,
             dequeued: 0,
         }),
@@ -658,19 +711,26 @@ pub extern "system" fn XApuEnqueueCommand(
         }
         _ => return INVALID_COMMAND,
     };
-    enqueue(connection, id, parsed, |commands, job| {
+    let mut fallback: Option<Job> = None;
+    let hr = enqueue(connection, id, parsed, |commands, job| {
         if !total.is_null() {
             // SAFETY: optional out parameter.
             unsafe { total.write(commands) };
         }
         if connection.asynchronous {
             if let Err(job) = workers().send(stream, job) {
-                run(job);
+                fallback = Some(job);
             }
         } else {
-            run(job);
+            fallback = Some(job);
         }
-    })
+    });
+    // Run sync/fallback Opus decode strictly outside `connection.state` so
+    // concurrent `XApuEnqueueCommand` / `XApuDequeueResult` calls never stall.
+    if let Some(job) = fallback {
+        run(job);
+    }
+    hr
 }
 
 fn enqueue(
@@ -681,27 +741,40 @@ fn enqueue(
 ) -> HRESULT {
     let stream = id.stream as usize;
     let signal = id.options & SIGNAL != 0;
-    let slot = Arc::new(Slot {
-        signal,
-        done: AtomicBool::new(false),
-        result: UnsafeCell::new(ApuResult {
-            id,
-            state: 0,
-            state_data: 0,
-            usec: 0,
-            error: S_OK,
-            frames: 0,
-            output_length: 0,
-            output: std::ptr::null_mut(),
-            pitch: 1.0,
-            input_length: 0,
-            input: std::ptr::null(),
-        }),
-    });
     let mut state = lock(connection);
     if state.queued[stream] >= connection.per_stream {
         return QUEUE_FULL;
     }
+    let fresh_result = ApuResult {
+        id,
+        state: 0,
+        state_data: 0,
+        usec: 0,
+        error: S_OK,
+        frames: 0,
+        output_length: 0,
+        output: std::ptr::null_mut(),
+        pitch: 1.0,
+        input_length: 0,
+        input: std::ptr::null(),
+    };
+    let slot = match state.free_slots.pop().and_then(|mut s| {
+        if let Some(slot_mut) = Arc::get_mut(&mut s) {
+            slot_mut.signal = signal;
+            *slot_mut.done.get_mut() = false;
+            *slot_mut.result.get_mut() = fresh_result;
+            Some(s)
+        } else {
+            None
+        }
+    }) {
+        Some(s) => s,
+        None => Arc::new(Slot {
+            signal,
+            done: AtomicBool::new(false),
+            result: UnsafeCell::new(fresh_result),
+        }),
+    };
     state.queued[stream] += 1;
     state.commands = state.commands.wrapping_add(1);
     state.results.push_back(Arc::clone(&slot));
@@ -765,7 +838,7 @@ fn process(
         if let Some(hit) = cache.and_then(|c| c.get(&key)) {
             stream.prefix_hash = hash;
             stream.packet_index += 1;
-            stream.deferred.push(packet.to_vec());
+            stream.push_deferred(packet);
             Some(hit)
         } else {
             None
@@ -777,7 +850,7 @@ fn process(
     let (decoded, samples): (usize, &[f32]) = if let Some(ref hit) = cached_hit {
         (hit.len() / channels, hit.as_ref())
     } else {
-        if !stream.deferred.is_empty()
+        if !stream.deferred_lens.is_empty()
             && let Err(e) = stream.replay_deferred(&mut pcm[..needed])
         {
             odd(
@@ -813,7 +886,7 @@ fn process(
             }
         } else {
             stream.live = true;
-            stream.deferred.clear();
+            stream.clear_deferred();
         }
         (decoded, &pcm[..decoded * channels])
     };
@@ -823,18 +896,40 @@ fn process(
         .min(command.frame_count as usize)
         .min(output_length as usize / (4 * channels));
     let kept = &samples[first * channels..(first + frames) * channels];
-    // SAFETY: `frames` is capped by the output byte length, and the guest
-    // buffer can be unaligned.
-    let write = |at: usize, value: f32| unsafe {
-        output
-            .add(at * 4)
-            .cast::<[u8; 4]>()
-            .write_unaligned(value.to_le_bytes());
-    };
     if options & DEINTERLEAVED_OUTPUT != 0 && channels == 2 {
-        for (i, frame) in kept.as_chunks::<2>().0.iter().enumerate() {
-            write(i, frame[0]);
-            write(frames + i, frame[1]);
+        // Deinterleave through disjoint stack chunks so LLVM auto-vectorizes
+        // the shuffle without byte-aliasing against `output`, while still
+        // supporting arbitrary unaligned guest `output` pointers.
+        const CHUNK: usize = 256;
+        let mut left = [0.0f32; CHUNK];
+        let mut right = [0.0f32; CHUNK];
+        let mut done = 0usize;
+        for pairs in kept.as_chunks::<2>().0.chunks(CHUNK) {
+            let n = pairs.len();
+            for (i, &frame) in pairs.iter().enumerate() {
+                #[cfg(target_endian = "little")]
+                {
+                    left[i] = frame[0];
+                    right[i] = frame[1];
+                }
+                #[cfg(target_endian = "big")]
+                {
+                    left[i] = f32::from_bits(frame[0].to_bits().swap_bytes());
+                    right[i] = f32::from_bits(frame[1].to_bits().swap_bytes());
+                }
+            }
+            let bytes = n * 4;
+            // SAFETY: `frames` is capped by `output_length / (4 * channels)`,
+            // `done + n <= frames`, and stack `left`/`right` are disjoint from `output`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(left.as_ptr().cast::<u8>(), output.add(done * 4), bytes);
+                std::ptr::copy_nonoverlapping(
+                    right.as_ptr().cast::<u8>(),
+                    output.add((frames + done) * 4),
+                    bytes,
+                );
+            }
+            done += n;
         }
     } else {
         // SAFETY: PCM and guest output are disjoint, with room for the kept samples.
@@ -885,7 +980,7 @@ pub extern "system" fn XApuDequeueResult(handle: *mut Connection, out: *mut ApuR
     if !state.results.front().is_some_and(|s| s.is_done()) {
         return PENDING_RESULTS;
     }
-    let slot = state.results.pop_front().expect("checked front");
+    let mut slot = state.results.pop_front().expect("checked front");
     if slot.signal {
         connection.shared.owed.fetch_sub(1, Ordering::AcqRel);
     }
@@ -894,6 +989,9 @@ pub extern "system" fn XApuDequeueResult(handle: *mut Connection, out: *mut ApuR
     let stream = result.id.stream as usize;
     state.queued[stream] -= 1;
     state.dequeued = state.dequeued.wrapping_add(1);
+    if Arc::get_mut(&mut slot).is_some() && state.free_slots.len() < state.results.capacity() {
+        state.free_slots.push(slot);
+    }
     // SAFETY: the title passes room for one result.
     unsafe { out.write_unaligned(result) };
     S_OK
@@ -1095,16 +1193,16 @@ fn short_clip_pcm_cache_serves_identical_pcm_and_replays_on_divergence() {
     assert_eq!({ run_pkt(&mut s1, Some(&cache), &pkt_b, &mut out1_b, &mut scratch).error }, S_OK);
     assert_eq!(out1_a, ref_a);
     assert_eq!(out1_b, ref_b);
-    assert!(s1.deferred.is_empty());
+    assert!(s1.deferred_lens.is_empty());
 
     // Stream 2 hits cache for pkt_a and pkt_b (decoder skipped, tracked in deferred).
     let mut s2 = Stream::new(Decoder::new(48_000, 1).unwrap(), true);
     let mut out2_a = vec![0u8; 960 * 4];
     let mut out2_b = vec![0u8; 960 * 4];
     assert_eq!({ run_pkt(&mut s2, Some(&cache), &pkt_a, &mut out2_a, &mut scratch).error }, S_OK);
-    assert_eq!(s2.deferred.len(), 1);
+    assert_eq!(s2.deferred_lens.len(), 1);
     assert_eq!({ run_pkt(&mut s2, Some(&cache), &pkt_b, &mut out2_b, &mut scratch).error }, S_OK);
-    assert_eq!(s2.deferred.len(), 2);
+    assert_eq!(s2.deferred_lens.len(), 2);
     assert_eq!(out2_a, ref_a);
     assert_eq!(out2_b, ref_b);
 
@@ -1113,9 +1211,9 @@ fn short_clip_pcm_cache_serves_identical_pcm_and_replays_on_divergence() {
     let mut out3_a = vec![0u8; 960 * 4];
     let mut out3_c = vec![0u8; 960 * 4];
     assert_eq!({ run_pkt(&mut s3, Some(&cache), &pkt_a, &mut out3_a, &mut scratch).error }, S_OK);
-    assert_eq!(s3.deferred.len(), 1);
+    assert_eq!(s3.deferred_lens.len(), 1);
     assert_eq!({ run_pkt(&mut s3, Some(&cache), &pkt_c, &mut out3_c, &mut scratch).error }, S_OK);
-    assert!(s3.deferred.is_empty());
+    assert!(s3.deferred_lens.is_empty());
     assert_eq!(out3_a, ref_a);
     assert_eq!(out3_c, ref_c);
 

@@ -87,7 +87,7 @@
 use crate::host::HostList;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC,
@@ -209,6 +209,9 @@ unsafe impl Send for Marks {}
 pub(crate) struct OnList {
     /// What the last mark was for (0: none since the reset).
     key: AtomicU64,
+    /// Set once `marks.len() == limit()` so subsequent mark transitions skip
+    /// barrier flushes, `name()` formatting, and mutex locking.
+    full: AtomicBool,
     marks: Mutex<Marks>,
 }
 
@@ -223,6 +226,7 @@ impl OnList {
             return;
         }
         self.key.store(0, Ordering::Relaxed);
+        self.full.store(false, Ordering::Relaxed);
         let mut m = self.marks();
         m.marks.clear();
         (m.on, m.closed, m.probed) = (false, 0, false);
@@ -276,8 +280,12 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
     let scope = SCOPE.get();
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
     if list.zones.key.load(Ordering::Relaxed) != key {
-        list.flush_pending_barriers();
-        marked(&list.list, &list.zones, key, scope, name());
+        if list.zones.full.load(Ordering::Relaxed) {
+            list.zones.key.store(key, Ordering::Relaxed);
+            FULL.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        marked(Some(list), &list.list, &list.zones, key, scope, name);
     }
 }
 
@@ -289,25 +297,67 @@ pub(crate) fn own(list: &HostList, name: &'static str) {
 
 /// A mark of `zones`, the marks of `list`, open.
 fn marked(
+    host_list: Option<&HostList>,
     list: &ID3D12GraphicsCommandList,
     zones: &OnList,
     key: u64,
     scope: Option<&'static str>,
-    name: Cow<'static, str>,
+    name: impl FnOnce() -> Cow<'static, str>,
 ) {
     zones.key.store(key, Ordering::Relaxed);
+    let mut initialized = false;
+    if let Some(hl) = host_list {
+        let should_flush = {
+            let mut m = zones.marks();
+            if m.marks.is_empty() {
+                m.on = times() || victory_tracy::connected();
+                if m.on && m.stamps.is_none() {
+                    m.stamps = stamps(limit() as u32 + 2);
+                    m.on = m.stamps.is_some();
+                }
+                initialized = true;
+            }
+            if !m.on || m.closed != 0 {
+                false
+            } else if m.marks.len() >= limit() {
+                zones.full.store(true, Ordering::Relaxed);
+                FULL.fetch_add(1, Ordering::Relaxed);
+                false
+            } else {
+                true
+            }
+        };
+        if !should_flush {
+            return;
+        }
+        hl.flush_pending_barriers();
+    }
     let mut m = zones.marks();
-    if m.marks.is_empty() {
+    if !initialized && m.marks.is_empty() {
         m.on = times() || victory_tracy::connected();
         if m.on && m.stamps.is_none() {
             m.stamps = stamps(limit() as u32 + 2);
             m.on = m.stamps.is_some();
         }
     }
-    if !m.on {
+    if !m.on || m.closed != 0 {
         return;
     }
     if m.marks.len() == limit() {
+        zones.full.store(true, Ordering::Relaxed);
+        FULL.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    // Evaluate `name()` outside `zones.marks()` so any logging/locking inside
+    // the closure cannot re-enter or bloat mutex hold time.
+    drop(m);
+    let label = name();
+    let mut m = zones.marks();
+    if !m.on || m.closed != 0 {
+        return;
+    }
+    if m.marks.len() == limit() {
+        zones.full.store(true, Ordering::Relaxed);
         FULL.fetch_add(1, Ordering::Relaxed);
         return;
     }
@@ -316,7 +366,7 @@ fn marked(
         // SAFETY: an open list and its own heap.
         unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
     }
-    m.marks.push(Mark { scope, name });
+    m.marks.push(Mark { scope, name: label });
 }
 
 /// At the close of `list`, behind everything recorded into it: the last
@@ -374,6 +424,9 @@ pub(crate) struct Layer {
     list: usize,
     zones: OnList,
     queue: usize,
+    /// Set once [`layer_close`] has run on this layer so subsequent lookups do
+    /// not lock every layer's `zones.marks()` mutex.
+    closed: bool,
     /// Sent to the graphics queue at once, ahead of its submission's
     /// lists; else among them, on the submission's queue.
     ahead: bool,
@@ -419,14 +472,23 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
             };
             let zones = OnList::default();
             zones.marks().stamps = Some(stamps);
-            Layer { list: 0, zones, queue: 0, ahead: false, prepended: false, at: None, sent: Sending::default() }
+            Layer {
+                list: 0,
+                zones,
+                queue: 0,
+                closed: false,
+                ahead: false,
+                prepended: false,
+                at: None,
+                sent: Sending::default(),
+            }
         }
     };
     layer.zones.reset();
-    (layer.list, layer.queue, layer.ahead, layer.prepended, layer.at) =
-        (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, false, None);
+    (layer.list, layer.queue, layer.closed, layer.ahead, layer.prepended, layer.at) =
+        (list.as_raw() as usize, crate::queues::GRAPHICS, false, ahead, false, None);
     layer.sent = Sending::default();
-    marked(list, &layer.zones, name.as_ptr() as u64 | 1, None, Cow::Borrowed(name));
+    marked(None, list, &layer.zones, name.as_ptr() as u64 | 1, None, || Cow::Borrowed(name));
     LAYERS.with(|l| l.borrow_mut().push(layer));
 }
 
@@ -438,8 +500,9 @@ pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
     }
     let at = list.as_raw() as usize;
     LAYERS.with(|layers| {
-        if let Some(layer) = layers.borrow_mut().iter_mut().rev().find(|x| x.list == at && x.zones.marks().closed == 0) {
+        if let Some(layer) = layers.borrow_mut().iter_mut().rev().find(|x| x.list == at && !x.closed) {
             close_on(list, &layer.zones);
+            layer.closed = true;
             // (A send ahead goes to its queue right after its close.)
             if layer.ahead
                 && times()
@@ -612,18 +675,21 @@ pub(crate) fn layers_landed(layers: &mut Vec<Layer>, run: usize, sent: Sending) 
         return;
     }
     let n = layers.iter().take_while(|l| l.at.unwrap_or(0) <= run).count();
-    let done: Vec<Layer> = layers.drain(..n).collect();
-    for layer in &done {
+    if n == 0 {
+        return;
+    }
+    for layer in &layers[..n] {
         landed_on(layer.queue, &layer.zones, if layer.ahead { layer.sent } else { sent });
     }
-    SPARE.lock().unwrap_or_else(|e| e.into_inner()).extend(done);
+    SPARE.lock().unwrap_or_else(|e| e.into_inner()).extend(layers.drain(..n));
 }
 
-/// A host queue's row in the profiler, and when the profiler was last told
-/// what the queue's clock reads.
+/// A host queue's row in the profiler, and the `now_ms()` tick when the
+/// profiler was last told what the queue's clock reads.
 struct Row {
     row: victory_tracy::CardRow,
-    synced: Mutex<std::time::Instant>,
+    synced_ms: AtomicU64,
+    sync_lock: Mutex<()>,
 }
 
 /// Host queue `queue`'s row, made at its first use; the profiler is told
@@ -640,15 +706,21 @@ fn row(queue: usize) -> Option<&'static victory_tracy::CardRow> {
             if made.is_none() {
                 tracing::warn!(queue, "card time zones: none for this queue; its clock could not be read against ours");
             }
-            made.map(|row| Row { row, synced: Mutex::new(std::time::Instant::now()) })
+            made.map(|row| Row {
+                row,
+                synced_ms: AtomicU64::new(crate::host::now_ms()),
+                sync_lock: Mutex::new(()),
+            })
         })
         .as_ref()?;
-    let mut synced = row.synced.lock().unwrap_or_else(|e| e.into_inner());
-    if synced.elapsed().as_secs() >= 1
+    let now_ms = crate::host::now_ms();
+    if now_ms.saturating_sub(row.synced_ms.load(Ordering::Relaxed)) >= 1000
+        && let Ok(_guard) = row.sync_lock.try_lock()
+        && now_ms.saturating_sub(row.synced_ms.load(Ordering::Relaxed)) >= 1000
         && let Some((now, _)) = host.queue_clock(queue)
     {
         row.row.sync(now as i64);
-        *synced = std::time::Instant::now();
+        row.synced_ms.store(crate::host::now_ms(), Ordering::Relaxed);
     }
     Some(&row.row)
 }

@@ -503,11 +503,78 @@ fn unreached(address: u64, what: &str) -> ! {
     std::process::abort()
 }
 
+/// Fast non-cryptographic hasher for u64 handles (replaces SipHash-1-3).
+#[derive(Default)]
+struct HandleHasher(u64);
+
+impl std::hash::Hasher for HandleHasher {
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+    #[inline(always)]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+type HandleBuildHasher = std::hash::BuildHasherDefault<HandleHasher>;
+
+/// 512-bucket counting filter + total count eliminating mutex + hash lookups
+/// on >99% of mip/loaded releases even with hundreds of live entries.
+#[repr(align(64))]
+struct HandleFilter {
+    total: std::sync::atomic::AtomicUsize,
+    buckets: [std::sync::atomic::AtomicU32; 512],
+}
+
+impl HandleFilter {
+    const fn new() -> Self {
+        Self {
+            total: std::sync::atomic::AtomicUsize::new(0),
+            buckets: [const { std::sync::atomic::AtomicU32::new(0) }; 512],
+        }
+    }
+
+    #[inline(always)]
+    fn bucket(handle: u64) -> usize {
+        (handle.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 55) as usize
+    }
+
+    #[inline(always)]
+    fn maybe_present(&self, handle: u64) -> bool {
+        self.total.load(std::sync::atomic::Ordering::Acquire) != 0
+            && self.buckets[Self::bucket(handle)].load(std::sync::atomic::Ordering::Acquire) != 0
+    }
+
+    #[inline(always)]
+    fn inc(&self, handle: u64) {
+        self.buckets[Self::bucket(handle)].fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.total.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    #[inline(always)]
+    fn dec(&self, handle: u64) {
+        self.total.fetch_sub(1, std::sync::atomic::Ordering::Release);
+        self.buckets[Self::bucket(handle)].fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// The size each small whole handle was counted at.
-static SMALL: LazyLock<Mutex<HashMap<u64, u32>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static SMALL: LazyLock<Mutex<HashMap<u64, u32, HandleBuildHasher>>> =
+    LazyLock::new(|| Mutex::new(HashMap::with_hasher(HandleBuildHasher::default())));
+static SMALL_FILTER: HandleFilter = HandleFilter::new();
 
 /// The handles handed out for the title's CPU reader.
-static CPU_READ: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+static CPU_READ: LazyLock<Mutex<HashSet<u64, HandleBuildHasher>>> =
+    LazyLock::new(|| Mutex::new(HashSet::with_hasher(HandleBuildHasher::default())));
+static CPU_READ_FILTER: HandleFilter = HandleFilter::new();
 
 /// The title's test at a release: a rounded size that is not a multiple
 /// of 64 KiB is a small range (`(u16)size != 0`).
@@ -515,11 +582,50 @@ fn small(size: u32) -> bool {
     size as u16 != 0
 }
 
+#[derive(Clone, Copy)]
+struct CachedClassDesc {
+    valid: bool,
+    raw: [u8; 16],
+    d3d: [u32; 14],
+}
+
+impl CachedClassDesc {
+    const EMPTY: Self = Self {
+        valid: false,
+        raw: [0; 16],
+        d3d: [0; 14],
+    };
+}
+
+thread_local! {
+    static CLASS_DESC_CACHE: std::cell::RefCell<Box<[CachedClassDesc]>> =
+        std::cell::RefCell::new(vec![CachedClassDesc::EMPTY; 4096].into_boxed_slice());
+}
+
+fn class_d3d_desc(t: &At, class: Class) -> [u32; 14] {
+    let d = class.desc();
+    // SAFETY: `Class` is 56 bytes, `desc` starts at `+8`, level offsets at `+24`,
+    // so `d..d+16` lies strictly within the class table entry.
+    let raw: [u8; 16] = unsafe { get(d) };
+    let slot = (class.key() as usize) & 0xFFF;
+    CLASS_DESC_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let entry = &mut cache[slot];
+        if entry.valid && entry.raw == raw {
+            return entry.d3d;
+        }
+        let mut desc = Block::<56>::new();
+        t.d3d_desc(&mut desc, d, 8);
+        let d3d: [u32; 14] = std::array::from_fn(|i| desc.get32(4 * i));
+        *entry = CachedClassDesc { valid: true, raw, d3d };
+        d3d
+    })
+}
+
 /// A handle for the class's texture at `texinfo`: `kind`, from level entry
 /// `first`, of `size` bytes asked; `hash` the texinfo's name hash.
 fn hand_out(t: &At, kind: Kind, texinfo: usize, class: Class, first: u32, size: u32, hash: u64) -> u64 {
-    let mut desc = Block::<56>::new();
-    t.d3d_desc(&mut desc, class.desc(), 8);
+    let d3d = class_d3d_desc(t, class);
     let cpu_read = hash == t.m.globals.readback_hash;
     // The title's view of a cube in a whole range names level 0 of the
     // description shifted to the range's first level
@@ -542,7 +648,7 @@ fn hand_out(t: &At, kind: Kind, texinfo: usize, class: Class, first: u32, size: 
         texinfo,
         // SAFETY: the class entry's first qword.
         class: unsafe { get(class.0) },
-        desc: std::array::from_fn(|i| desc.get32(4 * i)),
+        desc: d3d,
         first,
         size: u64::from(size),
         cpu_read,
@@ -551,7 +657,10 @@ fn hand_out(t: &At, kind: Kind, texinfo: usize, class: Class, first: u32, size: 
     };
     let handle = layer::hand_out(&range);
     if cpu_read {
-        CPU_READ.lock().unwrap_or_else(|e| e.into_inner()).insert(handle);
+        let mut set = CPU_READ.lock().unwrap_or_else(|e| e.into_inner());
+        if set.insert(handle) {
+            CPU_READ_FILTER.inc(handle);
+        }
     }
     handle
 }
@@ -561,7 +670,10 @@ fn hand_out(t: &At, kind: Kind, texinfo: usize, class: Class, first: u32, size: 
 fn hand_out_whole(t: &At, texinfo: usize, class: Class, first: u32, size: u32, hash: u64, counter: &mut i32) -> u64 {
     let handle = hand_out(t, Kind::Whole, texinfo, class, first, size, hash);
     if small(size) {
-        SMALL.lock().unwrap_or_else(|e| e.into_inner()).insert(handle, size);
+        let mut map = SMALL.lock().unwrap_or_else(|e| e.into_inner());
+        if map.insert(handle, size).is_none() {
+            SMALL_FILTER.inc(handle);
+        }
         *counter = counter.wrapping_add(size as i32);
     }
     handle
@@ -576,8 +688,22 @@ fn release_whole(handle: u64, size: u32) -> Option<u32> {
         return None;
     }
     mips_pace::note_read_completed(handle);
-    let counted = SMALL.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
-    CPU_READ.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
+    let counted = if SMALL_FILTER.maybe_present(handle) {
+        let mut map = SMALL.lock().unwrap_or_else(|e| e.into_inner());
+        let v = map.remove(&handle);
+        if v.is_some() {
+            SMALL_FILTER.dec(handle);
+        }
+        v
+    } else {
+        None
+    };
+    if CPU_READ_FILTER.maybe_present(handle) {
+        let mut set = CPU_READ.lock().unwrap_or_else(|e| e.into_inner());
+        if set.remove(&handle) {
+            CPU_READ_FILTER.dec(handle);
+        }
+    }
     layer::release(handle);
     match counted {
         Some(bytes) if bytes != size => {
@@ -600,7 +726,12 @@ fn release_in_place(handle: u64) {
         return;
     }
     mips_pace::note_read_completed(handle);
-    CPU_READ.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
+    if CPU_READ_FILTER.maybe_present(handle) {
+        let mut set = CPU_READ.lock().unwrap_or_else(|e| e.into_inner());
+        if set.remove(&handle) {
+            CPU_READ_FILTER.dec(handle);
+        }
+    }
     layer::release(handle);
 }
 
@@ -971,8 +1102,7 @@ fn release_levels_body(t: &At, texinfo: usize, entry: Entry) -> u64 {
     if n >= cur {
         // 0x140121D40: the old whole range.
         slot.set_requested(w);
-        slot.pending().fetch_sub(1, Ordering::SeqCst);
-        if slot.pending().load(Ordering::SeqCst) == 0 {
+        if slot.pending().fetch_sub(1, Ordering::SeqCst) == 1 {
             slot.set_resident(entry.wanted());
             let first = slot.shown(class);
             if class.late_view() {
@@ -993,8 +1123,7 @@ fn release_levels_body(t: &At, texinfo: usize, entry: Entry) -> u64 {
     } else if n >= w {
         // 0x140121CD4: the old in-place memory (in place -> whole).
         slot.set_requested(w);
-        slot.pending().fetch_sub(1, Ordering::SeqCst);
-        if slot.pending().load(Ordering::SeqCst) == 0 {
+        if slot.pending().fetch_sub(1, Ordering::SeqCst) == 1 {
             slot.set_resident(entry.wanted());
             // 0x140121DF5
             t.slot_set_min_mip(texinfo, slot.shown(class));
@@ -1223,8 +1352,8 @@ extern "system" fn gpu_address(texture: u64) -> u64 {
 /// a handle, with a resource object or without one, the layer's view of
 /// the handle, then the title's publication of the slot's record. No view
 /// call carries a handle to the device.
-fn placed_view(t: &At, texture: usize, resource: &Block<56>, view: &Block<64>, slot: u64) -> u64 {
-    if layer::is_handle(texture_address(texture)) {
+fn placed_view(t: &At, address: u64, resource: &Block<56>, view: &Block<64>, slot: u64) -> u64 {
+    if layer::is_handle(address) {
         // SAFETY: the two blocks live through the call; the slot is the
         // view's, then `desc_publish_record(slot, 0)`.
         unsafe {
@@ -1240,15 +1369,16 @@ fn placed_view(t: &At, texture: usize, resource: &Block<56>, view: &Block<64>, s
 /// The view description's 16 dwords of device method 0x230 for `srv`, at
 /// the texture's address: `sub_144ECC890`, then the address (dwords
 /// 10/11) and dword 15 (-4 for description flag 0x40 of byte +0x45, else 3).
-fn view_words(t: &At, texture: usize, srv: &Block<40>) -> Block<64> {
+fn view_words(t: &At, texture: usize, srv: &Block<40>) -> (Block<64>, u64) {
     let mut view = Block::<64>::new();
     // SAFETY: `sub_144ECC890(out, srv)`; the blocks live through the call.
     unsafe { t.call2(t.m.calls.view_desc, view.at_mut() as u64, srv.at() as u64) };
-    view.u64(0x28, texture_address(texture));
+    let address = texture_address(texture);
+    view.u64(0x28, address);
     // SAFETY: the title's texture.
     let flags = unsafe { get::<u8>(texture + 0x45) };
     view.u32(0x3C, if flags & 0x40 != 0 { 0xFFFF_FFFC } else { 3 });
-    view
+    (view, address)
 }
 
 /// In place of `desc_write_texture_srv(view, texture, params) -> bool`
@@ -1392,7 +1522,7 @@ extern "system" fn write_view(view: u64, texture: u64, params: u64) -> u64 {
         return 1;
     }
     // 0x14501F686
-    let words = view_words(t, tex, &srv);
+    let (words, address) = view_words(t, tex, &srv);
     let mut resource = Block::<56>::new();
     if alias != 0 {
         // 0x14501F7FC: the resource object's own description (vt+0x50),
@@ -1416,7 +1546,7 @@ extern "system" fn write_view(view: u64, texture: u64, params: u64) -> u64 {
         t.d3d_desc(&mut resource, tex + 0x38, unsafe { get::<u16>(tex + 0xE) });
     }
     // 0x14501F6FE
-    placed_view(t, tex, &resource, &words, slot);
+    placed_view(t, address, &resource, &words, slot);
     1
 }
 
@@ -1489,7 +1619,7 @@ extern "system" fn rewrite_view(view: u64, first: u64, mode: u64) -> u64 {
         // at `first`.
         srv.u32(0x10, 0);
     }
-    let words = view_words(t, tex, &srv);
+    let (words, address) = view_words(t, tex, &srv);
     let mut resource = Block::<56>::new();
     // SAFETY: the title's texture: its bind flags (+0xE).
     t.d3d_desc(&mut resource, tex + 0x38, unsafe { get::<u16>(tex + 0xE) });
@@ -1500,7 +1630,7 @@ extern "system" fn rewrite_view(view: u64, first: u64, mode: u64) -> u64 {
         resource.u16(0x1E, resource.get_u16(0x1E).wrapping_sub(first as u16));
     }
     // 0x144ECC658
-    placed_view(t, tex, &resource, &words, slot)
+    placed_view(t, address, &resource, &words, slot)
 }
 
 /// Calls of the reader that found no plain image of its texture yet.
@@ -1860,8 +1990,23 @@ extern "system" fn release(texture: u64) -> u64 {
         put::<u64>(tex + 0x20, 0);
         if layer::is_loaded(memory) {
             layer::field_names(memory, false);
-            RAMP_IMAGES.write().unwrap_or_else(|e| e.into_inner()).remove(&memory);
-            ROWS_MISSING.lock().unwrap_or_else(|e| e.into_inner()).remove(&memory);
+            if RAMP_FILTER.maybe_present(memory) {
+                let removed = {
+                    let mut images = RAMP_IMAGES.write().unwrap_or_else(|e| e.into_inner());
+                    let v = images.remove(&memory);
+                    if v.is_some() {
+                        RAMP_FILTER.dec(memory);
+                    }
+                    v
+                };
+                drop(removed);
+            }
+            if ROWS_MISSING_FILTER.maybe_present(memory) {
+                let mut missing = ROWS_MISSING.lock().unwrap_or_else(|e| e.into_inner());
+                if missing.remove(&memory) {
+                    ROWS_MISSING_FILTER.dec(memory);
+                }
+            }
         }
     }
     0
@@ -2235,7 +2380,9 @@ unsafe fn loaded_view(texture: usize, handle: u64, title_layout: usize, function
 
 /// The colour ramp's plain images, by handle, from the first sample of a
 /// texture to its release ([`release`]).
-static RAMP_IMAGES: LazyLock<std::sync::RwLock<HashMap<u64, Box<[u8]>>>> = LazyLock::new(Default::default);
+static RAMP_IMAGES: LazyLock<std::sync::RwLock<HashMap<u64, Box<[u8]>, HandleBuildHasher>>> =
+    LazyLock::new(|| std::sync::RwLock::new(HashMap::with_hasher(HandleBuildHasher::default())));
+static RAMP_FILTER: HandleFilter = HandleFilter::new();
 
 /// The format the colour ramp reads (it leaves any other alone,
 /// 0x14077A770): four bytes a texel.
@@ -2280,8 +2427,19 @@ extern "system" fn ramp_address(memory: u64, resource: u64) -> u64 {
     let mut plain = vec![0u8; m.slice as usize].into_boxed_slice();
     // SAFETY: `plain`'s bytes.
     unsafe { lay_out(&image, m, plain.as_mut_ptr(), plain.len(), "the colour ramp") };
-    let mut images = RAMP_IMAGES.write().unwrap_or_else(|e| e.into_inner());
-    images.entry(handle).or_insert(plain).as_ptr() as u64
+    let (ptr, dropped) = {
+        let mut images = RAMP_IMAGES.write().unwrap_or_else(|e| e.into_inner());
+        match images.entry(handle) {
+            std::collections::hash_map::Entry::Occupied(e) => (e.get().as_ptr() as u64, Some(plain)),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let ptr = e.insert(plain).as_ptr() as u64;
+                RAMP_FILTER.inc(handle);
+                (ptr, None)
+            }
+        }
+    };
+    drop(dropped);
+    ptr
 }
 
 /// At the call of `tex_xg_layout_create_q(description block)` in
@@ -2441,13 +2599,23 @@ extern "system" fn rows_from_memory(object: u64) {
 }
 
 /// Warn once per handle until [`release`], but retry on each object.
-static ROWS_MISSING: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+static ROWS_MISSING: LazyLock<Mutex<HashSet<u64, HandleBuildHasher>>> =
+    LazyLock::new(|| Mutex::new(HashSet::with_hasher(HandleBuildHasher::default())));
+static ROWS_MISSING_FILTER: HandleFilter = HandleFilter::new();
 
 fn rows_memory(handle: u64, len: usize) -> Option<std::sync::Arc<[u8]>> {
     match layer::memory_start(handle, len) {
         Ok(bytes) => Some(bytes),
         Err(why) => {
-            if ROWS_MISSING.lock().unwrap_or_else(|e| e.into_inner()).insert(handle) {
+            let inserted = {
+                let mut missing = ROWS_MISSING.lock().unwrap_or_else(|e| e.into_inner());
+                let added = missing.insert(handle);
+                if added {
+                    ROWS_MISSING_FILTER.inc(handle);
+                }
+                added
+            };
+            if inserted {
                 tracing::warn!(
                     "mips: cannot read {len} bytes of loaded handle {handle:#x} at 0x14404d956 ({why}), \
                      leaving the object with no rows (said once per handle)"
@@ -2897,6 +3065,7 @@ mod row_tests {
         assert!(rows_memory(handle, 36).is_none());
         assert_eq!(&*rows_memory(handle, 32).unwrap(), &[1; 32]);
         assert!(ROWS_MISSING.lock().unwrap().remove(&handle));
+        ROWS_MISSING_FILTER.dec(handle);
         layer::field_names(handle, false);
     }
 }

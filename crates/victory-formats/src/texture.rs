@@ -31,7 +31,9 @@
 //! EXPRESS OR IMPLIED.
 
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 
 /// A swizzle mode, by its hardware number (addrlib's `ADDR_SW_*` order).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -899,8 +901,21 @@ impl Layout {
         let tile_rows = (m.height as usize).div_ceil(bh);
         let tile_cols = (m.width as usize).div_ceil(bw);
 
+        let total = depth as usize * m.height as usize * bytes;
+        const PARALLEL_MIN_BYTES: usize = 1 << 20;
+        let use_nt = {
+            #[cfg(target_arch = "x86_64")]
+            {
+                total >= PARALLEL_MIN_BYTES && has_avx2()
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                false
+            }
+        };
+
         // One row of macro-tiles (`by`) of slice `z`, into or out of `dst`,
-        // whose first byte is linear offset `dst_at` (0: all of it).
+        // whose first byte is offset `dst_at` (linear when `DETILE`, tiled when `!DETILE`).
         let tile_row = |src: &[u8], dst: &mut [u8], dst_at: usize, z: u32, by: usize| {
             let (s, inner) = self.split(first + z);
             let base = (u64::from(s) * self.slice_size + m.offset) as usize;
@@ -912,8 +927,8 @@ impl Layout {
             for bx in 0..tile_cols {
                 let x0 = bx * bw;
                 let tile_w = (m.width as usize - x0).min(bw);
-                let block_start = tile_row_base + (bx << block_log2);
-                let lin_base = linear_z + y0 * row_pitch + x0 * n - dst_at;
+                let block_start = tile_row_base + (bx << block_log2) - if DETILE { 0 } else { dst_at };
+                let lin_base = linear_z + y0 * row_pitch + x0 * n - if DETILE { dst_at } else { 0 };
                 let block = BlockCopy {
                     block_start,
                     block_bytes,
@@ -921,73 +936,559 @@ impl Layout {
                     row_pitch,
                     elem_bytes: n,
                     z_off,
+                    use_nt,
                     table,
                 };
                 copy_block::<DETILE>(src, dst, &block, tile_w, tile_h, block_log2);
             }
         };
 
-        // Multi-threaded row-band detile for large (>= 16 MiB) mips (`upstream#3635`).
-        const PARALLEL_MIN_BYTES: usize = 16 << 20;
-        let units = depth as usize * tile_rows;
-        let unit_at = |u: usize| (u / tile_rows) * depth_pitch + (u % tile_rows) * bh * row_pitch;
-        let total = depth as usize * m.height as usize * bytes;
-        // The pitch checks above guarantee that consecutive slices do not overlap.
-        let wanted = if DETILE && units >= 8 && total >= PARALLEL_MIN_BYTES {
-            std::thread::available_parallelism()
-                .map_or(1, |n| n.get())
-                .min(4)
-                .min(total / (2 << 20))
+        // For thick 3D `!DETILE`, invert `(z, bx) -> (bx, z)` so each 64 KiB
+        // macro-tile stays resident in L1/L2 while all `z_lo..z_hi` slices write it,
+        // and coalesce 4-byte `2x4x2` micro-tiles (`MICRO[2][2]`) into full 64B writes.
+        let thick_4b_coalesce = !DETILE
+            && self.thick
+            && n == 4
+            && table.strip == StripKind::SingleRow
+            && table.axes[0].get(1) == Some(&4)
+            && table.axes[1].get(1) == Some(&8)
+            && table.axes[2].get(1) == Some(&16)
+            && table.axes[1].get(2) == Some(&32);
+        let tile_slab_row = |src: &[u8], dst: &mut [u8], dst_at: usize, z_lo: u32, z_hi: u32, by: usize| {
+            let (s, _) = self.split(first + z_lo);
+            let base = (u64::from(s) * self.slice_size + m.offset) as usize;
+            let y0 = by * bh;
+            let tile_h = (m.height as usize - y0).min(bh);
+            let tile_row_base = base + ((by * blocks_per_row) << block_log2);
+            for bx in 0..tile_cols {
+                let x0 = bx * bw;
+                let tile_w = (m.width as usize - x0).min(bw);
+                let block_start = tile_row_base + (bx << block_log2) - dst_at;
+                let mut z = z_lo;
+                if thick_4b_coalesce && tile_w >= 2 && tile_h >= 4 {
+                    let full_w = tile_w & !1;
+                    let full_h = tile_h & !3;
+                    while z < z_hi {
+                        let inner = (first + z) & (self.block[2] - 1);
+                        if (inner & 1) == 0 && z + 1 < z_hi {
+                            let z_off = table.axes[2][inner as usize] as usize;
+                            let lin_z0 = z as usize * depth_pitch + y0 * row_pitch + x0 * 4;
+                            let lin_z1 = (z + 1) as usize * depth_pitch + y0 * row_pitch + x0 * 4;
+                            for ly in (0..full_h).step_by(4) {
+                                let yz = (table.axes[1][ly] as usize) | z_off;
+                                let r00 = &src[lin_z0 + ly * row_pitch..];
+                                let r01 = &src[lin_z0 + (ly + 1) * row_pitch..];
+                                let r02 = &src[lin_z0 + (ly + 2) * row_pitch..];
+                                let r03 = &src[lin_z0 + (ly + 3) * row_pitch..];
+                                let r10 = &src[lin_z1 + ly * row_pitch..];
+                                let r11 = &src[lin_z1 + (ly + 1) * row_pitch..];
+                                let r12 = &src[lin_z1 + (ly + 2) * row_pitch..];
+                                let r13 = &src[lin_z1 + (ly + 3) * row_pitch..];
+                                for lx in (0..full_w).step_by(2) {
+                                    let off = block_start + ((table.axes[0][lx] as usize) | yz);
+                                    let xb = lx * 4;
+                                    let mut line = [0u8; 64];
+                                    line[0..8].copy_from_slice(&r00[xb..xb + 8]);
+                                    line[8..16].copy_from_slice(&r01[xb..xb + 8]);
+                                    line[16..24].copy_from_slice(&r10[xb..xb + 8]);
+                                    line[24..32].copy_from_slice(&r11[xb..xb + 8]);
+                                    line[32..40].copy_from_slice(&r02[xb..xb + 8]);
+                                    line[40..48].copy_from_slice(&r03[xb..xb + 8]);
+                                    line[48..56].copy_from_slice(&r12[xb..xb + 8]);
+                                    line[56..64].copy_from_slice(&r13[xb..xb + 8]);
+                                    dst[off..off + 64].copy_from_slice(&line);
+                                }
+                            }
+                            if full_w < tile_w || full_h < tile_h {
+                                for dz in 0..2u32 {
+                                    let cz_off = table.axes[2][(inner + dz) as usize] as usize;
+                                    let lin_z = (z + dz) as usize * depth_pitch + y0 * row_pitch + x0 * 4;
+                                    for ly in 0..full_h {
+                                        let yz = (table.axes[1][ly] as usize) | cz_off;
+                                        let lin_row = lin_z + ly * row_pitch;
+                                        for lx in full_w..tile_w {
+                                            let off = block_start + ((table.axes[0][lx] as usize) | yz);
+                                            copy_run::<false>(src, dst, off, lin_row + lx * 4, 4);
+                                        }
+                                    }
+                                    for ly in full_h..tile_h {
+                                        let yz = (table.axes[1][ly] as usize) | cz_off;
+                                        let lin_row = lin_z + ly * row_pitch;
+                                        for lx in 0..tile_w {
+                                            let off = block_start + ((table.axes[0][lx] as usize) | yz);
+                                            copy_run::<false>(src, dst, off, lin_row + lx * 4, 4);
+                                        }
+                                    }
+                                }
+                            }
+                            z += 2;
+                            continue;
+                        }
+                        let z_off = table.axes[2][inner as usize] as usize;
+                        let lin_base = z as usize * depth_pitch + y0 * row_pitch + x0 * n;
+                        let block = BlockCopy {
+                            block_start,
+                            block_bytes,
+                            lin_base,
+                            row_pitch,
+                            elem_bytes: n,
+                            z_off,
+                            use_nt,
+                            table,
+                        };
+                        copy_block::<false>(src, dst, &block, tile_w, tile_h, block_log2);
+                        z += 1;
+                    }
+                } else {
+                    while z < z_hi {
+                        let inner = (first + z) & (self.block[2] - 1);
+                        let z_off = table.axes[2][inner as usize] as usize;
+                        let lin_base = z as usize * depth_pitch + y0 * row_pitch + x0 * n;
+                        let block = BlockCopy {
+                            block_start,
+                            block_bytes,
+                            lin_base,
+                            row_pitch,
+                            elem_bytes: n,
+                            z_off,
+                            use_nt,
+                            table,
+                        };
+                        copy_block::<false>(src, dst, &block, tile_w, tile_h, block_log2);
+                        z += 1;
+                    }
+                }
+            }
+        };
+
+        // Multi-threaded row-band detile/tile via persistent worker pool
+        // (eliminates per-texture CreateThread/DllMain loader-lock overhead).
+        // For `DETILE == false`, partition by `(slab, by)` so thick 3D depth
+        // slices sharing a macro-tile slab always run on the same worker.
+        if depth == 0 || tile_rows == 0 {
+            return Ok(());
+        }
+        let slab_shift = if self.thick { self.block_log2[2] } else { 0 };
+        let first_slab = first >> slab_shift;
+        let last_slab = (first + depth.saturating_sub(1)) >> slab_shift;
+        let num_slabs = (last_slab - first_slab + 1) as usize;
+        let row_bytes_tiled = blocks_per_row << block_log2;
+        let last_row_bytes = tile_cols << block_log2;
+        let units = if DETILE {
+            depth as usize * tile_rows
+        } else {
+            num_slabs * tile_rows
+        };
+        let unit_at = |u: usize| -> usize {
+            if DETILE {
+                (u / tile_rows) * depth_pitch + (u % tile_rows) * bh * row_pitch
+            } else {
+                let s = first_slab + (u / tile_rows) as u32;
+                let by = u % tile_rows;
+                (u64::from(s) * self.slice_size + m.offset) as usize + by * row_bytes_tiled
+            }
+        };
+        let run_unit = |src: &[u8], band: &mut [u8], band_start: usize, u: usize| {
+            if DETILE {
+                tile_row(src, band, band_start, (u / tile_rows) as u32, u % tile_rows);
+            } else {
+                let s = first_slab + (u / tile_rows) as u32;
+                let by = u % tile_rows;
+                let z_lo = (s << slab_shift).saturating_sub(first);
+                let z_hi = ((s + 1) << slab_shift).saturating_sub(first).min(depth);
+                if self.thick && z_hi.saturating_sub(z_lo) > 1 {
+                    tile_slab_row(src, band, band_start, z_lo, z_hi, by);
+                } else {
+                    for z in z_lo..z_hi {
+                        tile_row(src, band, band_start, z, by);
+                    }
+                }
+            }
+        };
+        let wanted = if units >= 4 && total >= PARALLEL_MIN_BYTES {
+            cached_parallelism()
+                .min(DETILE_HELPERS + 1)
+                .min((total / (256 << 10)).max(1))
                 .min(units)
         } else {
             1
         };
-        let helpers = Helpers::take(&DETILE_HELPERS_BUSY, wanted.saturating_sub(1));
-        let workers = 1 + helpers.0;
+        let mut helpers = WorkerLease::take(wanted.saturating_sub(1));
+        let workers = 1 + helpers.count();
         if workers <= 1 {
             for u in 0..units {
-                tile_row(src, dst, 0, (u / tile_rows) as u32, u % tile_rows);
+                run_unit(src, dst, 0, u);
             }
+            sfence_if_nt(use_nt);
             return Ok(());
         }
         let per_band = units.div_ceil(workers);
-        let end = need;
-        let tile_row = &tile_row;
-        std::thread::scope(|scope| {
-            let mut rest = &mut dst[..end];
-            let mut at = 0usize;
-            let mut u0 = 0usize;
-            while u0 < units {
-                let u1 = (u0 + per_band).min(units);
-                let band_end = if u1 < units { unit_at(u1) } else { end };
-                let (band, tail) = std::mem::take(&mut rest).split_at_mut(band_end - at);
-                rest = tail;
-                let band_start = at;
-                at = band_end;
-                let mut run = move || {
-                    for u in u0..u1 {
-                        tile_row(src, band, band_start, (u / tile_rows) as u32, u % tile_rows);
-                    }
-                };
-                if u1 < units {
-                    scope.spawn(run);
-                } else {
-                    run();
-                }
-                u0 = u1;
+        let total_bands = units.div_ceil(per_band);
+        let expected_helpers = total_bands.saturating_sub(1).min(helpers.count());
+        let start = if DETILE { 0 } else { unit_at(0) };
+        let end = if DETILE {
+            need
+        } else {
+            unit_at(units - 1) + last_row_bytes
+        };
+        struct BandCtx<'a, F> {
+            src: &'a [u8],
+            run_unit: &'a F,
+            use_nt: bool,
+        }
+        let ctx = BandCtx { src, run_unit: &run_unit, use_nt };
+        fn run_band<F>(ctx_ptr: *const (), dst_ptr: *mut u8, dst_len: usize, band_start: usize, u0: usize, u1: usize)
+        where
+            F: Fn(&[u8], &mut [u8], usize, usize) + Sync,
+        {
+            // SAFETY: `ctx` and `dst` stay pinned on the caller's stack until
+            // `BandWait::drop` observes every spawned worker completed; each
+            // band's `[dst_ptr .. dst_ptr + dst_len)` slice is disjoint.
+            let ctx = unsafe { &*ctx_ptr.cast::<BandCtx<'_, F>>() };
+            let band = unsafe { std::slice::from_raw_parts_mut(dst_ptr, dst_len) };
+            for u in u0..u1 {
+                (ctx.run_unit)(ctx.src, band, band_start, u);
             }
-        });
-        drop(helpers);
+            sfence_if_nt(ctx.use_nt);
+        }
+        fn make_job<F>(
+            ctx: &BandCtx<'_, F>,
+            band: &mut [u8],
+            band_start: usize,
+            u0: usize,
+            u1: usize,
+            state: std::sync::Arc<BandState>,
+        ) -> DetileJob
+        where
+            F: Fn(&[u8], &mut [u8], usize, usize) + Sync,
+        {
+            DetileJob {
+                run: run_band::<F>,
+                ctx: (ctx as *const BandCtx<'_, F>).cast::<()>(),
+                dst_ptr: band.as_mut_ptr(),
+                dst_len: band.len(),
+                band_start,
+                u0,
+                u1,
+                state,
+            }
+        }
+        let state = std::sync::Arc::new(BandState::new(expected_helpers));
+        struct BandWait {
+            expected: usize,
+            state: std::sync::Arc<BandState>,
+        }
+        impl Drop for BandWait {
+            fn drop(&mut self) {
+                for _ in 0..2048 {
+                    if self.state.done.load(Ordering::Acquire) >= self.expected {
+                        return;
+                    }
+                    std::hint::spin_loop();
+                }
+                if self.expected < self.state.expected {
+                    while self.state.done.load(Ordering::Acquire) < self.expected {
+                        std::thread::yield_now();
+                    }
+                    return;
+                }
+                let mut g = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
+                self.state.waiting.store(true, Ordering::SeqCst);
+                while self.state.done.load(Ordering::SeqCst) < self.expected {
+                    g = self.state.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
+        let mut wait = BandWait { expected: 0, state: std::sync::Arc::clone(&state) };
+        let mut rest = &mut dst[start..end];
+        let mut at = start;
+        let mut u0 = 0usize;
+        let mut spawned = 0usize;
+        while u0 < units {
+            let u1 = (u0 + per_band).min(units);
+            let band_end = if u1 < units { unit_at(u1) } else { end };
+            let (band, tail) = std::mem::take(&mut rest).split_at_mut(band_end - at);
+            rest = tail;
+            let band_start = at;
+            at = band_end;
+            if u1 < units && spawned < helpers.count() {
+                let worker_idx = helpers.worker_index(spawned);
+                spawned += 1;
+                wait.expected = spawned;
+                detile_pool()[worker_idx].submit(make_job(
+                    &ctx,
+                    band,
+                    band_start,
+                    u0,
+                    u1,
+                    std::sync::Arc::clone(&state),
+                ));
+            } else {
+                for u in u0..u1 {
+                    run_unit(src, band, band_start, u);
+                }
+            }
+            u0 = u1;
+        }
+        debug_assert_eq!(spawned, expected_helpers);
+        sfence_if_nt(use_nt);
+        drop(wait);
+        helpers.release();
+        if state.panicked.load(Ordering::Acquire) {
+            panic!("texture detile worker panicked");
+        }
         Ok(())
     }
 }
 
-/// Process-wide budget of helper threads across concurrent large detiles.
-const DETILE_HELPERS: usize = 3;
-static DETILE_HELPERS_BUSY: AtomicUsize = AtomicUsize::new(0);
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn has_avx2() -> bool {
+    static AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
+}
 
+#[inline(always)]
+fn sfence_if_nt(use_nt: bool) {
+    #[cfg(target_arch = "x86_64")]
+    if use_nt {
+        // SAFETY: `_mm_sfence` is baseline SSE2 on x86-64 and makes prior
+        // non-temporal streaming stores globally visible before completion.
+        unsafe { std::arch::x86_64::_mm_sfence() };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = use_nt;
+}
+
+/// Process-wide budget of persistent helper threads across concurrent large detiles.
+/// Initialized to 0; `detile_pool()` sets each worker's bit only after OS thread spawn succeeds.
+const DETILE_HELPERS: usize = 7;
+static DETILE_FREE_MASK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[inline]
+fn cached_parallelism() -> usize {
+    static PAR: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PAR.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+}
+
+struct BandState {
+    expected: usize,
+    done: std::sync::atomic::AtomicUsize,
+    panicked: std::sync::atomic::AtomicBool,
+    waiting: std::sync::atomic::AtomicBool,
+    mu: std::sync::Mutex<()>,
+    cv: std::sync::Condvar,
+}
+
+impl BandState {
+    fn new(expected: usize) -> Self {
+        Self {
+            expected,
+            done: std::sync::atomic::AtomicUsize::new(0),
+            panicked: std::sync::atomic::AtomicBool::new(false),
+            waiting: std::sync::atomic::AtomicBool::new(false),
+            mu: std::sync::Mutex::new(()),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+}
+
+struct DetileJob {
+    run: fn(*const (), *mut u8, usize, usize, usize, usize),
+    ctx: *const (),
+    dst_ptr: *mut u8,
+    dst_len: usize,
+    band_start: usize,
+    u0: usize,
+    u1: usize,
+    state: std::sync::Arc<BandState>,
+}
+
+// SAFETY: `DetileJob` points to caller-owned disjoint slices and stack context
+// kept alive until `state.done` reaches `BandWait::expected`, after which the
+// worker never dereferences `ctx` or `dst_ptr`.
+unsafe impl Send for DetileJob {}
+
+const WORKER_SPIN: u8 = 0;
+const WORKER_PARKED: u8 = 1;
+const WORKER_READY: u8 = 2;
+
+struct DetileWorker {
+    state: std::sync::atomic::AtomicU8,
+    job: std::cell::UnsafeCell<Option<DetileJob>>,
+    mu: std::sync::Mutex<()>,
+    wake: std::sync::Condvar,
+}
+
+// SAFETY: `WorkerLease` guarantees a single submitter exclusively owns each
+// worker until `BandWait::drop` observes `done >= expected`; `state`
+// Acquire/Release transitions synchronize all writes and reads of `job`.
+unsafe impl Sync for DetileWorker {}
+
+impl DetileWorker {
+    fn submit(&self, job: DetileJob) {
+        // SAFETY: caller holds this worker's unique lease; the previous job
+        // completed `state.done.fetch_add(1)` after the worker moved out `job`
+        // and returned to SPIN/PARKED, so no concurrent access to `job` exists.
+        unsafe { *self.job.get() = Some(job) };
+        if self.state.swap(WORKER_READY, Ordering::AcqRel) == WORKER_PARKED {
+            let _g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+            self.wake.notify_one();
+        }
+    }
+
+    fn take_job(&self) -> DetileJob {
+        loop {
+            for _ in 0..4096 {
+                if self.state.load(Ordering::Acquire) == WORKER_READY {
+                    // SAFETY: producer wrote `Some(job)` before AcqRel-swapping READY.
+                    let j = unsafe { (*self.job.get()).take().expect("READY implies Some") };
+                    self.state.store(WORKER_SPIN, Ordering::Release);
+                    return j;
+                }
+                std::hint::spin_loop();
+            }
+            if self
+                .state
+                .compare_exchange(WORKER_SPIN, WORKER_PARKED, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                let mut g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+                while self.state.load(Ordering::Acquire) != WORKER_READY {
+                    g = self.wake.wait(g).unwrap_or_else(|e| e.into_inner());
+                }
+                drop(g);
+                // SAFETY: producer wrote `Some(job)` before AcqRel-swapping READY.
+                let j = unsafe { (*self.job.get()).take().expect("READY implies Some") };
+                self.state.store(WORKER_SPIN, Ordering::Release);
+                return j;
+            }
+        }
+    }
+}
+
+fn detile_pool() -> &'static [DetileWorker; DETILE_HELPERS] {
+    static POOL: std::sync::OnceLock<&'static [DetileWorker; DETILE_HELPERS]> =
+        std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let workers: &'static [DetileWorker; DETILE_HELPERS] = Box::leak(Box::new(std::array::from_fn(|_| {
+            DetileWorker {
+                state: std::sync::atomic::AtomicU8::new(WORKER_SPIN),
+                job: std::cell::UnsafeCell::new(None),
+                mu: std::sync::Mutex::new(()),
+                wake: std::sync::Condvar::new(),
+            }
+        })));
+        let mut ready_mask = 0u8;
+        for (idx, w) in workers.iter().enumerate() {
+            let spawned = std::thread::Builder::new()
+                .name(format!("victory-detile-{idx}"))
+                .spawn(move || loop {
+                    // Lock-free spin-before-park eliminates mutex and condvar
+                    // overhead across back-to-back textures in a streaming burst.
+                    let job = w.take_job();
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        (job.run)(job.ctx, job.dst_ptr, job.dst_len, job.band_start, job.u0, job.u1);
+                    }));
+                    let state = job.state;
+                    if res.is_err() {
+                        state.panicked.store(true, Ordering::Release);
+                    }
+                    // `state` is Arc-owned so the worker can safely finish the
+                    // Dekker wake check even if `BandWait::drop` already spun
+                    // past `done >= expected` and returned. Only the last worker
+                    // to finish wakes a parked caller.
+                    let prev = state.done.fetch_add(1, Ordering::SeqCst);
+                    if prev + 1 == state.expected && state.waiting.load(Ordering::SeqCst) {
+                        let _g = state.mu.lock().unwrap_or_else(|e| e.into_inner());
+                        state.cv.notify_one();
+                    }
+                });
+            if spawned.is_ok() {
+                ready_mask |= 1u8 << idx;
+            }
+        }
+        DETILE_FREE_MASK.store(ready_mask, Ordering::Release);
+        workers
+    })
+}
+
+struct WorkerLease {
+    mask: u8,
+    indices: [usize; DETILE_HELPERS],
+    count: usize,
+}
+
+impl WorkerLease {
+    fn take(want: usize) -> Self {
+        let mut lease = Self { mask: 0, indices: [0; DETILE_HELPERS], count: 0 };
+        if want == 0 {
+            return lease;
+        }
+        let _ = detile_pool();
+        let want = want.min(DETILE_HELPERS);
+        let mut avail = DETILE_FREE_MASK.load(Ordering::Relaxed);
+        loop {
+            if avail == 0 {
+                return lease;
+            }
+            let mut take_mask = 0u8;
+            let mut rem = avail;
+            let mut count = 0usize;
+            let mut indices = [0usize; DETILE_HELPERS];
+            while rem != 0 && count < want {
+                let bit = rem.trailing_zeros() as usize;
+                take_mask |= 1u8 << bit;
+                indices[count] = bit;
+                count += 1;
+                rem &= rem - 1;
+            }
+            match DETILE_FREE_MASK.compare_exchange_weak(
+                avail,
+                avail & !take_mask,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    lease.mask = take_mask;
+                    lease.indices = indices;
+                    lease.count = count;
+                    return lease;
+                }
+                Err(seen) => avail = seen,
+            }
+        }
+    }
+
+    #[inline]
+    fn count(&self) -> usize {
+        self.count
+    }
+
+    #[inline]
+    fn worker_index(&self, i: usize) -> usize {
+        self.indices[i]
+    }
+
+    fn release(&mut self) {
+        if self.mask != 0 {
+            DETILE_FREE_MASK.fetch_or(self.mask, Ordering::Release);
+            self.mask = 0;
+            self.count = 0;
+        }
+    }
+}
+
+impl Drop for WorkerLease {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+#[cfg(test)]
 struct Helpers<'a>(usize, &'a AtomicUsize);
 
+#[cfg(test)]
 impl<'a> Helpers<'a> {
     fn take(busy: &'a AtomicUsize, want: usize) -> Self {
         if want == 0 {
@@ -1007,6 +1508,7 @@ impl<'a> Helpers<'a> {
     }
 }
 
+#[cfg(test)]
 impl Drop for Helpers<'_> {
     fn drop(&mut self) {
         if self.0 > 0 {
@@ -1022,6 +1524,7 @@ struct BlockCopy<'a> {
     row_pitch: usize,
     elem_bytes: usize,
     z_off: usize,
+    use_nt: bool,
     table: &'a SwizzleTable,
 }
 
@@ -1172,6 +1675,7 @@ fn copy_strips<const LINES64: usize, const CHUNKS32: usize, const DETILE: bool>(
                         y_line,
                         &mut dst[block.lin_base + ly * block.row_pitch..],
                         block.row_pitch,
+                        block.use_nt,
                     );
                     ly += 4;
                 }
@@ -1185,6 +1689,7 @@ fn copy_strips<const LINES64: usize, const CHUNKS32: usize, const DETILE: bool>(
                         y_line,
                         &src[block.lin_base + ly * block.row_pitch..],
                         block.row_pitch,
+                        block.use_nt,
                     );
                     ly += 4;
                 }
@@ -1202,6 +1707,7 @@ fn copy_strips<const LINES64: usize, const CHUNKS32: usize, const DETILE: bool>(
                         y_line,
                         &mut dst[block.lin_base + ly * block.row_pitch..],
                         block.row_pitch,
+                        block.use_nt,
                     );
                     ly += 2;
                 }
@@ -1215,6 +1721,7 @@ fn copy_strips<const LINES64: usize, const CHUNKS32: usize, const DETILE: bool>(
                         y_line,
                         &src[block.lin_base + ly * block.row_pitch..],
                         block.row_pitch,
+                        block.use_nt,
                     );
                     ly += 2;
                 }
@@ -1232,6 +1739,7 @@ fn copy_strips<const LINES64: usize, const CHUNKS32: usize, const DETILE: bool>(
                         y_chunk,
                         &mut dst[block.lin_base + ly * block.row_pitch..],
                         block.row_pitch,
+                        block.use_nt,
                     );
                     ly += 2;
                 }
@@ -1245,6 +1753,7 @@ fn copy_strips<const LINES64: usize, const CHUNKS32: usize, const DETILE: bool>(
                         y_chunk,
                         &src[block.lin_base + ly * block.row_pitch..],
                         block.row_pitch,
+                        block.use_nt,
                     );
                     ly += 2;
                 }
@@ -1255,6 +1764,243 @@ fn copy_strips<const LINES64: usize, const CHUNKS32: usize, const DETILE: bool>(
     ly
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn detile_strip_4x16_avx2<const BLOCK_LINES: usize, const NT: bool>(
+    tile64: &[[u8; 64]],
+    col_strips: &[u16],
+    y_line: usize,
+    dst: &mut [u8],
+    row_pitch: usize,
+) -> usize {
+    use std::arch::x86_64::*;
+    let mask = BLOCK_LINES - 1;
+    let n = col_strips.len();
+    let base = tile64.as_ptr().cast::<u8>();
+    let mut d0 = dst.as_mut_ptr();
+    let mut d1 = d0.wrapping_add(row_pitch);
+    let mut d2 = d1.wrapping_add(row_pitch);
+    let mut d3 = d2.wrapping_add(row_pitch);
+    let mut i = 0;
+    while i + 4 <= n {
+        if i + 8 <= n {
+            // SAFETY: `mask == BLOCK_LINES - 1` keeps every offset inside `tile64`.
+            unsafe {
+                let pf0 = ((y_line | usize::from(col_strips[i + 4])) & mask) * 64;
+                let pf1 = ((y_line | usize::from(col_strips[i + 5])) & mask) * 64;
+                let pf2 = ((y_line | usize::from(col_strips[i + 6])) & mask) * 64;
+                let pf3 = ((y_line | usize::from(col_strips[i + 7])) & mask) * 64;
+                _mm_prefetch::<_MM_HINT_T0>(base.add(pf0).cast::<i8>());
+                _mm_prefetch::<_MM_HINT_T0>(base.add(pf1).cast::<i8>());
+                _mm_prefetch::<_MM_HINT_T0>(base.add(pf2).cast::<i8>());
+                _mm_prefetch::<_MM_HINT_T0>(base.add(pf3).cast::<i8>());
+            }
+        }
+        let o0 = ((y_line | usize::from(col_strips[i])) & mask) * 64;
+        let o1 = ((y_line | usize::from(col_strips[i + 1])) & mask) * 64;
+        let o2 = ((y_line | usize::from(col_strips[i + 2])) & mask) * 64;
+        let o3 = ((y_line | usize::from(col_strips[i + 3])) & mask) * 64;
+        // SAFETY: caller asserted `tile64.len() == BLOCK_LINES`, `dst` holds
+        // 4 disjoint rows of `n * 16` bytes at stride `row_pitch`, and when
+        // `NT` is true `dst.as_ptr()` and `row_pitch` are 32-byte aligned.
+        unsafe {
+            let a0 = _mm256_loadu_si256(base.add(o0).cast());
+            let a1 = _mm256_loadu_si256(base.add(o0 + 32).cast());
+            let b0 = _mm256_loadu_si256(base.add(o1).cast());
+            let b1 = _mm256_loadu_si256(base.add(o1 + 32).cast());
+            let c0 = _mm256_loadu_si256(base.add(o2).cast());
+            let c1 = _mm256_loadu_si256(base.add(o2 + 32).cast());
+            let e0 = _mm256_loadu_si256(base.add(o3).cast());
+            let e1 = _mm256_loadu_si256(base.add(o3 + 32).cast());
+
+            let r0_lo = _mm256_permute2x128_si256::<0x20>(a0, b0);
+            let r0_hi = _mm256_permute2x128_si256::<0x20>(c0, e0);
+            let r1_lo = _mm256_permute2x128_si256::<0x31>(a0, b0);
+            let r1_hi = _mm256_permute2x128_si256::<0x31>(c0, e0);
+            let r2_lo = _mm256_permute2x128_si256::<0x20>(a1, b1);
+            let r2_hi = _mm256_permute2x128_si256::<0x20>(c1, e1);
+            let r3_lo = _mm256_permute2x128_si256::<0x31>(a1, b1);
+            let r3_hi = _mm256_permute2x128_si256::<0x31>(c1, e1);
+
+            if NT {
+                _mm256_stream_si256(d0.cast(), r0_lo);
+                _mm256_stream_si256(d0.add(32).cast(), r0_hi);
+                _mm256_stream_si256(d1.cast(), r1_lo);
+                _mm256_stream_si256(d1.add(32).cast(), r1_hi);
+                _mm256_stream_si256(d2.cast(), r2_lo);
+                _mm256_stream_si256(d2.add(32).cast(), r2_hi);
+                _mm256_stream_si256(d3.cast(), r3_lo);
+                _mm256_stream_si256(d3.add(32).cast(), r3_hi);
+            } else {
+                _mm256_storeu_si256(d0.cast(), r0_lo);
+                _mm256_storeu_si256(d0.add(32).cast(), r0_hi);
+                _mm256_storeu_si256(d1.cast(), r1_lo);
+                _mm256_storeu_si256(d1.add(32).cast(), r1_hi);
+                _mm256_storeu_si256(d2.cast(), r2_lo);
+                _mm256_storeu_si256(d2.add(32).cast(), r2_hi);
+                _mm256_storeu_si256(d3.cast(), r3_lo);
+                _mm256_storeu_si256(d3.add(32).cast(), r3_hi);
+            }
+            d0 = d0.add(64);
+            d1 = d1.add(64);
+            d2 = d2.add(64);
+            d3 = d3.add(64);
+        }
+        i += 4;
+    }
+    i
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn tile_strip_4x16_avx2<const BLOCK_LINES: usize, const NT: bool>(
+    tile64: &mut [[u8; 64]],
+    col_strips: &[u16],
+    y_line: usize,
+    src: &[u8],
+    row_pitch: usize,
+) -> usize {
+    use std::arch::x86_64::*;
+    let mask = BLOCK_LINES - 1;
+    let n = col_strips.len();
+    let base = tile64.as_mut_ptr().cast::<u8>();
+    let mut s0 = src.as_ptr();
+    let mut s1 = s0.wrapping_add(row_pitch);
+    let mut s2 = s1.wrapping_add(row_pitch);
+    let mut s3 = s2.wrapping_add(row_pitch);
+    let mut i = 0;
+    while i + 4 <= n {
+        let o0 = ((y_line | usize::from(col_strips[i])) & mask) * 64;
+        let o1 = ((y_line | usize::from(col_strips[i + 1])) & mask) * 64;
+        let o2 = ((y_line | usize::from(col_strips[i + 2])) & mask) * 64;
+        let o3 = ((y_line | usize::from(col_strips[i + 3])) & mask) * 64;
+        // SAFETY: caller asserted `tile64.len() == BLOCK_LINES`, `src` holds
+        // 4 rows of `n * 16` bytes at stride `row_pitch`, and when `NT` is true
+        // `tile64.as_ptr()` is 32-byte aligned (so every `base + o*` and `+32` is too).
+        unsafe {
+            let r0_lo = _mm256_loadu_si256(s0.cast());
+            let r0_hi = _mm256_loadu_si256(s0.add(32).cast());
+            let r1_lo = _mm256_loadu_si256(s1.cast());
+            let r1_hi = _mm256_loadu_si256(s1.add(32).cast());
+            let r2_lo = _mm256_loadu_si256(s2.cast());
+            let r2_hi = _mm256_loadu_si256(s2.add(32).cast());
+            let r3_lo = _mm256_loadu_si256(s3.cast());
+            let r3_hi = _mm256_loadu_si256(s3.add(32).cast());
+
+            let a0 = _mm256_permute2x128_si256::<0x20>(r0_lo, r1_lo);
+            let a1 = _mm256_permute2x128_si256::<0x20>(r2_lo, r3_lo);
+            let b0 = _mm256_permute2x128_si256::<0x31>(r0_lo, r1_lo);
+            let b1 = _mm256_permute2x128_si256::<0x31>(r2_lo, r3_lo);
+            let c0 = _mm256_permute2x128_si256::<0x20>(r0_hi, r1_hi);
+            let c1 = _mm256_permute2x128_si256::<0x20>(r2_hi, r3_hi);
+            let e0 = _mm256_permute2x128_si256::<0x31>(r0_hi, r1_hi);
+            let e1 = _mm256_permute2x128_si256::<0x31>(r2_hi, r3_hi);
+
+            if NT {
+                _mm256_stream_si256(base.add(o0).cast(), a0);
+                _mm256_stream_si256(base.add(o0 + 32).cast(), a1);
+                _mm256_stream_si256(base.add(o1).cast(), b0);
+                _mm256_stream_si256(base.add(o1 + 32).cast(), b1);
+                _mm256_stream_si256(base.add(o2).cast(), c0);
+                _mm256_stream_si256(base.add(o2 + 32).cast(), c1);
+                _mm256_stream_si256(base.add(o3).cast(), e0);
+                _mm256_stream_si256(base.add(o3 + 32).cast(), e1);
+            } else {
+                _mm256_storeu_si256(base.add(o0).cast(), a0);
+                _mm256_storeu_si256(base.add(o0 + 32).cast(), a1);
+                _mm256_storeu_si256(base.add(o1).cast(), b0);
+                _mm256_storeu_si256(base.add(o1 + 32).cast(), b1);
+                _mm256_storeu_si256(base.add(o2).cast(), c0);
+                _mm256_storeu_si256(base.add(o2 + 32).cast(), c1);
+                _mm256_storeu_si256(base.add(o3).cast(), e0);
+                _mm256_storeu_si256(base.add(o3 + 32).cast(), e1);
+            }
+            s0 = s0.add(64);
+            s1 = s1.add(64);
+            s2 = s2.add(64);
+            s3 = s3.add(64);
+        }
+        i += 4;
+    }
+    i
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn detile_strip_2_32_avx2<const BLOCK_CHUNKS: usize, const NT: bool>(
+    tile: &[[u8; 64]],
+    col_strips: &[u16],
+    y_chunk: usize,
+    dst: &mut [u8],
+    row_pitch: usize,
+) {
+    use std::arch::x86_64::*;
+    let mask = BLOCK_CHUNKS - 1;
+    let n = col_strips.len();
+    let base = tile.as_ptr().cast::<u8>();
+    let mut d0 = dst.as_mut_ptr();
+    let mut d1 = d0.wrapping_add(row_pitch);
+    for i in 0..n {
+        if i + 8 < n {
+            // SAFETY: `mask == BLOCK_CHUNKS - 1` keeps offset within `tile`.
+            unsafe {
+                let pf = ((y_chunk | usize::from(col_strips[i + 8])) & mask) * 64;
+                _mm_prefetch::<_MM_HINT_T0>(base.add(pf).cast::<i8>());
+            }
+        }
+        let o = ((y_chunk | usize::from(col_strips[i])) & mask) * 64;
+        // SAFETY: caller asserted `tile.len() == BLOCK_CHUNKS`, `dst` holds 2 rows
+        // of `n * 32` bytes at stride `row_pitch`, and `NT` implies 32B alignment.
+        unsafe {
+            let v0 = _mm256_loadu_si256(base.add(o).cast());
+            let v1 = _mm256_loadu_si256(base.add(o + 32).cast());
+            if NT {
+                _mm256_stream_si256(d0.cast(), v0);
+                _mm256_stream_si256(d1.cast(), v1);
+            } else {
+                _mm256_storeu_si256(d0.cast(), v0);
+                _mm256_storeu_si256(d1.cast(), v1);
+            }
+            d0 = d0.add(32);
+            d1 = d1.add(32);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn tile_strip_2_32_avx2<const BLOCK_CHUNKS: usize, const NT: bool>(
+    tile: &mut [[u8; 64]],
+    col_strips: &[u16],
+    y_chunk: usize,
+    src: &[u8],
+    row_pitch: usize,
+) {
+    use std::arch::x86_64::*;
+    let mask = BLOCK_CHUNKS - 1;
+    let base = tile.as_mut_ptr().cast::<u8>();
+    let mut s0 = src.as_ptr();
+    let mut s1 = s0.wrapping_add(row_pitch);
+    for &col in col_strips {
+        let o = ((y_chunk | usize::from(col)) & mask) * 64;
+        // SAFETY: caller asserted `tile.len() == BLOCK_CHUNKS`, `src` holds 2 rows
+        // of `n * 32` bytes at stride `row_pitch`, and `NT` implies 32B alignment.
+        unsafe {
+            let v0 = _mm256_loadu_si256(s0.cast());
+            let v1 = _mm256_loadu_si256(s1.cast());
+            if NT {
+                _mm256_stream_si256(base.add(o).cast(), v0);
+                _mm256_stream_si256(base.add(o + 32).cast(), v1);
+            } else {
+                _mm256_storeu_si256(base.add(o).cast(), v0);
+                _mm256_storeu_si256(base.add(o + 32).cast(), v1);
+            }
+            s0 = s0.add(32);
+            s1 = s1.add(32);
+        }
+    }
+}
+
 #[inline(always)]
 fn detile_strip_4x16<const BLOCK_LINES: usize>(
     tile64: &[[u8; 64]],
@@ -1262,10 +2008,31 @@ fn detile_strip_4x16<const BLOCK_LINES: usize>(
     y_line: usize,
     dst: &mut [u8],
     row_pitch: usize,
+    use_nt: bool,
 ) {
     let mask = BLOCK_LINES - 1;
     let n = col_strips.len();
     let strip_bytes = n * 16;
+    assert!(tile64.len() == BLOCK_LINES);
+    assert!(row_pitch >= strip_bytes && dst.len() >= 3 * row_pitch + strip_bytes);
+    let mut i = 0;
+    #[cfg(target_arch = "x86_64")]
+    if n >= 4 && has_avx2() {
+        let nt_ok = use_nt && (((dst.as_ptr() as usize) | row_pitch) & 31) == 0;
+        // SAFETY: AVX2 detected, slice bounds asserted above, and `nt_ok` checks 32B alignment.
+        i = unsafe {
+            if nt_ok {
+                detile_strip_4x16_avx2::<BLOCK_LINES, true>(tile64, col_strips, y_line, dst, row_pitch)
+            } else {
+                detile_strip_4x16_avx2::<BLOCK_LINES, false>(tile64, col_strips, y_line, dst, row_pitch)
+            }
+        };
+        if i == n {
+            return;
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = use_nt;
     let (row0, rest) = dst.split_at_mut(row_pitch);
     let (row1, rest) = rest.split_at_mut(row_pitch);
     let (row2, row3) = rest.split_at_mut(row_pitch);
@@ -1273,9 +2040,53 @@ fn detile_strip_4x16<const BLOCK_LINES: usize>(
     let d1 = row1[..strip_bytes].as_chunks_mut::<16>().0;
     let d2 = row2[..strip_bytes].as_chunks_mut::<16>().0;
     let d3 = row3[..strip_bytes].as_chunks_mut::<16>().0;
-    assert!(tile64.len() == BLOCK_LINES);
     assert!(d0.len() == n && d1.len() == n && d2.len() == n && d3.len() == n);
-    for i in 0..n {
+    // Unroll 4 columns at a time so each destination row receives a full
+    // contiguous 64-byte cache line per iteration, avoiding 4-way RFO thrash.
+    while i + 4 <= n {
+        #[cfg(target_arch = "x86_64")]
+        if i + 8 <= n {
+            let pf0 = (y_line | usize::from(col_strips[i + 4])) & mask;
+            let pf1 = (y_line | usize::from(col_strips[i + 5])) & mask;
+            let pf2 = (y_line | usize::from(col_strips[i + 6])) & mask;
+            let pf3 = (y_line | usize::from(col_strips[i + 7])) & mask;
+            // SAFETY: every `pf* < tile64.len()` because `mask == BLOCK_LINES - 1`.
+            unsafe {
+                let base = tile64.as_ptr();
+                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(base.add(pf0).cast::<i8>());
+                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(base.add(pf1).cast::<i8>());
+                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(base.add(pf2).cast::<i8>());
+                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(base.add(pf3).cast::<i8>());
+            }
+        }
+        let idx0 = y_line | usize::from(col_strips[i]);
+        let idx1 = y_line | usize::from(col_strips[i + 1]);
+        let idx2 = y_line | usize::from(col_strips[i + 2]);
+        let idx3 = y_line | usize::from(col_strips[i + 3]);
+        debug_assert!(idx0 < BLOCK_LINES && idx1 < BLOCK_LINES && idx2 < BLOCK_LINES && idx3 < BLOCK_LINES);
+        let c0 = tile64[idx0 & mask].as_chunks::<16>().0;
+        let c1 = tile64[idx1 & mask].as_chunks::<16>().0;
+        let c2 = tile64[idx2 & mask].as_chunks::<16>().0;
+        let c3 = tile64[idx3 & mask].as_chunks::<16>().0;
+        d0[i] = c0[0];
+        d0[i + 1] = c1[0];
+        d0[i + 2] = c2[0];
+        d0[i + 3] = c3[0];
+        d1[i] = c0[1];
+        d1[i + 1] = c1[1];
+        d1[i + 2] = c2[1];
+        d1[i + 3] = c3[1];
+        d2[i] = c0[2];
+        d2[i + 1] = c1[2];
+        d2[i + 2] = c2[2];
+        d2[i + 3] = c3[2];
+        d3[i] = c0[3];
+        d3[i + 1] = c1[3];
+        d3[i + 2] = c2[3];
+        d3[i + 3] = c3[3];
+        i += 4;
+    }
+    while i < n {
         let idx = y_line | usize::from(col_strips[i]);
         debug_assert!(idx < BLOCK_LINES);
         let chunks = tile64[idx & mask].as_chunks::<16>().0;
@@ -1283,6 +2094,7 @@ fn detile_strip_4x16<const BLOCK_LINES: usize>(
         d1[i] = chunks[1];
         d2[i] = chunks[2];
         d3[i] = chunks[3];
+        i += 1;
     }
 }
 
@@ -1293,17 +2105,37 @@ fn tile_strip_4x16<const BLOCK_LINES: usize>(
     y_line: usize,
     src: &[u8],
     row_pitch: usize,
+    use_nt: bool,
 ) {
     let mask = BLOCK_LINES - 1;
     let n = col_strips.len();
     let strip_bytes = n * 16;
+    assert!(tile64.len() == BLOCK_LINES);
+    assert!(row_pitch >= strip_bytes && src.len() >= 3 * row_pitch + strip_bytes);
+    let mut i = 0;
+    #[cfg(target_arch = "x86_64")]
+    if n >= 4 && has_avx2() {
+        let nt_ok = use_nt && ((tile64.as_ptr() as usize) & 31) == 0;
+        // SAFETY: AVX2 detected, slice bounds asserted above, and `nt_ok` checks 32B alignment.
+        i = unsafe {
+            if nt_ok {
+                tile_strip_4x16_avx2::<BLOCK_LINES, true>(tile64, col_strips, y_line, src, row_pitch)
+            } else {
+                tile_strip_4x16_avx2::<BLOCK_LINES, false>(tile64, col_strips, y_line, src, row_pitch)
+            }
+        };
+        if i == n {
+            return;
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = use_nt;
     let s0 = src[..strip_bytes].as_chunks::<16>().0;
     let s1 = src[row_pitch..][..strip_bytes].as_chunks::<16>().0;
     let s2 = src[2 * row_pitch..][..strip_bytes].as_chunks::<16>().0;
     let s3 = src[3 * row_pitch..][..strip_bytes].as_chunks::<16>().0;
-    assert!(tile64.len() == BLOCK_LINES);
     assert!(s0.len() == n && s1.len() == n && s2.len() == n && s3.len() == n);
-    for i in 0..n {
+    while i < n {
         let idx = y_line | usize::from(col_strips[i]);
         debug_assert!(idx < BLOCK_LINES);
         let chunks = tile64[idx & mask].as_chunks_mut::<16>().0;
@@ -1311,6 +2143,7 @@ fn tile_strip_4x16<const BLOCK_LINES: usize>(
         chunks[1] = s1[i];
         chunks[2] = s2[i];
         chunks[3] = s3[i];
+        i += 1;
     }
 }
 
@@ -1321,20 +2154,64 @@ fn detile_strip_2<const STRIP: usize, const RUN: usize, const BLOCK_CHUNKS: usiz
     y_chunk: usize,
     dst: &mut [u8],
     row_pitch: usize,
+    use_nt: bool,
 ) {
     let mask = BLOCK_CHUNKS - 1;
     let n = col_strips.len();
     let strip_bytes = n * RUN;
+    assert!(tile.len() == BLOCK_CHUNKS && row_pitch >= strip_bytes && dst.len() >= row_pitch + strip_bytes);
+    #[cfg(target_arch = "x86_64")]
+    if STRIP == 64 && RUN == 32 && has_avx2() {
+        // SAFETY: `STRIP == 64` guarantees `[u8; STRIP]` has identical layout to `[u8; 64]`.
+        let tile64 = unsafe { std::slice::from_raw_parts(tile.as_ptr().cast::<[u8; 64]>(), tile.len()) };
+        let nt_ok = use_nt && (((dst.as_ptr() as usize) | row_pitch) & 31) == 0;
+        // SAFETY: AVX2 detected, bounds asserted above, and `nt_ok` checks 32B alignment.
+        unsafe {
+            if nt_ok {
+                detile_strip_2_32_avx2::<BLOCK_CHUNKS, true>(tile64, col_strips, y_chunk, dst, row_pitch);
+            } else {
+                detile_strip_2_32_avx2::<BLOCK_CHUNKS, false>(tile64, col_strips, y_chunk, dst, row_pitch);
+            }
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = use_nt;
     let (row0, row1) = dst.split_at_mut(row_pitch);
     let d0 = row0[..strip_bytes].as_chunks_mut::<RUN>().0;
     let d1 = row1[..strip_bytes].as_chunks_mut::<RUN>().0;
-    assert!(tile.len() == BLOCK_CHUNKS && d0.len() == n && d1.len() == n);
-    for i in 0..n {
+    assert!(d0.len() == n && d1.len() == n);
+    let mut i = 0;
+    while i + 2 <= n {
+        #[cfg(target_arch = "x86_64")]
+        if i + 10 <= n {
+            let pf0 = (y_chunk | usize::from(col_strips[i + 8])) & mask;
+            let pf1 = (y_chunk | usize::from(col_strips[i + 9])) & mask;
+            // SAFETY: `pf0`/`pf1 < tile.len()` because `mask == BLOCK_CHUNKS - 1`.
+            unsafe {
+                let base = tile.as_ptr();
+                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(base.add(pf0).cast::<i8>());
+                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(base.add(pf1).cast::<i8>());
+            }
+        }
+        let idx0 = y_chunk | usize::from(col_strips[i]);
+        let idx1 = y_chunk | usize::from(col_strips[i + 1]);
+        debug_assert!(idx0 < BLOCK_CHUNKS && idx1 < BLOCK_CHUNKS);
+        let c0 = tile[idx0 & mask].as_chunks::<RUN>().0;
+        let c1 = tile[idx1 & mask].as_chunks::<RUN>().0;
+        d0[i] = c0[0];
+        d0[i + 1] = c1[0];
+        d1[i] = c0[1];
+        d1[i + 1] = c1[1];
+        i += 2;
+    }
+    while i < n {
         let idx = y_chunk | usize::from(col_strips[i]);
         debug_assert!(idx < BLOCK_CHUNKS);
         let chunks = tile[idx & mask].as_chunks::<RUN>().0;
         d0[i] = chunks[0];
         d1[i] = chunks[1];
+        i += 1;
     }
 }
 
@@ -1345,19 +2222,40 @@ fn tile_strip_2<const STRIP: usize, const RUN: usize, const BLOCK_CHUNKS: usize>
     y_chunk: usize,
     src: &[u8],
     row_pitch: usize,
+    use_nt: bool,
 ) {
     let mask = BLOCK_CHUNKS - 1;
     let n = col_strips.len();
     let strip_bytes = n * RUN;
+    assert!(tile.len() == BLOCK_CHUNKS && row_pitch >= strip_bytes && src.len() >= row_pitch + strip_bytes);
+    #[cfg(target_arch = "x86_64")]
+    if STRIP == 64 && RUN == 32 && has_avx2() {
+        // SAFETY: `STRIP == 64` guarantees `[u8; STRIP]` has identical layout to `[u8; 64]`.
+        let tile64 = unsafe { std::slice::from_raw_parts_mut(tile.as_mut_ptr().cast::<[u8; 64]>(), tile.len()) };
+        let nt_ok = use_nt && ((tile64.as_ptr() as usize) & 31) == 0;
+        // SAFETY: AVX2 detected, bounds asserted above, and `nt_ok` checks 32B alignment.
+        unsafe {
+            if nt_ok {
+                tile_strip_2_32_avx2::<BLOCK_CHUNKS, true>(tile64, col_strips, y_chunk, src, row_pitch);
+            } else {
+                tile_strip_2_32_avx2::<BLOCK_CHUNKS, false>(tile64, col_strips, y_chunk, src, row_pitch);
+            }
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = use_nt;
     let s0 = src[..strip_bytes].as_chunks::<RUN>().0;
     let s1 = src[row_pitch..][..strip_bytes].as_chunks::<RUN>().0;
-    assert!(tile.len() == BLOCK_CHUNKS && s0.len() == n && s1.len() == n);
-    for i in 0..n {
+    assert!(s0.len() == n && s1.len() == n);
+    let mut i = 0;
+    while i < n {
         let idx = y_chunk | usize::from(col_strips[i]);
         debug_assert!(idx < BLOCK_CHUNKS);
         let chunks = tile[idx & mask].as_chunks_mut::<RUN>().0;
         chunks[0] = s0[i];
         chunks[1] = s1[i];
+        i += 1;
     }
 }
 
@@ -1674,14 +2572,14 @@ mod tests {
     #[test]
     fn detile_helpers_are_bounded_across_callers() {
         let busy = AtomicUsize::new(0);
-        let a = Helpers::take(&busy, 3);
-        assert_eq!(a.0, 3);
+        let a = Helpers::take(&busy, DETILE_HELPERS);
+        assert_eq!(a.0, DETILE_HELPERS);
         let b = Helpers::take(&busy, 3);
         assert_eq!(b.0, 0);
         drop(a);
-        let c = Helpers::take(&busy, 2);
+        let c = Helpers::take(&busy, DETILE_HELPERS - 1);
         let d = Helpers::take(&busy, 3);
-        assert_eq!((c.0, d.0), (2, 1));
+        assert_eq!((c.0, d.0), (DETILE_HELPERS - 1, 1));
         drop((b, c, d));
         assert_eq!(busy.load(Ordering::SeqCst), 0);
 

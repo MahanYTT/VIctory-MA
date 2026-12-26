@@ -204,11 +204,13 @@ cbuffer Params : register(b0) {
     uint   flags;
 };
 
-Texture2D<float4>   real_frame : register(t0);
-Texture2D<float2>   motion     : register(t1);
-Texture2D<float>    scene_depth: register(t2);
-Texture2D<float2>   old_motion : register(t3);
-RWTexture2D<float4> midpoint   : register(u0);
+Texture2D<float4>           real_frame   : register(t0);
+Texture2D<float2>           motion       : register(t1);
+Texture2D<float>            scene_depth  : register(t2);
+RWTexture2D<float4>         midpoint     : register(u0);
+RWStructuredBuffer<float4>  border_state : register(u1);
+RWStructuredBuffer<float2>  cur_history  : register(u2);
+RWStructuredBuffer<float2>  prev_history : register(u3);
 
 static const int2 CROSS_OFFSETS[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
 static const float2 ANCHORS[6] = {
@@ -257,16 +259,35 @@ float depth_sep(float a, float b) {
 }
 
 void include_patch(int2 q, int2 last, inout float3 lo, inout float3 hi) {
-    [unroll]
+    [loop]
     for (int j = -2; j <= 2; ++j) {
+        int y = clamp(q.y + j, 0, last.y);
         [unroll]
         for (int i = -2; i <= 2; ++i) {
-            int2 tap = clamp(q + int2(i, j), int2(0, 0), last);
-            float3 c = real_frame.Load(int3(tap, 0)).rgb;
+            int x = clamp(q.x + i, 0, last.x);
+            float3 c = real_frame.Load(int3(x, y, 0)).rgb;
             lo = min(lo, c);
             hi = max(hi, c);
         }
     }
+}
+
+bool include_local_patch(int2 q, int2 last, inout float3 lo, inout float3 hi) {
+    [loop]
+    for (int j = -2; j <= 2; ++j) {
+        int y = clamp(q.y + j, 0, last.y);
+        [unroll]
+        for (int i = -2; i <= 2; ++i) {
+            int x = clamp(q.x + i, 0, last.x);
+            float3 c = real_frame.Load(int3(x, y, 0)).rgb;
+            lo = min(lo, c);
+            hi = max(hi, c);
+        }
+        if (peak3(hi) >= 0.32 || peak3(hi - lo) >= 0.18) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool follows_road(float2 at, float2 expected, float z, float2 size, float travel) {
@@ -308,15 +329,22 @@ float shadow_ramp(float2 uv, float2 road, float2 size, float3 local_hi) {
 
 bool limit_border_leak(
     int2 p, float2 uv, float2 size, float4 fg, float2 mv,
-    float2 probe, float travel, float z, float near_z, inout float3 result
+    float2 probe, float travel, float z, float near_z,
+    inout float3 here_cache, inout bool have_here,
+    inout float2 probe_mv_cache, inout bool have_probe_mv,
+    inout float3 result
 ) {
     float3 here = real_frame.Load(int3(p, 0)).rgb;
+    here_cache = here;
+    have_here = true;
     float high = peak3(fg.rgb);
     [branch]
     if (peak3(here) >= 0.32 || high - peak3(here) <= 0.075) {
         return false;
     }
     float2 slow = displacement(probe);
+    probe_mv_cache = slow;
+    have_probe_mv = true;
     [branch]
     if (!valid_mv(slow) || !inside_uv(probe + slow)) {
         return false;
@@ -350,11 +378,16 @@ bool limit_border_leak(
     float3 local_hi = here;
     float3 local_lo = here;
     int2 last = int2(size) - int2(1, 1);
-    include_patch(p, last, local_lo, local_hi);
-    include_patch(int2(anchor * size), last, local_lo, local_hi);
     [branch]
-    if (peak3(local_hi) >= 0.32 || peak3(local_hi - local_lo) >= 0.18) {
+    if (!include_local_patch(p, last, local_lo, local_hi)) {
         return false;
+    }
+    int2 anchor_px = int2(anchor * size);
+    [branch]
+    if (anchor_px.x != p.x || anchor_px.y != p.y) {
+        if (!include_local_patch(anchor_px, last, local_lo, local_hi)) {
+            return false;
+        }
     }
     float3 road_lo = float3(1.0, 1.0, 1.0);
     float3 road_hi = float3(0.0, 0.0, 0.0);
@@ -423,7 +456,10 @@ bool limit_border_leak(
 
 bool road_seam(
     int2 p, float2 uv, float2 size, float4 fg, float2 mv,
-    float2 probe, float travel, float z, float near_z, inout float3 result
+    float2 probe, float travel, float z, float near_z,
+    float3 here_cache, bool have_here,
+    float2 probe_mv_cache, bool have_probe_mv,
+    inout float3 result
 ) {
     [branch]
     if (z <= 0.0 || near_z <= 0.0 || size.x < 2.0 || size.y < 2.0) {
@@ -443,7 +479,7 @@ bool road_seam(
         return false;
     }
 
-    float3 here = real_frame.Load(int3(p, 0)).rgb;
+    float3 here = have_here ? here_cache : real_frame.Load(int3(p, 0)).rgb;
     float high = peak3(max(here, fg.rgb));
     float chroma = max(peak3(abs(here - here.gbr)), peak3(abs(fg.rgb - fg.gbr)));
     float lit = smoothstep(0.30, 0.42, high);
@@ -457,7 +493,7 @@ bool road_seam(
     float2 margin = 0.5 / size;
     float2 at = clamp(uv - 0.5 * mv, margin, 1.0 - margin);
     float2 refined = displacement(at);
-    float2 inward = displacement(probe);
+    float2 inward = have_probe_mv ? probe_mv_cache : displacement(probe);
     [branch]
     if (!valid_mv(refined) || !valid_mv(inward)) {
         return false;
@@ -531,6 +567,10 @@ bool road_seam(
         weight *= 1.0 - smoothstep(1.0, 3.0, length((other - mv) * size));
         float diff = depth_sep(z, inverse_depth(uv + delta / float2(depth_size)));
         weight *= 1.0 - smoothstep(0.015, 0.045, diff);
+        [branch]
+        if (weight <= 0.0) {
+            return false;
+        }
         int2 q = clamp(p + CROSS_OFFSETS[k], int2(0, 0), last);
         float3 tap = real_frame.Load(int3(q, 0)).rgb;
         lo = min(lo, tap);
@@ -571,19 +611,30 @@ void ordinary(int2 p, int2 size, float2 uv, float edge, float2 mv, float4 fg, in
         if (travel > 12.0 && travel < 96.0 && inside_uv(probe)) {
             float z = inverse_depth(uv);
             float near_z = inverse_depth(probe);
+            float3 here_cache = float3(0.0, 0.0, 0.0);
+            bool have_here = false;
+            float2 probe_mv_cache = float2(0.0, 0.0);
+            bool have_probe_mv = false;
             [branch]
             if (z > 0.0 && near_z > z) {
-                if (limit_border_leak(p, uv, float2(size), fg, mv, probe, travel, z, near_z, result)) {
+                if (limit_border_leak(
+                    p, uv, float2(size), fg, mv, probe, travel, z, near_z,
+                    here_cache, have_here, probe_mv_cache, have_probe_mv, result
+                )) {
                     return;
                 }
             }
-            if (road_seam(p, uv, float2(size), fg, mv, probe, travel, z, near_z, result)) {
+            if (road_seam(
+                p, uv, float2(size), fg, mv, probe, travel, z, near_z,
+                here_cache, have_here, probe_mv_cache, have_probe_mv, result
+            )) {
                 return;
             }
         }
     }
 
-    float speed = smoothstep(0.006, 0.045, length(mv));
+    float mv_len = length(mv);
+    float speed = smoothstep(0.006, 0.045, mv_len);
     float band = smoothstep(lerp(0.88, 0.56, speed), 1.0, edge);
     [branch]
     if (speed * band <= 0.0) {
@@ -600,7 +651,7 @@ void ordinary(int2 p, int2 size, float2 uv, float edge, float2 mv, float4 fg, in
     if (!valid_mv(refined)) {
         return;
     }
-    float disagreement = length(refined - mv) / max(length(mv), 1e-5);
+    float disagreement = length(refined - mv) / max(mv_len, 1e-5);
     float confidence = 1.0 - smoothstep(0.12, 0.45, disagreement);
     [branch]
     if (confidence <= 0.0) {
@@ -618,14 +669,19 @@ void ordinary(int2 p, int2 size, float2 uv, float edge, float2 mv, float4 fg, in
     if (high - supported <= 0.10) {
         return;
     }
+    static const int2 NEIGH4[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
+    static const int2 DIAG4[4]  = { int2(-1, -1), int2(1, -1), int2(-1, 1), int2(1, 1) };
     [unroll]
-    for (int j = -1; j <= 1; ++j) {
-        [unroll]
-        for (int i = -1; i <= 1; ++i) {
-            if (i != 0 || j != 0) {
-                supported = max(supported, peak3(real_frame.Load(int3(q + int2(i, j), 0)).rgb));
-            }
-        }
+    for (int n = 0; n < 4; ++n) {
+        supported = max(supported, peak3(real_frame.Load(int3(q + NEIGH4[n], 0)).rgb));
+    }
+    [branch]
+    if (high - supported <= 0.10) {
+        return;
+    }
+    [unroll]
+    for (int d = 0; d < 4; ++d) {
+        supported = max(supported, peak3(real_frame.Load(int3(q + DIAG4[d], 0)).rgb));
     }
     float excess = smoothstep(0.10, 0.38, high - supported);
     float weight = 0.86 * speed * band * confidence * excess * smoothstep(0.20, 0.50, high);
@@ -635,26 +691,6 @@ void ordinary(int2 p, int2 size, float2 uv, float edge, float2 mv, float4 fg, in
     result = lerp(fg.rgb, min(fg.rgb, reference), weight);
 }
 
-void gather_border(uint lane) {
-    [branch]
-    if (lane < 18u) {
-        uint n = lane / 3u;
-        float delta = (float(lane % 3u) - 1.0) * 0.024;
-        float2 at = ANCHORS[n] + ((n < 2u) ? float2(delta, 0.0) : float2(0.0, delta));
-        float2 flow = displacement(at);
-        int2 lim = int2(mv_size) - int2(1, 1);
-        int2 prev_p = clamp(int2(at * float2(mv_size)), int2(0, 0), lim);
-        float2 prev = old_motion.Load(int3(prev_p, 0)).xy * old_scale;
-        if (!valid_mv(flow)) {
-            flow = float2(0.0, 0.0);
-        } else if (valid_mv(prev)) {
-            flow = lerp(flow, prev, 0.35);
-        }
-        border_samples[lane] = (n < 2u) ? -flow.y : (((n % 2u) == 0u) ? flow.x : -flow.x);
-    }
-    GroupMemoryBarrierWithGroupSync();
-}
-
 float patch_median(int i) {
     float a = border_samples[3 * i];
     float b = border_samples[3 * i + 1];
@@ -662,18 +698,62 @@ float patch_median(int i) {
     return clamp(c, min(a, b), max(a, b));
 }
 
+// Single-group pre-pass (`Dispatch(1, 1, 1)`): samples the 18 fixed motion
+// anchor taps once per frame, saves raw MV history into the 144-byte ping-pong
+// buffer (eliminating the full-resolution `prev_mv` copy and 2.66M redundant
+// per-tile MV loads at 4K), and publishes the 6 patch medians + amount.
+[numthreads(32, 1, 1)]
+void gather_main(uint lane : SV_GroupIndex) {
+    uint correction = (flags >> 1u) & 3u;
+    if (lane < 18u) {
+        uint n = lane / 3u;
+        float delta = (float(lane % 3u) - 1.0) * 0.024;
+        float2 at = ANCHORS[n] + ((n < 2u) ? float2(delta, 0.0) : float2(0.0, delta));
+        int2 lim = int2(mv_size) - int2(1, 1);
+        int2 p = clamp(int2(at * float2(mv_size)), int2(0, 0), lim);
+        float2 raw_flow = motion.Load(int3(p, 0)).xy;
+        cur_history[lane] = raw_flow;
+        float2 flow = raw_flow * uv_scale;
+        if (!valid_mv(flow)) {
+            flow = float2(0.0, 0.0);
+        } else if (correction == 2u) {
+            float2 prev = prev_history[lane] * old_scale;
+            if (valid_mv(prev)) {
+                flow = lerp(flow, prev, 0.35);
+            }
+        }
+        border_samples[lane] = (n < 2u) ? -flow.y : (((n % 2u) == 0u) ? flow.x : -flow.x);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (lane == 0u) {
+        if (correction == 2u) {
+            float2 down = float2(patch_median(0), patch_median(1));
+            float2 shoulder = float2(patch_median(2), patch_median(3));
+            float2 corner = float2(patch_median(4), patch_median(5));
+            float expansion = 0.5 * (corner.x + corner.y);
+            float amount = smoothstep(0.012, 0.045, 0.5 * (down.x + down.y))
+                         * smoothstep(0.008, 0.03, expansion);
+            border_state[0] = float4(down.x, down.y, shoulder.x, shoulder.y);
+            border_state[1] = float4(corner.x, corner.y, amount, 0.0);
+        } else {
+            border_state[0] = float4(0.0, 0.0, 0.0, 0.0);
+            border_state[1] = float4(0.0, 0.0, 0.0, 0.0);
+        }
+    }
+}
+
 float border_weight(float2 uv, float2 size, out float2 band) {
     band = float2(0.0, 0.0);
-    float2 down = float2(patch_median(0), patch_median(1));
-    float2 shoulder = float2(patch_median(2), patch_median(3));
-    float2 corner = float2(patch_median(4), patch_median(5));
-    float expansion = 0.5 * (corner.x + corner.y);
-    float amount = smoothstep(0.012, 0.045, 0.5 * (down.x + down.y))
-                 * smoothstep(0.008, 0.03, expansion);
+    float4 ca = border_state[1];
+    float amount = ca.z;
     [branch]
     if (amount <= 0.0) {
         return 0.0;
     }
+    float4 ds = border_state[0];
+    float2 down = ds.xy;
+    float2 shoulder = ds.zw;
+    float2 corner = ca.xy;
     float bottom = lerp(down.x, down.y, smoothstep(0.18, 0.82, uv.x));
     float2 sideways = lerp(shoulder, corner, saturate((uv.y - 0.66) / 0.305));
     float2 sides = (0.05 + 0.5 * clamp(sideways, float2(0.0, 0.0), float2(0.32, 0.32)))
@@ -742,22 +822,13 @@ float3 align_border(float3 fallback, float2 uv, float2 size, float2 band) {
 }
 
 [numthreads(8, 8, 1)]
-void main(
-    uint3 tid : SV_DispatchThreadID,
-    uint3 gid : SV_GroupID,
-    uint gidx : SV_GroupIndex
-) {
+void main(uint3 tid : SV_DispatchThreadID) {
     int2 size = int2(out_size);
-    uint correction = (flags >> 1u) & 3u;
-    bool mask_tile = (correction == 2u) && (float(gid.y * 8u + 8u) > 0.43 * float(size.y));
-    [branch]
-    if (mask_tile) {
-        gather_border(gidx);
-    }
     int2 p = int2(tid.xy);
     if (p.x >= size.x || p.y >= size.y) {
         return;
     }
+    uint correction = (flags >> 1u) & 3u;
     float2 fsize = float2(size);
     float2 uv = (float2(p) + 0.5) / fsize;
     float2 ecc = abs(uv * 2.0 - 1.0);
@@ -765,11 +836,8 @@ void main(
     float2 band = float2(0.0, 0.0);
     float hold = 0.0;
     [branch]
-    if (mask_tile) {
-        [branch]
-        if (uv.y > 0.43) {
-            hold = border_weight(uv, fsize, band);
-        }
+    if (correction == 2u && uv.y > 0.43) {
+        hold = border_weight(uv, fsize, band);
     }
     bool do_align = (correction == 2u) && (band.y > 0.0) && (band.x > 0.0) && (band.x < 0.10 * fsize.y);
     [branch]
@@ -805,9 +873,10 @@ void main(
 struct Pipeline {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+    gather_pso: ID3D12PipelineState,
 }
 
-// SAFETY: immutable COM root signature & compute PSO created once for the host device.
+// SAFETY: immutable COM root signature & compute PSOs created once for the host device.
 unsafe impl Send for Pipeline {}
 // SAFETY: as above.
 unsafe impl Sync for Pipeline {}
@@ -828,17 +897,17 @@ fn make_pipeline(device: &ID3D12Device) -> Result<Pipeline, String> {
     let ranges = [
         D3D12_DESCRIPTOR_RANGE {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-            NumDescriptors: 4,
+            NumDescriptors: 3,
             BaseShaderRegister: 0,
             RegisterSpace: 0,
             OffsetInDescriptorsFromTableStart: 0,
         },
         D3D12_DESCRIPTOR_RANGE {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
-            NumDescriptors: 1,
+            NumDescriptors: 4,
             BaseShaderRegister: 0,
             RegisterSpace: 0,
-            OffsetInDescriptorsFromTableStart: 4,
+            OffsetInDescriptorsFromTableStart: 3,
         },
     ];
     let params = [
@@ -856,7 +925,9 @@ fn make_pipeline(device: &ID3D12Device) -> Result<Pipeline, String> {
     ];
     let root = crate::host::root_signature_from_params(device, &params).map_err(|e| format!("root signature: {e}"))?;
     let code = crate::host::compile(SOURCE, windows::core::s!("main"), windows::core::s!("cs_5_1"))
-        .map_err(|e| format!("HLSL compile: {e}"))?;
+        .map_err(|e| format!("HLSL compile (main): {e}"))?;
+    let gather_code = crate::host::compile(SOURCE, windows::core::s!("gather_main"), windows::core::s!("cs_5_1"))
+        .map_err(|e| format!("HLSL compile (gather_main): {e}"))?;
     // SAFETY: valid compiled DXBC and live root signature.
     let pso = unsafe {
         device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -865,8 +936,17 @@ fn make_pipeline(device: &ID3D12Device) -> Result<Pipeline, String> {
             ..Default::default()
         })
     }
-    .map_err(|e| format!("CreateComputePipelineState: {e}"))?;
-    Ok(Pipeline { root, pso })
+    .map_err(|e| format!("CreateComputePipelineState (main): {e}"))?;
+    // SAFETY: valid compiled DXBC and live root signature.
+    let gather_pso = unsafe {
+        device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: gather_code.as_ptr().cast(), BytecodeLength: gather_code.len() },
+            ..Default::default()
+        })
+    }
+    .map_err(|e| format!("CreateComputePipelineState (gather_main): {e}"))?;
+    Ok(Pipeline { root, pso, gather_pso })
 }
 
 fn is_r32_format(format: DXGI_FORMAT) -> bool {
@@ -935,12 +1015,12 @@ pub(super) fn check_available(device: &ID3D12Device, format: DXGI_FORMAT) -> Res
     Ok(())
 }
 
-/// Resources referenced by or replaced during an edge-guard dispatch, kept
-/// alive until the submitting `Presenting` fence completes.
+/// Resources referenced during an edge-guard dispatch, kept alive until the
+/// submitting `Presenting` fence completes.
 pub(super) struct Held {
     _heap: ID3D12DescriptorHeap,
-    _prev_mv: Option<ID3D12Resource>,
-    _replaced_prev_mv: Option<ID3D12Resource>,
+    _border_state: ID3D12Resource,
+    _history: [ID3D12Resource; 2],
 }
 
 /// Result of attempting to record the edge-guard pass on a command list.
@@ -951,9 +1031,42 @@ pub(super) enum Outcome {
 }
 
 const RING_SLOTS: usize = 8;
-const VIEWS_PER_SLOT: usize = 5;
+const VIEWS_PER_SLOT: usize = 7;
 
-/// Descriptor ring and previous-frame motion history owned by FSR's `Presenting`.
+fn make_uav_buffer(device: &ID3D12Device, byte_size: u64) -> Result<ID3D12Resource, String> {
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: byte_size,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_UNKNOWN,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let mut resource: Option<ID3D12Resource> = None;
+    // SAFETY: plain committed default-heap UAV buffer in `COMMON` (implicit
+    // promotion to `UNORDERED_ACCESS` and decay back to `COMMON` per list).
+    unsafe {
+        device.CreateCommittedResource(
+            &heap,
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            &mut resource,
+        )
+    }
+    .map_err(|e| format!("CreateCommittedResource ({byte_size}B): {e}"))?;
+    let buf = resource.ok_or_else(|| "null UAV buffer".to_owned())?;
+    crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, &buf);
+    Ok(buf)
+}
+
+/// Descriptor ring and tiny 18-sample motion history buffers owned by FSR's `Presenting`.
 pub(super) struct Pass {
     heap: ID3D12DescriptorHeap,
     cpu_start: usize,
@@ -961,11 +1074,13 @@ pub(super) struct Pass {
     step: usize,
     slot: usize,
     frame: u64,
-    prev_mv: Option<(ID3D12Resource, [u32; 2], DXGI_FORMAT)>,
+    border_state: ID3D12Resource,
+    history: [ID3D12Resource; 2],
+    history_phase: usize,
     last: Option<(u64, Params)>,
 }
 
-// SAFETY: COM descriptor heap & resource are free-threaded; accessed under `Presenting`'s lock.
+// SAFETY: COM descriptor heap & buffers are free-threaded; accessed under `Presenting`'s lock.
 unsafe impl Send for Pass {}
 
 impl Pass {
@@ -980,6 +1095,8 @@ impl Pass {
             })
         }
         .map_err(|e| format!("CreateDescriptorHeap: {e}"))?;
+        let border_state = make_uav_buffer(device, 32)?;
+        let history = [make_uav_buffer(device, 18 * 8)?, make_uav_buffer(device, 18 * 8)?];
         // SAFETY: plain queries on live device & heap.
         let (step, cpu_start, gpu_start) = unsafe {
             (
@@ -988,7 +1105,18 @@ impl Pass {
                 heap.GetGPUDescriptorHandleForHeapStart().ptr,
             )
         };
-        Ok(Self { heap, cpu_start, gpu_start, step, slot: 0, frame: 0, prev_mv: None, last: None })
+        Ok(Self {
+            heap,
+            cpu_start,
+            gpu_start,
+            step,
+            slot: 0,
+            frame: 0,
+            border_state,
+            history,
+            history_phase: 0,
+            last: None,
+        })
     }
 
     pub(super) fn ensure<'a>(slot: &'a mut Option<Self>, device: &ID3D12Device) -> Result<&'a mut Self, String> {
@@ -1000,58 +1128,6 @@ impl Pass {
 
     pub(super) fn discard_history(&mut self) {
         self.last = None;
-    }
-
-    /// Ensures `self.prev_mv` matches `(alloc_size, mv_format)`. Returns the
-    /// active history texture (if available) plus any replaced texture for the
-    /// caller to retire on `Presenting`'s fence.
-    fn ensure_prev_mv(
-        &mut self,
-        device: &ID3D12Device,
-        alloc_size: [u32; 2],
-        mv_format: DXGI_FORMAT,
-    ) -> (Option<ID3D12Resource>, Option<ID3D12Resource>) {
-        let mut replaced = None;
-        if self
-            .prev_mv
-            .as_ref()
-            .is_none_or(|(_, s, f)| *s != alloc_size || *f != mv_format)
-        {
-            self.last = None;
-            let desc = D3D12_RESOURCE_DESC {
-                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                Width: u64::from(alloc_size[0]),
-                Height: alloc_size[1],
-                DepthOrArraySize: 1,
-                MipLevels: 1,
-                Format: mv_format,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Flags: D3D12_RESOURCE_FLAG_NONE,
-                ..Default::default()
-            };
-            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-            let mut resource: Option<ID3D12Resource> = None;
-            // SAFETY: plain committed 2D texture in `INPUT_REST`.
-            let ok = unsafe {
-                device.CreateCommittedResource(
-                    &heap,
-                    D3D12_HEAP_FLAG_NONE,
-                    &desc,
-                    super::INPUT_REST,
-                    None,
-                    &mut resource,
-                )
-            }
-            .is_ok();
-            let Some(tex) = (if ok { resource } else { None }) else {
-                return (None, None);
-            };
-            crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, &tex);
-            if let Some((old, _, _)) = self.prev_mv.replace((tex, alloc_size, mv_format)) {
-                replaced = Some(old);
-            }
-        }
-        (self.prev_mv.as_ref().map(|(r, _, _)| r.clone()), replaced)
     }
 
     /// Records the edge-guard compute pass in-place on `midpoint` (which must
@@ -1104,32 +1180,22 @@ impl Pass {
             self.last = None;
             return Outcome::Skipped;
         }
-        let Ok(mv_w) = u32::try_from(mv_desc.Width) else {
-            self.last = None;
-            return Outcome::Skipped;
-        };
-        let mv_alloc = [mv_w, mv_desc.Height];
 
         self.frame = self.frame.wrapping_add(1);
         let cur_frame = self.frame;
 
-        let (prev_tex, replaced_prev_mv) = if adaptive {
-            self.ensure_prev_mv(device, mv_alloc, mv_format)
-        } else {
-            (None, None)
-        };
-        let use_prev = prev_tex.is_some()
+        let use_prev = adaptive
             && self.last.is_some_and(|(prev_id, prev_params)| {
                 prev_id.checked_add(1) == Some(cur_frame) && params.is_compatible_history(&prev_params)
             });
         if use_prev && let Some((_, prev_params)) = self.last {
             params = params.with_adaptive(prev_params.uv_scale);
         }
-        let old_mv_res: &ID3D12Resource = if use_prev {
-            prev_tex.as_ref().unwrap_or(vectors)
-        } else {
-            vectors
-        };
+
+        let prev_idx = self.history_phase;
+        let cur_idx = 1 - prev_idx;
+        let prev_buf = &self.history[prev_idx];
+        let cur_buf = &self.history[cur_idx];
 
         let base_idx = self.slot * VIEWS_PER_SLOT;
         self.slot = (self.slot + 1) % RING_SLOTS;
@@ -1143,72 +1209,73 @@ impl Pass {
                 Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
             },
         };
-        let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        let uav_tex_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: out_format,
             ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
             Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
         };
-        let uav_barrier = crate::host::uav_barrier_for(midpoint);
+        let uav_struct_desc = |num_elements: u32, stride: u32| D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    FirstElement: 0,
+                    NumElements: num_elements,
+                    StructureByteStride: stride,
+                    CounterOffsetInBytes: 0,
+                    Flags: D3D12_BUFFER_UAV_FLAG_NONE,
+                },
+            },
+        };
         let words = params.words();
         // SAFETY: live device, open command list, valid descriptors in our ring slot,
-        // `midpoint` is in UAV (synchronized with a UAV barrier before dispatch),
-        // all four SRVs are single-sampled 2D textures in `NON_PIXEL_SHADER_RESOURCE`,
-        // and both `CopyTextureRegion` locations borrow live 2D resources at subresource 0
-        // with `src_box` verified in-bounds for both `vectors` and `dst`.
+        // `midpoint` is in UAV (synchronized with a UAV barrier before `main`),
+        // `border_state` and `history` are default-heap UAV buffers (synchronized
+        // with UAV barriers around `gather_main`), and all three SRVs are
+        // single-sampled 2D textures in `NON_PIXEL_SHADER_RESOURCE`.
         unsafe {
             device.CreateShaderResourceView(real_frame, Some(&srv_desc(out_format)), cpu(0));
             device.CreateShaderResourceView(vectors, Some(&srv_desc(mv_format)), cpu(1));
             device.CreateShaderResourceView(depth, Some(&srv_desc(depth_srv_fmt)), cpu(2));
-            device.CreateShaderResourceView(old_mv_res, Some(&srv_desc(mv_format)), cpu(3));
-            device.CreateUnorderedAccessView(midpoint, None, Some(&uav_desc), cpu(4));
+            device.CreateUnorderedAccessView(midpoint, None, Some(&uav_tex_desc), cpu(3));
+            device.CreateUnorderedAccessView(&self.border_state, None, Some(&uav_struct_desc(2, 16)), cpu(4));
+            device.CreateUnorderedAccessView(cur_buf, None, Some(&uav_struct_desc(18, 8)), cpu(5));
+            device.CreateUnorderedAccessView(prev_buf, None, Some(&uav_struct_desc(18, 8)), cpu(6));
 
-            list.ResourceBarrier(&[uav_barrier]);
             list.SetDescriptorHeaps(&[Some(self.heap.clone())]);
             list.SetComputeRootSignature(&pipe.root);
-            list.SetPipelineState(&pipe.pso);
             list.SetComputeRoot32BitConstants(0, WORDS, words.as_ptr().cast(), 0);
             list.SetComputeRootDescriptorTable(1, gpu);
-            list.Dispatch(params.out_size[0].div_ceil(8), params.out_size[1].div_ceil(8), 1);
 
-            if let Some(ref dst) = prev_tex {
-                let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(dst),
-                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-                };
-                let src_loc = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(vectors),
-                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-                };
-                let src_box = D3D12_BOX {
-                    left: 0,
-                    top: 0,
-                    front: 0,
-                    right: params.mv_size[0],
-                    bottom: params.mv_size[1],
-                    back: 1,
-                };
+            if adaptive {
                 list.ResourceBarrier(&[
-                    crate::host::transition(dst, super::INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
-                    crate::host::transition(vectors, super::INPUT_REST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    crate::host::uav_barrier_for(&self.border_state),
+                    crate::host::uav_barrier_for(cur_buf),
+                    crate::host::uav_barrier_for(prev_buf),
                 ]);
-                list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, Some(&src_box));
+                list.SetPipelineState(&pipe.gather_pso);
+                list.Dispatch(1, 1, 1);
                 list.ResourceBarrier(&[
-                    crate::host::transition(dst, D3D12_RESOURCE_STATE_COPY_DEST, super::INPUT_REST),
-                    crate::host::transition(vectors, D3D12_RESOURCE_STATE_COPY_SOURCE, super::INPUT_REST),
+                    crate::host::uav_barrier_for(midpoint),
+                    crate::host::uav_barrier_for(&self.border_state),
                 ]);
+            } else {
+                list.ResourceBarrier(&[crate::host::uav_barrier_for(midpoint)]);
             }
+
+            list.SetPipelineState(&pipe.pso);
+            list.Dispatch(params.out_size[0].div_ceil(8), params.out_size[1].div_ceil(8), 1);
         }
-        if prev_tex.is_some() {
+        if adaptive {
+            self.history_phase = cur_idx;
             self.last = Some((cur_frame, params));
         } else {
             self.last = None;
         }
         Outcome::Ran(Held {
             _heap: self.heap.clone(),
-            _prev_mv: prev_tex,
-            _replaced_prev_mv: replaced_prev_mv,
+            _border_state: self.border_state.clone(),
+            _history: [self.history[0].clone(), self.history[1].clone()],
         })
     }
 }
@@ -1371,7 +1438,10 @@ mod tests {
     #[test]
     fn edge_guard_hlsl_compiles_with_fxc() {
         let code = crate::host::compile(SOURCE, windows::core::s!("main"), windows::core::s!("cs_5_1"))
-            .expect("edge guard cs_5_1 must compile");
+            .expect("edge guard main cs_5_1 must compile");
         assert!(!code.is_empty());
+        let gather = crate::host::compile(SOURCE, windows::core::s!("gather_main"), windows::core::s!("cs_5_1"))
+            .expect("edge guard gather_main cs_5_1 must compile");
+        assert!(!gather.is_empty());
     }
 }

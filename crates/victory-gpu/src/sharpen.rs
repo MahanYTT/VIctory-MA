@@ -118,39 +118,42 @@ pub fn mode() -> Mode {
 }
 
 const GROUP_DIM: u32 = 8;
+const TILE_GROUP_DIM: u32 = 16;
 
-/// Whether `VICTORY_SHARPEN_RCAS_TILE` enables the groupshared 10x10-tile linear
-/// HDR RCAS prototype. Default is off (`false`) until benchmarked; only
-/// explicit `1`, `on`, or `true` (case-insensitive, trimmed) opt in.
+/// Whether `VICTORY_SHARPEN_RCAS_TILE` enables the groupshared 18x18-tile
+/// (16x16 threadgroup) RCAS and CAS compute shaders. Enabled by default (`true`);
+/// set `0`, `off`, `false`, or `no` (case-insensitive, trimmed) to opt out to
+/// the direct un-tiled path.
 fn rcas_tile_flag_on(value: Option<&std::ffi::OsStr>) -> bool {
-    value
-        .and_then(|v| v.to_str())
-        .map(str::trim)
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"))
+    match value.and_then(|v| v.to_str()).map(str::trim) {
+        None | Some("") => true,
+        Some(v) => !(v == "0"
+            || v.eq_ignore_ascii_case("off")
+            || v.eq_ignore_ascii_case("false")
+            || v.eq_ignore_ascii_case("no")),
+    }
 }
 
-/// Process-wide opt-in switch for the groupshared 10x10-tile linear HDR RCAS
-/// shader (`VICTORY_SHARPEN_RCAS_TILE`, default off). Evaluated lazily only when
-/// linear HDR RCAS compiles its pipeline.
+/// Process-wide switch for the groupshared 18x18-tile RCAS/CAS compute shaders
+/// (`VICTORY_SHARPEN_RCAS_TILE`, default on). Evaluated lazily on first compile.
 fn rcas_tile_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = rcas_tile_flag_on(std::env::var_os("VICTORY_SHARPEN_RCAS_TILE").as_deref());
-        tracing::info!(on, "perf: groupshared 10x10-tile linear HDR RCAS (VICTORY_SHARPEN_RCAS_TILE)");
+        tracing::info!(on, "perf: groupshared 18x18-tile RCAS/CAS (VICTORY_SHARPEN_RCAS_TILE)");
         on
     })
 }
 
-/// Whether `(mode, hdr)` uses the groupshared 10x10 tile when `tile_opt_in` is
-/// requested: strictly linear HDR RCAS only; SDR RCAS and CAS always stay on
-/// the direct path.
-fn uses_rcas_tile(mode: Mode, hdr: bool, tile_opt_in: bool) -> bool {
-    tile_opt_in && mode == Mode::Rcas && hdr
+/// Whether `(mode, hdr)` uses the groupshared 18x18 tile when `tile_opt_in` is
+/// requested: covers both RCAS and CAS in HDR and SDR; NIS uses its own tiling.
+fn uses_rcas_tile(mode: Mode, _hdr: bool, tile_opt_in: bool) -> bool {
+    tile_opt_in && matches!(mode, Mode::Rcas | Mode::Cas)
 }
 
 /// Views in our heap, used as a ring: a pass writes two (our scratch texture's
 /// SRV, the title output's UAV), which last until its list has run.
-const VIEWS: u32 = 64;
+const VIEWS: u32 = 256;
 
 /// The first subresource, as a barrier's range.
 const FIRST: [u32; 6] = [0; 6];
@@ -341,7 +344,33 @@ float fast_luma(float3 c) {
     return 0.25 * c.r + 0.5 * c.g + 0.25 * c.b;
 }
 
-#if !SHARPEN_CAS
+#if SHARPEN_CAS
+float3 cas_filter(
+    float3 a, float3 b, float3 c,
+    float3 d, float3 e, float3 f,
+    float3 g, float3 h, float3 i,
+    float s
+) {
+    // AMD FidelityFX CAS (Contrast Adaptive Sharpening) with 3x3 soft min/max.
+    float3 mnRGB = min(min(min(d, e), min(f, b)), h);
+    float3 mnRGB2 = min(mnRGB, min(min(a, c), min(g, i)));
+    mnRGB += mnRGB2;
+
+    float3 mxRGB = max(max(max(d, e), max(f, b)), h);
+    float3 mxRGB2 = max(mxRGB, max(max(a, c), max(g, i)));
+    mxRGB += mxRGB2;
+
+    float3 rcpMRGB = rcp(max(mxRGB, 1e-5));
+    float3 ampRGB = sqrt(saturate(min(mnRGB, 2.0 - mxRGB) * rcpMRGB));
+
+    // Scale linearly from 0.0 (off) to 1.0 (full official CAS peak -1/5) so
+    // low values (0.1..0.3) are genuinely subtle instead of jumping straight
+    // to -1/8.
+    float3 wRGB = ampRGB * (-0.2 * s);
+    float3 rcpWeightRGB = rcp(1.0 + 4.0 * wRGB);
+    return (b * wRGB + d * wRGB + f * wRGB + h * wRGB + e) * rcpWeightRGB;
+}
+#else
 float3 rcas_filter(float3 b, float3 d, float3 e, float3 f, float3 h, float s) {
     // AMD FidelityFX RCAS (Robust Contrast Adaptive Sharpening) with single-
     // pixel denoise damping and analytical anti-ringing lobe bounds.
@@ -370,44 +399,91 @@ float3 rcas_filter(float3 b, float3 d, float3 e, float3 f, float3 h, float s) {
 }
 #endif
 
-#if SHARPEN_RCAS_TILE && SHARPEN_HDR && !SHARPEN_CAS
-// 10x10 work-space tile for an 8x8 threadgroup plus its 1-pixel cross halo.
-// Each cell stores full-precision float4(to_work(rgb), max3(sanitize(rgb))).
-// The 4 diagonal corners (0,0), (9,0), (0,9), (9,9) are never read by RCAS.
-groupshared float4 g_tile[10][10];
+#if SHARPEN_RCAS_TILE
+// 18x18 work-space tile for a 16x16 threadgroup plus its 1-pixel halo.
+// HDR stores float4(to_work(rgb), max3(sanitize(rgb))) (5,184 B LDS);
+// SDR stores float3(to_work(rgb)) (3,888 B LDS).
+// CAS also populates the 4 diagonal corners; RCAS leaves them untouched.
+#if SHARPEN_HDR
+groupshared float4 g_tile[18][18];
+#else
+groupshared float3 g_tile[18][18];
+#endif
 
-[numthreads(8, 8, 1)]
+[numthreads(16, 16, 1)]
 void main(
     uint3 tid : SV_DispatchThreadID,
     uint3 gid : SV_GroupID,
     uint3 gtid : SV_GroupThreadID,
     uint gi : SV_GroupIndex
 ) {
-    int2 group_origin = int2(gid.xy * 8u);
+    int2 group_origin = int2(gid.xy * 16u);
+    int2 max_coord = max(int2((int)g_width - 1, (int)g_height - 1), int2(0, 0));
     int2 pos = int2(tid.xy);
 
-    // Every thread in the 8x8 group (including out-of-bounds edge threads)
-    // loads its clamped interior pixel so neighboring in-bounds edge threads
-    // observe the exact same clamped boundary values and all 64 threads reach
-    // GroupMemoryBarrierWithGroupSync() unconditionally.
-    float4 center = load_clamped(pos);
+    // Issue interior + halo/corner global loads upfront so both texture fetches
+    // overlap in flight while the interior `to_work` / `to_work_hdr_and_max`
+    // math executes (bit-for-bit identical output, hides halo fetch latency).
+    float4 center = g_src.Load(int3(clamp(pos, int2(0, 0), max_coord), 0));
+    float center_a = center.a;
+
+    // Load the 64 cross-neighborhood halo pixels with 2 full Wave32 warps
+    // (or 1 full Wave64 wavefront):
+    //   gi  0..15 -> top    (lane + 1,  0), offset (lane, -1)
+    //   gi 16..31 -> bottom (lane + 1, 17), offset (lane, 16)
+    //   gi 32..47 -> left   ( 0, lane + 1), offset (-1, lane)
+    //   gi 48..63 -> right  (17, lane + 1), offset (16, lane)
+    bool has_halo = (gi < 64u);
+    uint halo_packed = 0u;
+    float3 hrgb = float3(0.0, 0.0, 0.0);
+    if (has_halo) {
+        uint is_vertical = gi >> 5u;
+        uint is_far = (gi >> 4u) & 1u;
+        uint lane = gi & 15u;
+        uint side = is_far * 17u;
+        uint2 tile_xy = (is_vertical != 0u) ? uint2(side, lane + 1u) : uint2(lane + 1u, side);
+        halo_packed = tile_xy.x | (tile_xy.y << 8u);
+        int2 q = clamp(group_origin + int2(tile_xy) - int2(1, 1), int2(0, 0), max_coord);
+        hrgb = g_src.Load(int3(q, 0)).rgb;
+    }
+#if SHARPEN_CAS
+    // CAS also reads the 4 diagonal corners; load on lanes 64..67 (1 warp op).
+    bool has_corner = (gi >= 64u && gi < 68u);
+    uint cx = 0u, cy = 0u;
+    float3 crgb = float3(0.0, 0.0, 0.0);
+    if (has_corner) {
+        cx = (gi & 1u) * 17u;
+        cy = ((gi >> 1u) & 1u) * 17u;
+        int2 q = clamp(group_origin + int2(cx, cy) - int2(1, 1), int2(0, 0), max_coord);
+        crgb = g_src.Load(int3(q, 0)).rgb;
+    }
+#endif
+
+#if SHARPEN_HDR
     float4 e_tap = to_work_hdr_and_max(center.rgb);
+#else
+    float3 e_tap = to_work(center.rgb);
+#endif
     g_tile[gtid.y + 1u][gtid.x + 1u] = e_tap;
 
-    // Warp 0 (gi 0..31) loads the 32 cross-neighborhood halo pixels:
-    //   gi  0.. 7 -> top    (lane + 1, 0), offset (lane, -1)
-    //   gi  8..15 -> bottom (lane + 1, 9), offset (lane,  8)
-    //   gi 16..23 -> left   (0, lane + 1), offset (-1, lane)
-    //   gi 24..31 -> right  (9, lane + 1), offset ( 8, lane)
-    if (gi < 32u) {
-        uint is_vertical = (gi >> 4u) & 1u;
-        uint is_far = (gi >> 3u) & 1u;
-        uint lane = gi & 7u;
-        uint side = is_far * 9u;
-        uint2 tile_xy = (is_vertical != 0u) ? uint2(side, lane + 1u) : uint2(lane + 1u, side);
-        int2 halo_offset = int2(tile_xy) - int2(1, 1);
-        g_tile[tile_xy.y][tile_xy.x] = to_work_hdr_and_max(load_clamped(group_origin + halo_offset).rgb);
+    if (has_halo) {
+        uint hx = halo_packed & 0xFFu;
+        uint hy = halo_packed >> 8u;
+#if SHARPEN_HDR
+        g_tile[hy][hx] = to_work_hdr_and_max(hrgb);
+#else
+        g_tile[hy][hx] = to_work(hrgb);
+#endif
     }
+#if SHARPEN_CAS
+    if (has_corner) {
+#if SHARPEN_HDR
+        g_tile[cy][cx] = to_work_hdr_and_max(crgb);
+#else
+        g_tile[cy][cx] = to_work(crgb);
+#endif
+    }
+#endif
 
     GroupMemoryBarrierWithGroupSync();
 
@@ -415,16 +491,46 @@ void main(
         return;
     }
 
+#if SHARPEN_HDR
     float4 b_tap = g_tile[gtid.y     ][gtid.x + 1u];
     float4 d_tap = g_tile[gtid.y + 1u][gtid.x     ];
     float4 f_tap = g_tile[gtid.y + 1u][gtid.x + 2u];
     float4 h_tap = g_tile[gtid.y + 2u][gtid.x + 1u];
-
     float max_lin = max(max(max(b_tap.w, d_tap.w), max(f_tap.w, h_tap.w)), e_tap.w);
     float s = saturate(g_strength);
+#if SHARPEN_CAS
+    float4 a_tap = g_tile[gtid.y     ][gtid.x     ];
+    float4 c_tap = g_tile[gtid.y     ][gtid.x + 2u];
+    float4 g_tap = g_tile[gtid.y + 2u][gtid.x     ];
+    float4 i_tap = g_tile[gtid.y + 2u][gtid.x + 2u];
+    max_lin = max(max_lin, max(max(a_tap.w, c_tap.w), max(g_tap.w, i_tap.w)));
+    float3 outRGB = cas_filter(
+        a_tap.rgb, b_tap.rgb, c_tap.rgb,
+        d_tap.rgb, e_tap.rgb, f_tap.rgb,
+        g_tap.rgb, h_tap.rgb, i_tap.rgb,
+        s
+    );
+#else
     float3 outRGB = rcas_filter(b_tap.rgb, d_tap.rgb, e_tap.rgb, f_tap.rgb, h_tap.rgb, s);
-
-    g_dst[pos] = float4(from_work(outRGB, max_lin), center.a);
+#endif
+    g_dst[pos] = float4(from_work(outRGB, max_lin), center_a);
+#else
+    float3 b = g_tile[gtid.y     ][gtid.x + 1u];
+    float3 d = g_tile[gtid.y + 1u][gtid.x     ];
+    float3 f = g_tile[gtid.y + 1u][gtid.x + 2u];
+    float3 h = g_tile[gtid.y + 2u][gtid.x + 1u];
+    float s = saturate(g_strength);
+#if SHARPEN_CAS
+    float3 a = g_tile[gtid.y     ][gtid.x     ];
+    float3 c = g_tile[gtid.y     ][gtid.x + 2u];
+    float3 g = g_tile[gtid.y + 2u][gtid.x     ];
+    float3 i = g_tile[gtid.y + 2u][gtid.x + 2u];
+    float3 outRGB = cas_filter(a, b, c, d, e_tap, f, g, h, i, s);
+#else
+    float3 outRGB = rcas_filter(b, d, e_tap, f, h, s);
+#endif
+    g_dst[pos] = float4(from_work(outRGB, 0.0), center_a);
+#endif
 }
 #else
 [numthreads(8, 8, 1)]
@@ -433,7 +539,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
         return;
     }
     int2 pos = int2(tid.xy);
-    float4 center = load_clamped(pos);
+    float4 center = g_src.Load(int3(pos, 0));
     float3 b_lin = sanitize(load_clamped(pos + int2( 0, -1)).rgb);
     float3 d_lin = sanitize(load_clamped(pos + int2(-1,  0)).rgb);
     float3 e_lin = sanitize(center.rgb);
@@ -450,7 +556,6 @@ void main(uint3 tid : SV_DispatchThreadID) {
     float s = saturate(g_strength);
 
 #if SHARPEN_CAS
-    // AMD FidelityFX CAS (Contrast Adaptive Sharpening) with 3x3 soft min/max.
     float3 a_lin = sanitize(load_clamped(pos + int2(-1, -1)).rgb);
     float3 c_lin = sanitize(load_clamped(pos + int2( 1, -1)).rgb);
     float3 g_lin = sanitize(load_clamped(pos + int2(-1,  1)).rgb);
@@ -461,23 +566,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
     float3 i = to_work(i_lin);
     max_lin = max(max_lin, max(max(max3(a_lin), max3(c_lin)), max(max3(g_lin), max3(i_lin))));
 
-    float3 mnRGB = min(min(min(d, e), min(f, b)), h);
-    float3 mnRGB2 = min(mnRGB, min(min(a, c), min(g, i)));
-    mnRGB += mnRGB2;
-
-    float3 mxRGB = max(max(max(d, e), max(f, b)), h);
-    float3 mxRGB2 = max(mxRGB, max(max(a, c), max(g, i)));
-    mxRGB += mxRGB2;
-
-    float3 rcpMRGB = rcp(max(mxRGB, 1e-5));
-    float3 ampRGB = sqrt(saturate(min(mnRGB, 2.0 - mxRGB) * rcpMRGB));
-
-    // Scale linearly from 0.0 (off) to 1.0 (full official CAS peak -1/5) so
-    // low values (0.1..0.3) are genuinely subtle instead of jumping straight
-    // to -1/8.
-    float3 wRGB = ampRGB * (-0.2 * s);
-    float3 rcpWeightRGB = rcp(1.0 + 4.0 * wRGB);
-    float3 outRGB = (b * wRGB + d * wRGB + f * wRGB + h * wRGB + e) * rcpWeightRGB;
+    float3 outRGB = cas_filter(a, b, c, d, e, f, g, h, i, s);
 #else
     float3 outRGB = rcas_filter(b, d, e, f, h, s);
 #endif
@@ -488,9 +577,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
 "#;
 
 /// The HLSL compute shader source for `mode` (RCAS, CAS or NIS), `hdr` (linear HDR
-/// or SDR), and optional groupshared 10x10-tile linear HDR RCAS (`tile_opt_in`).
-/// Only `(Mode::Rcas, true)` enables the tiled path; SDR RCAS and CAS always
-/// emit the direct shader unchanged.
+/// or SDR), and optional groupshared 18x18-tile RCAS/CAS (`tile_opt_in`).
 fn source(mode: Mode, hdr: bool, tile_opt_in: bool) -> String {
     if mode == Mode::Nis {
         return nis_source(hdr);
@@ -613,7 +700,7 @@ pub(crate) fn plain_upscale(
         crate::shows::wrote(cpu(0), Some(color), "as the plain upscale's view of colour");
         host.device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&write), cpu(1));
         crate::shows::wrote(cpu(1), Some(output), "as the plain upscale's view of output");
-        l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        l.SetDescriptorHeaps(&pass.views_slice);
         l.SetComputeRootSignature(&pass.root);
         l.SetPipelineState(pipeline);
         l.SetComputeRoot32BitConstants(0, CONSTANTS, params.as_ptr().cast(), 0);
@@ -631,7 +718,7 @@ pub(crate) fn plain_upscale(
 struct Pass {
     #[cfg(feature = "replay")]
     signature: Vec<u8>,
-    views: ID3D12DescriptorHeap,
+    views_slice: [Option<ID3D12DescriptorHeap>; 1],
     cpu: usize,
     gpu: u64,
     step: u32,
@@ -732,7 +819,7 @@ impl Pass {
                 cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
                 gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
                 step: device.GetDescriptorHandleIncrementSize(kind),
-                views,
+                views_slice: [Some(views)],
                 next: AtomicU32::new(0),
                 root,
                 nis_root: OnceLock::new(),
@@ -753,7 +840,7 @@ impl Pass {
     }
 
     fn make(&self, device: &ID3D12Device, mode: Mode, hdr: bool) -> windows::core::Result<ID3D12PipelineState> {
-        let tile = mode == Mode::Rcas && hdr && rcas_tile_enabled();
+        let tile = uses_rcas_tile(mode, hdr, rcas_tile_enabled());
         self.make_with(device, mode, hdr, tile)
     }
 
@@ -874,18 +961,48 @@ impl Pass {
 }
 
 /// Whether shaders on the host can sample or load from `format` and store to it through
-/// a typed unordered access view.
+/// a typed unordered access view. Cached per `(format, nis)` for the single host device.
 fn usable(device: &ID3D12Device, format: DXGI_FORMAT, mode: Mode) -> bool {
+    use std::sync::atomic::{AtomicU8, AtomicUsize};
+    static CACHED_DEV: AtomicUsize = AtomicUsize::new(0);
+    // 0 = unknown, 1 = false, 2 = true; indexed by (format_id * 2 + nis) for formats 0..192.
+    static CACHE: [AtomicU8; 384] = [const { AtomicU8::new(0) }; 384];
+
+    let dev_raw = device.as_raw() as usize;
+    let nis = usize::from(mode == Mode::Nis);
+    let idx = usize::try_from(format.0)
+        .ok()
+        .filter(|&f| f < 192)
+        .map(|f| f * 2 + nis);
+    let cached_dev = CACHED_DEV.load(Acquire);
+    if cached_dev == dev_raw
+        && let Some(i) = idx
+    {
+        match CACHE[i].load(Relaxed) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+    }
+
     let read = if mode == Mode::Nis { D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE } else { D3D12_FORMAT_SUPPORT1_SHADER_LOAD };
     let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: format, ..Default::default() };
     // SAFETY: a plain query into a struct of its size.
     let asked = unsafe {
         device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, (&raw mut support).cast(), size_of_val(&support) as u32)
     };
-    asked.is_ok()
+    let ok = asked.is_ok()
         && support.Support1.0 & read.0 != 0
         && support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0
-        && support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0 != 0
+        && support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0 != 0;
+
+    if let Some(i) = idx {
+        let _ = CACHED_DEV.compare_exchange(0, dev_raw, Release, Relaxed);
+        if CACHED_DEV.load(Acquire) == dev_raw {
+            CACHE[i].store(if ok { 2 } else { 1 }, Relaxed);
+        }
+    }
+    ok
 }
 
 /// Prepares our scratch UAV texture for DLSS to write directly into when
@@ -956,7 +1073,12 @@ pub(crate) fn record_from(
         None
     };
     #[cfg(feature = "replay")]
-    let pipeline = live.map_or(pipeline, |(chosen, _)| chosen);
+    let (pipeline, group_dim) = live.map_or_else(
+        || (pipeline, if uses_rcas_tile(mode, hdr, rcas_tile_enabled()) { TILE_GROUP_DIM } else { GROUP_DIM }),
+        |(chosen, _, dim)| (chosen, dim),
+    );
+    #[cfg(not(feature = "replay"))]
+    let group_dim = if uses_rcas_tile(mode, hdr, rcas_tile_enabled()) { TILE_GROUP_DIM } else { GROUP_DIM };
     #[cfg(feature = "replay")]
     let capture = if mode == Mode::Rcas && hdr && !rcas_tile_enabled() {
         replay::record::begin(list, src, output, &params)
@@ -978,11 +1100,11 @@ pub(crate) fn record_from(
     unsafe {
         crate::barriers::record_textures(l, &[src_to_srv]);
         #[cfg(feature = "replay")]
-        if let Some((_, label)) = live {
+        if let Some((_, label, _)) = live {
             crate::cardzones::own(list, label);
         }
         pass.dispatch(
-            &host.device, l, pipeline, src, output, desc.Format, slot, &params, nis,
+            &host.device, l, pipeline, src, output, desc.Format, slot, &params, nis, group_dim,
             #[cfg(feature = "replay")]
             None,
         );
@@ -1018,6 +1140,7 @@ impl Pass {
         slot: u32,
         params: &Params,
         nis: Option<(&ID3D12RootSignature, &NisConfig)>,
+        group_dim: u32,
         #[cfg(feature = "replay")] timestamps: Option<&ID3D12QueryHeap>,
     ) {
         let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
@@ -1044,11 +1167,11 @@ impl Pass {
             crate::shows::wrote(cpu(0), Some(src), "as sharpener's view of the upscaler's direct scratch output");
             device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&write), cpu(1));
             crate::shows::wrote(cpu(1), Some(output), "as sharpener's view of the upscaled picture");
-            list.SetDescriptorHeaps(&[Some(self.views.clone())]);
+            list.SetDescriptorHeaps(&self.views_slice);
             let (root, constants, data, block) = if let Some((root, config)) = nis {
                 (root, NIS_CONSTANTS, std::ptr::from_ref(config).cast(), NIS_BLOCK)
             } else {
-                (&self.root, CONSTANTS, std::ptr::from_ref(params).cast(), GROUP_DIM)
+                (&self.root, CONSTANTS, std::ptr::from_ref(params).cast(), group_dim)
             };
             list.SetComputeRootSignature(root);
             list.SetPipelineState(pipeline);
@@ -1127,41 +1250,50 @@ mod tests {
             }
         }
 
-        // The opt-in groupshared 10x10-tile linear HDR RCAS variant compiles
-        // cleanly and produces distinct shader bytecode from the default.
-        let default_hlsl = source(Mode::Rcas, true, false);
-        let tiled_hlsl = source(Mode::Rcas, true, true);
-        assert!(default_hlsl.starts_with("#define SHARPEN_HDR 1\n#define SHARPEN_CAS 0\n#define SHARPEN_RCAS_TILE 0\n"));
-        assert!(tiled_hlsl.starts_with("#define SHARPEN_HDR 1\n#define SHARPEN_CAS 0\n#define SHARPEN_RCAS_TILE 1\n"));
-        let default_bc = crate::host::compile(&default_hlsl, s!("main"), s!("cs_5_1"))
-            .expect("default linear HDR RCAS must compile");
-        let tiled_bc = crate::host::compile(&tiled_hlsl, s!("main"), s!("cs_5_1"))
-            .expect("tiled linear HDR RCAS must compile");
-        assert!(tiled_bc.len() > 64, "tiled linear HDR RCAS bytecode unexpectedly tiny");
-        assert_ne!(default_bc, tiled_bc, "tiled opt-in must emit a distinct groupshared shader");
-
-        // SDR RCAS and CAS must stay identical even when tile opt-in is passed.
-        assert_eq!(source(Mode::Rcas, false, true), source(Mode::Rcas, false, false));
-        assert_eq!(source(Mode::Cas, false, true), source(Mode::Cas, false, false));
-        assert_eq!(source(Mode::Cas, true, true), source(Mode::Cas, true, false));
+        // All four RCAS/CAS (SDR & HDR) 18x18-tile variants compile cleanly
+        // and produce distinct bytecode from the un-tiled direct fallback.
+        for filter in [Mode::Rcas, Mode::Cas] {
+            for hdr in [false, true] {
+                let default_hlsl = source(filter, hdr, false);
+                let tiled_hlsl = source(filter, hdr, true);
+                let expected_prefix = |tiled: u8| {
+                    format!(
+                        "#define SHARPEN_HDR {}\n#define SHARPEN_CAS {}\n#define SHARPEN_RCAS_TILE {tiled}\n",
+                        u8::from(hdr),
+                        u8::from(filter == Mode::Cas),
+                    )
+                };
+                assert!(default_hlsl.starts_with(&expected_prefix(0)));
+                assert!(tiled_hlsl.starts_with(&expected_prefix(1)));
+                let default_bc = crate::host::compile(&default_hlsl, s!("main"), s!("cs_5_1"))
+                    .unwrap_or_else(|e| panic!("{} (hdr={hdr}, tiled=false) failed: {e}", filter.label()));
+                let tiled_bc = crate::host::compile(&tiled_hlsl, s!("main"), s!("cs_5_1"))
+                    .unwrap_or_else(|e| panic!("{} (hdr={hdr}, tiled=true) failed: {e}", filter.label()));
+                assert!(tiled_bc.len() > 64, "{} (hdr={hdr}) tiled bytecode unexpectedly tiny", filter.label());
+                assert_ne!(default_bc, tiled_bc, "{} (hdr={hdr}) tiled must emit distinct bytecode", filter.label());
+            }
+        }
+        // NIS ignores tile_opt_in and uses its own tiling.
+        assert_eq!(source(Mode::Nis, false, true), source(Mode::Nis, false, false));
+        assert_eq!(source(Mode::Nis, true, true), source(Mode::Nis, true, false));
     }
 
     #[test]
-    fn rcas_tile_switch_defaults_off_and_gates_only_linear_hdr_rcas() {
-        assert!(!rcas_tile_flag_on(None));
-        for off in ["", " ", "0", "off", "OFF", "Off", "false", "FALSE", "no", "2", " 0 \r\n", "\toff "] {
-            assert!(!rcas_tile_flag_on(Some(OsStr::new(off))), "{off:?} must keep tiled RCAS off");
+    fn rcas_tile_switch_defaults_on_and_gates_rcas_and_cas() {
+        assert!(rcas_tile_flag_on(None));
+        for off in ["0", "off", "OFF", "Off", "false", "FALSE", "no", "NO", " 0 \r\n", "\toff "] {
+            assert!(!rcas_tile_flag_on(Some(OsStr::new(off))), "{off:?} must disable tiled sharpening");
         }
-        for on in ["1", "on", "ON", "On", "true", "TRUE", "True", " 1 ", "\ton\r\n", " true "] {
-            assert!(rcas_tile_flag_on(Some(OsStr::new(on))), "{on:?} must enable tiled RCAS");
+        for on in ["", " ", "1", "on", "ON", "On", "true", "TRUE", "True", " 1 ", "\ton\r\n", " true "] {
+            assert!(rcas_tile_flag_on(Some(OsStr::new(on))), "{on:?} must enable tiled sharpening");
         }
 
-        for mode in [Mode::Rcas, Mode::Cas] {
+        for mode in [Mode::Rcas, Mode::Cas, Mode::Nis] {
             for hdr in [false, true] {
                 for opt_in in [false, true] {
                     assert_eq!(
                         uses_rcas_tile(mode, hdr, opt_in),
-                        mode == Mode::Rcas && hdr && opt_in,
+                        matches!(mode, Mode::Rcas | Mode::Cas) && opt_in,
                         "mode={mode:?} hdr={hdr} opt_in={opt_in}"
                     );
                 }
@@ -1375,24 +1507,24 @@ mod tests {
                     }
                 }
 
-                // Tiled 8x8 workgroup + 10x10 groupshared simulation matching the HLSL shader.
+                // Tiled 16x16 workgroup + 18x18 groupshared simulation matching the HLSL shader.
                 let mut dst_tiled = vec![sentinel; tex_w * tex_h];
-                let groups_x = width.div_ceil(GROUP_DIM as usize);
-                let groups_y = height.div_ceil(GROUP_DIM as usize);
+                let groups_x = width.div_ceil(TILE_GROUP_DIM as usize);
+                let groups_y = height.div_ceil(TILE_GROUP_DIM as usize);
                 for gy in 0..groups_y {
                     for gx in 0..groups_x {
-                        let mut tile: [[Option<[f32; 4]>; 10]; 10] = [[None; 10]; 10];
-                        let mut writes = [[0u32; 10]; 10];
-                        let mut centers = [[0.0f32; 4]; 64];
-                        let mut e_taps = [[0.0f32; 4]; 64];
+                        let mut tile: [[Option<[f32; 4]>; 18]; 18] = [[None; 18]; 18];
+                        let mut writes = [[0u32; 18]; 18];
+                        let mut centers = [[0.0f32; 4]; 256];
+                        let mut e_taps = [[0.0f32; 4]; 256];
                         let mut synced_threads = 0u32;
-                        let origin_x = (gx * 8) as i32;
-                        let origin_y = (gy * 8) as i32;
+                        let origin_x = (gx * 16) as i32;
+                        let origin_y = (gy * 16) as i32;
 
-                        // Phase 1: all 64 threads load interior + warp 0 loads 32 halo cells.
-                        for gtid_y in 0..8usize {
-                            for gtid_x in 0..8usize {
-                                let gi = gtid_y * 8 + gtid_x;
+                        // Phase 1: all 256 threads load interior + lanes 0..63 load 64 cross-halo cells.
+                        for gtid_y in 0..16usize {
+                            for gtid_x in 0..16usize {
+                                let gi = gtid_y * 16 + gtid_x;
                                 let center = load_clamped(origin_x + gtid_x as i32, origin_y + gtid_y as i32);
                                 let e_tap = hlsl_to_work_hdr_and_max([center[0], center[1], center[2]]);
                                 centers[gi] = center;
@@ -1400,11 +1532,11 @@ mod tests {
                                 tile[gtid_y + 1][gtid_x + 1] = Some(e_tap);
                                 writes[gtid_y + 1][gtid_x + 1] += 1;
 
-                                if gi < 32 {
-                                    let is_vertical = (gi >> 4) & 1;
-                                    let is_far = (gi >> 3) & 1;
-                                    let lane = gi & 7;
-                                    let side = is_far * 9;
+                                if gi < 64 {
+                                    let is_vertical = gi >> 5;
+                                    let is_far = (gi >> 4) & 1;
+                                    let lane = gi & 15;
+                                    let side = is_far * 17;
                                     let (tx, ty) = if is_vertical != 0 { (side, lane + 1) } else { (lane + 1, side) };
                                     let halo = load_clamped(origin_x + tx as i32 - 1, origin_y + ty as i32 - 1);
                                     tile[ty][tx] = Some(hlsl_to_work_hdr_and_max([halo[0], halo[1], halo[2]]));
@@ -1414,11 +1546,11 @@ mod tests {
                             }
                         }
 
-                        // Barrier invariants: full 64-thread participation, zero races, 96 cells filled.
-                        assert_eq!(synced_threads, 64, "all 64 threads must reach GroupMemoryBarrierWithGroupSync");
-                        for ty in 0..10usize {
-                            for tx in 0..10usize {
-                                let is_corner = (tx == 0 || tx == 9) && (ty == 0 || ty == 9);
+                        // Barrier invariants: full 256-thread participation, zero races, 320 cells filled.
+                        assert_eq!(synced_threads, 256, "all 256 threads must reach GroupMemoryBarrierWithGroupSync");
+                        for ty in 0..18usize {
+                            for tx in 0..18usize {
+                                let is_corner = (tx == 0 || tx == 17) && (ty == 0 || ty == 17);
                                 assert_eq!(
                                     writes[ty][tx],
                                     u32::from(!is_corner),
@@ -1428,14 +1560,14 @@ mod tests {
                         }
 
                         // Phase 2: only in-bounds threads filter and store to g_dst.
-                        for gtid_y in 0..8usize {
-                            for gtid_x in 0..8usize {
-                                let tid_x = gx * 8 + gtid_x;
-                                let tid_y = gy * 8 + gtid_y;
+                        for gtid_y in 0..16usize {
+                            for gtid_x in 0..16usize {
+                                let tid_x = gx * 16 + gtid_x;
+                                let tid_y = gy * 16 + gtid_y;
                                 if tid_x >= width || tid_y >= height {
                                     continue;
                                 }
-                                let gi = gtid_y * 8 + gtid_x;
+                                let gi = gtid_y * 16 + gtid_x;
                                 let b_tap = tile[gtid_y][gtid_x + 1].expect("top neighbor written before sync");
                                 let d_tap = tile[gtid_y + 1][gtid_x].expect("left neighbor written before sync");
                                 let e_tap = e_taps[gi];
@@ -1813,7 +1945,7 @@ mod tests {
 
                 let params = Params { width: c.width, height: c.height, strength: c.strength, _pad: 0 };
                 let (pso_a, pso_b) = if c.hdr { (&pso_hdr_ref, &pso_hdr_tiled) } else { (&pso_sdr_ref, &pso_sdr_opt) };
-                list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+                list.SetDescriptorHeaps(&pass.views_slice);
                 list.SetComputeRootSignature(&pass.root);
                 list.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const params).cast(), 0);
 
@@ -1823,7 +1955,7 @@ mod tests {
 
                 list.SetPipelineState(pso_b);
                 list.SetComputeRootDescriptorTable(1, gpu(2));
-                list.Dispatch(c.width.div_ceil(GROUP_DIM), c.height.div_ceil(GROUP_DIM), 1);
+                list.Dispatch(c.width.div_ceil(TILE_GROUP_DIM), c.height.div_ceil(TILE_GROUP_DIM), 1);
 
                 list.ResourceBarrier(&[
                     crate::host::transition(&dst_ref, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),

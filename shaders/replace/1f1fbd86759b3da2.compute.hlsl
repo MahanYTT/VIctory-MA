@@ -180,8 +180,8 @@ uint3 triangle_indices(uint w0, uint tri)
     // offsets), per group a base, and 16-bit indices.
     View s = view_of(heap_slot(w0 << 5u));
     ByteAddressBuffer b = srv_nu(s.slot);
-    uint e = b.Load(near(s, (((b.Load(near(s, 0u)) << 4u) & 0x1ffff0u) | 12u) + (tri << 2u)));
     uint2 h0 = b.Load2(near(s, 0u));
+    uint e = b.Load(near(s, (((h0.x << 4u) & 0x1ffff0u) | 12u) + (tri << 2u)));
     uint2 h1 = b.Load2(near(s, ((e >> 17u) & 0x7ff0u) + 12u));
     uint base = (((h0.x << 4u) & 0x1ffff0u) | 12u) + (h0.y << 2u) + ((((h1.x << 2u) & 0x10000u) | (h1.y & 0xffffu)) << 1u);
     uint3 off = base + uint3((e << 1u) & 0xfeu, (e >> 6u) & 0xfeu, (e >> 13u) & 0xfeu);
@@ -254,8 +254,9 @@ bool pixel_position(uint table0, uint table1, uint consts, uint px, uint py, out
     // 0x1d4-0x250.
     uint w0 = 0u, w1 = 0u;
     if (has_obj) {
-        w0 = ob.Load(near(objects, obj * 12u));
-        w1 = ob.Load(near(objects, obj * 12u + 4u));
+        uint2 ow = ob.Load2(near(objects, obj * 12u));
+        w0 = ow.x;
+        w1 = ow.y;
     }
     const float k24 = asfloat(0x33800001u);
     float bz = float(vis.z & 0xffffffu);
@@ -288,26 +289,26 @@ bool pixel_position(uint table0, uint table1, uint consts, uint px, uint py, out
     return true;
 }
 
-// Per lane t: its position (x, y, z, the float's bits; 0 for a lane that is not valid) and 1 when it
-// is valid; its mask set, view and decal part.
-groupshared uint4 lane_pos[64];
-groupshared uint4 lane_part[64];
-// The tile's mask, a bit per decal: the console's group memory words 0-3.
+// Per-wave reduction buffers (used only when WaveGetLaneCount() < 64; Wave64 uses zero LDS/barriers).
+groupshared float3 wave_sum[4];
+groupshared uint   wave_cnt[4];
+groupshared uint4  wave_part[4];
+groupshared float  wave_far2[4];
+// The tile's mask, a bit per decal: the console's group memory words 0-3 (used on Wave < 64).
 groupshared uint mask_words[4];
 
-// 0xec4-0xfb0: the sums of the 64 lanes' positions, as the console's reduction adds them: a pairwise
-// tree over the lanes in order (float addition commutes exactly, so each step's operand order does not
-// matter, only the grouping).
-float3 tree_sum()
+// 0xec4-0xfb0: pairwise binary tree sum over the current wave, matching the console's reduction grouping.
+float3 wave_tree_sum(float3 v)
 {
-    float3 s8[8];
-    [unroll] for (uint g = 0u; g < 8u; g++) {
-        float3 x[8];
-        [unroll] for (uint k = 0u; k < 8u; k++) x[k] = asfloat(lane_pos[8u * g + k].xyz);
-        s8[g] = ((x[0] + x[1]) + (x[2] + x[3])) + ((x[4] + x[5]) + (x[6] + x[7]));
-    }
-    float3 r = ((s8[0] + s8[1]) + (s8[2] + s8[3])) + ((s8[4] + s8[5]) + (s8[6] + s8[7]));
-    return r;
+    uint l = WaveGetLaneIndex();
+    float3 s = v;
+    s += WaveReadLaneAt(s, l ^ 1u);
+    s += WaveReadLaneAt(s, l ^ 2u);
+    s += WaveReadLaneAt(s, l ^ 4u);
+    s += WaveReadLaneAt(s, l ^ 8u);
+    if (WaveGetLaneCount() >= 32u) s += WaveReadLaneAt(s, l ^ 16u);
+    if (WaveGetLaneCount() >= 64u) s += WaveReadLaneAt(s, l ^ 32u);
+    return s;
 }
 
 // 0xfcc-0xfe0: a valid lane's squared distance from the mean.
@@ -331,9 +332,6 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     uint word = uav(tiles.slot).Load(at(tiles, tile * 4u));
     if (word == 0xffffffffu) return;
 
-    // 0x64-0x88: the tile's mask, zero.
-    if (t < 4u) mask_words[t] = 0u;
-
     // 0x6c-0xd8: the pixel; the group ends when no pixel of the tile is inside the target (c0.x, c0.y).
     uint consts = table_entry(table1, 128u);
     uint4 c0 = table_cbv(consts, 0u);
@@ -347,91 +345,140 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     bool valid = false;
     if (inside) valid = pixel_position(table0, table1, consts, px, py, pos, part);
 
-    // Meeting 1: every lane's position, for the sums, the count, the first valid lane and the radius.
-    lane_pos[t] = valid ? uint4(asuint(pos), 1u) : uint4(0u, 0u, 0u, 0u);
-    lane_part[t] = part;
-    GroupMemoryBarrierWithGroupSync();
+    // Meeting 1: wave-level reduction for sums, valid count, first valid lane, and radius.
+    uint lane_count = WaveGetLaneCount();
+    uint n_waves = 64u / lane_count;
+    uint wid = t / lane_count;
+    float3 p_in = valid ? pos : float3(0.0f, 0.0f, 0.0f);
+    uint4 wb = WaveActiveBallot(valid);
+    uint wcnt = countbits(wb.x) + (lane_count >= 64u ? countbits(wb.y) : 0u);
+    uint wfirst = (wb.x != 0u) ? firstbitlow(wb.x)
+                : (wb.y != 0u) ? (firstbitlow(wb.y) + 32u) : 64u;
+    float3 wsum = wave_tree_sum(p_in);
+    uint4 wfp = (wcnt != 0u) ? WaveReadLaneAt(part, wfirst) : uint4(0u, 0u, 0u, 0u);
 
-    if (inside) {
-        // 0xfb4, 0x1044: the valid lanes' count and the first of them.
-        uint count = 0u, first = 64u;
-        [loop] for (uint j = 0u; j < 64u; j++) {
-            uint w = lane_pos[j].w;
-            count += w;
-            if (w != 0u && first == 64u) first = j;
+    uint count;
+    float3 sum;
+    uint4 fp;
+    if (lane_count >= 64u) {
+        count = wcnt;
+        sum = wsum;
+        fp = wfp;
+    } else {
+        if (WaveIsFirstLane()) {
+            wave_sum[wid] = wsum;
+            wave_cnt[wid] = wcnt;
+            wave_part[wid] = wfp;
         }
-        // 0x108c-0x1098: the decals are tested when a lane is valid.
-        if (count != 0u) {
-            // 0xec4-0xfc8: the mean position.
-            float3 sum = tree_sum();
-            float rc = 1.0f / float(count & 0xffu);   // v_cvt_f32_ubyte0, v_rcp_iflag_f32
-            float3 mean = sum * rc;
-            // 0xfcc-0x1038, 0x1058: the radius, the largest distance of a valid lane from the mean.
-            float far2 = asfloat(0xff800000u);
-            [loop] for (uint k = 0u; k < 64u; k++) {
-                uint4 r = lane_pos[k];
-                if (r.w != 0u) far2 = max(far2, squared_distance(asfloat(r.xyz), mean));
-            }
-            float radius = sqrt(far2);
-            // 0x1060-0x1068: the first valid lane's mask set, view and decal part.
-            uint4 fp = lane_part[first];
-            uint mask_set = fp.x, view = fp.y, decal_part = fp.z;
+        if (lane_count < 32u && t < 4u) mask_words[t] = 0u;
+        GroupMemoryBarrierWithGroupSync();
+        if (n_waves == 2u) {
+            count = wave_cnt[0] + wave_cnt[1];
+            sum = wave_sum[0] + wave_sum[1];
+            fp = (wave_cnt[0] != 0u) ? wave_part[0] : wave_part[1];
+        } else {
+            count = wave_cnt[0] + wave_cnt[1] + wave_cnt[2] + wave_cnt[3];
+            sum = (wave_sum[0] + wave_sum[1]) + (wave_sum[2] + wave_sum[3]);
+            fp = (wave_cnt[0] != 0u) ? wave_part[0]
+               : (wave_cnt[1] != 0u) ? wave_part[1]
+               : (wave_cnt[2] != 0u) ? wave_part[2] : wave_part[3];
+        }
+    }
 
-            // 0x10b8-0x1188: the view's record: the decal mask chosen by mask_set (448), the origin (128)
-            // and extent (144) of the boxes' packed positions, the first decal of the mask (160).
-            uint vr = view * 1472u;
-            View views = view_of(table_slot(table0, 1280u));
-            ByteAddressBuffer vw = srv(views.slot);
-            uint4 mask = vw.Load4(at(views, vr + (mask_set << 4u) + 448u));
-            float3 origin = asfloat(vw.Load3(at(views, vr + 128u)));
-            float3 extent = asfloat(vw.Load3(at(views, vr + 144u)));
-            uint first_decal = vw.Load(at(views, vr + 160u));
-            View decals = view_of(table_slot(table0, 544u));
-            ByteAddressBuffer dc = srv(decals.slot);
-            Texture2D<float4> boxes = tex(table_slot(table0, 1888u));
-            float3 cell = float3(asfloat(0x3a001002u) * extent.x,   // 1 / 2047
-                                         asfloat(0x3a802008u) * extent.y,   // 1 / 1023
-                                         asfloat(0x3a001002u) * extent.z);
-            float3 rel = mean - origin;
-            uint half_at = 0xc0u + 0x5cu * decal_part;
+    float3 mean = (count != 0u) ? (sum * (1.0f / float(count & 0xffu))) : float3(0.0f, 0.0f, 0.0f);
+    float d2_me = valid ? squared_distance(pos, mean) : asfloat(0xff800000u);
+    float wmax = WaveActiveMax(d2_me);
+    float far2;
+    if (lane_count >= 64u) {
+        far2 = wmax;
+    } else {
+        if (WaveIsFirstLane()) wave_far2[wid] = wmax;
+        GroupMemoryBarrierWithGroupSync();
+        if (n_waves == 2u) {
+            far2 = max(wave_far2[0], wave_far2[1]);
+        } else {
+            far2 = max(max(wave_far2[0], wave_far2[1]), max(wave_far2[2], wave_far2[3]));
+        }
+    }
 
-            // 0x1190-0x12cc: decals t and t + 64; a decal of the mask whose sphere (the half at
-            // half_at times its scale, plus the tile's radius) holds its box's packed position sets
-            // its bit.
-            [loop] for (uint i = t;;) {
-                uint m = (i >> 5u) == 3u ? mask.w : (i >> 5u) == 2u ? mask.z : (i >> 5u) == 1u ? mask.y : mask.x; // 0x1198-0x11dc
-                uint bit = 1u << (i & 31u);
-                if ((m & bit) != 0u) {
-                    uint r = (first_decal + i) * 420u;
-                    int bx = int(asfloat(dc.Load(at(decals, r))));
-                    uint half_word = dc.Load(at(decals, r + half_at));
-                    float scale = asfloat(dc.Load(at(decals, r + 12u)));
-                    float reach = mad(f16tof32(half_word), scale, radius);  // v_fma_mix_f32
-                    float reach2 = reach * reach;
-                    uint box = asuint(boxes.Load(int3(bx, view, 0)).x);
-                    float dy = mad(float((box >> 11u) & 0x3ffu) + 0.5f, -cell.y, rel.y);
-                    float dx = mad(float(box >> 21u) + 0.5f, -cell.x, rel.x);
-                    float dz = mad(float(box & 0x7ffu) + 0.5f, -cell.z, rel.z);
-                    float d2 = mad(dz, dz, mad(dx, dx, dy * dy));
-                    bool hit = d2 <= reach2;   // 0x1284 v_cmp_le_f32: false for NaN
-                    if (hit) InterlockedOr(mask_words[i >> 5u], bit);
+    bool hit0 = false;
+    bool hit1 = false;
+    if (inside && count != 0u) {
+        float radius = sqrt(far2);
+        // 0x1060-0x1068: the first valid lane's mask set, view and decal part.
+        uint mask_set = fp.x, view = fp.y, decal_part = fp.z;
+
+        // 0x10b8-0x1188: the view's record: the decal mask chosen by mask_set (448), the origin (128)
+        // and extent (144) of the boxes' packed positions, the first decal of the mask (160).
+        uint vr = view * 1472u;
+        View views = view_of(table_slot(table0, 1280u));
+        ByteAddressBuffer vw = srv(views.slot);
+        uint4 mask = vw.Load4(at(views, vr + (mask_set << 4u) + 448u));
+        float3 origin = asfloat(vw.Load3(at(views, vr + 128u)));
+        float3 extent = asfloat(vw.Load3(at(views, vr + 144u)));
+        uint first_decal = vw.Load(at(views, vr + 160u));
+        View decals = view_of(table_slot(table0, 544u));
+        ByteAddressBuffer dc = srv(decals.slot);
+        Texture2D<float4> boxes = tex(table_slot(table0, 1888u));
+        float3 cell = float3(asfloat(0x3a001002u) * extent.x,   // 1 / 2047
+                             asfloat(0x3a802008u) * extent.y,   // 1 / 1023
+                             asfloat(0x3a001002u) * extent.z);
+        float3 rel = mean - origin;
+        uint half_at = 0xc0u + 0x5cu * decal_part;
+
+        // 0x1190-0x12cc: decals t and t + 64.
+        [unroll] for (uint pass = 0u; pass < 2u; pass++) {
+            uint i = t + (pass << 6u);
+            uint m = (i >> 5u) == 3u ? mask.w : (i >> 5u) == 2u ? mask.z : (i >> 5u) == 1u ? mask.y : mask.x;
+            uint bit = 1u << (i & 31u);
+            if ((m & bit) != 0u) {
+                uint r = (first_decal + i) * 420u;
+                int bx = int(asfloat(dc.Load(at(decals, r))));
+                uint half_word = dc.Load(at(decals, r + half_at));
+                float scale = asfloat(dc.Load(at(decals, r + 12u)));
+                float reach = mad(f16tof32(half_word), scale, radius);  // v_fma_mix_f32
+                float reach2 = reach * reach;
+                uint box = asuint(boxes.Load(int3(bx, view, 0)).x);
+                float dy = mad(float((box >> 11u) & 0x3ffu) + 0.5f, -cell.y, rel.y);
+                float dx = mad(float(box >> 21u) + 0.5f, -cell.x, rel.x);
+                float dz = mad(float(box & 0x7ffu) + 0.5f, -cell.z, rel.z);
+                float d2 = mad(dz, dz, mad(dx, dx, dy * dy));
+                if (d2 <= reach2) {   // 0x1284 v_cmp_le_f32: false for NaN
+                    if (pass == 0u) hit0 = true;
+                    else hit1 = true;
+                    if (lane_count < 32u) InterlockedOr(mask_words[i >> 5u], bit);
                 }
-                i += 64u;
-                if (i > 127u) break;   // 0x12b4-0x12cc: i starts at t < 64, so two passes
             }
         }
     }
 
-    // Meeting 2: the ORs of every lane before threads 0-3 read the words.
-    GroupMemoryBarrierWithGroupSync();
+    uint4 mw;
+    if (lane_count >= 64u) {
+        uint4 b0 = WaveActiveBallot(hit0);
+        uint4 b1 = WaveActiveBallot(hit1);
+        mw = uint4(b0.x, b0.y, b1.x, b1.y);
+    } else if (lane_count == 32u) {
+        uint4 b0 = WaveActiveBallot(hit0);
+        uint4 b1 = WaveActiveBallot(hit1);
+        if (WaveIsFirstLane()) {
+            mask_words[wid] = b0.x;
+            mask_words[wid + 2u] = b1.x;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        mw = uint4(mask_words[0], mask_words[1], mask_words[2], mask_words[3]);
+    } else {
+        GroupMemoryBarrierWithGroupSync();
+        mw = uint4(mask_words[0], mask_words[1], mask_words[2], mask_words[3]);
+    }
 
     // 0x1300-0x1324: the tile's mask.
     if (inside && t < 4u) {
         View masks = view_of(table_slot(table1, 64u));
-        uav(masks.slot).Store(at(masks, tile * 16u + (t << 2u)), mask_words[t]);
+        uint out_word = (t == 0u) ? mw.x : (t == 1u) ? mw.y : (t == 2u) ? mw.z : mw.w;
+        uav(masks.slot).Store(at(masks, tile * 16u + (t << 2u)), out_word);
     }
     // 0x1330-0x134c: a tile with no hit leaves the list (thread 0 is inside).
-    if (t == 0u && (mask_words[0] | mask_words[1] | mask_words[2] | mask_words[3]) == 0u) {
+    if (t == 0u && (mw.x | mw.y | mw.z | mw.w) == 0u) {
         uav(tiles.slot).Store(at(tiles, tile * 4u), 0xffffffffu);
     }
 }

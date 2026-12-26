@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::mem::offset_of;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -88,8 +88,50 @@ impl std::fmt::Debug for Shader {
     }
 }
 
-/// Every container seen, by full content hash.
-static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
+/// Identity hasher for 32-byte BLAKE3 digests (already uniformly distributed).
+struct DigestHasher(u64);
+impl std::hash::Hasher for DigestHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        // `SHADERS` is sharded by `key[0] & 63`, so skip byte 0 when hashing a
+        // full 32-byte digest to avoid placing 6 constant shard bits in the
+        // lowest bucket bits of hashbrown.
+        if bytes.len() >= 9 {
+            let chunk: [u8; 8] = bytes[1..9].try_into().unwrap();
+            self.0 = u64::from_ne_bytes(chunk);
+        } else {
+            let mut buf = [0u8; 8];
+            let n = bytes.len().min(8);
+            buf[..n].copy_from_slice(&bytes[..n]);
+            self.0 = u64::from_ne_bytes(buf);
+        }
+    }
+}
+#[derive(Default)]
+struct DigestBuildHasher;
+impl std::hash::BuildHasher for DigestBuildHasher {
+    type Hasher = DigestHasher;
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        DigestHasher(0)
+    }
+}
+
+/// Every container seen, sharded into 64 RwLock buckets by the first byte of
+/// its BLAKE3 content hash to avoid global Mutex contention during 60k-pipeline
+/// startup and gameplay bursts.
+const SHADER_SHARDS: usize = 64;
+static SHADERS: [RwLock<Option<HashMap<[u8; 32], Arc<Shader>, DigestBuildHasher>>>; SHADER_SHARDS] =
+    [const { RwLock::new(None) }; SHADER_SHARDS];
+
+/// Content-verified `(ptr, len)` fast path ahead of full-container BLAKE3 hashing
+/// for the title's 60k+ startup PSO creations reusing the same shader buffers.
+static PTR_SHADERS: [RwLock<Option<crate::host::FastMap<(usize, usize), Arc<Shader>>>>; SHADER_SHARDS] =
+    [const { RwLock::new(None) }; SHADER_SHARDS];
 
 /// For the memory lines: containers kept and their bytes, translations
 /// kept and the bytes of their host code. None of them is ever let go.
@@ -119,47 +161,97 @@ fn shed_dxil_enabled() -> bool {
     *ON.get_or_init(|| shed_dxil_enabled_from(std::env::var("VICTORY_SHED_DXIL").ok().as_deref()))
 }
 /// Late pipelines can translate again if the entry disappeared after shedding.
-/// Keeps a small bounded 32-entry MRU cache in RAM so a burst of sibling VFX /
-/// emote PSOs sharing a shed shader only reads the shader cache once without
-/// permanently re-pinning `Translated::dxil`.
+/// Keeps a bounded O(1) true-LRU cache in RAM (16 MiB / 512 entries) and
+/// single-flights concurrent misses so a burst of sibling VFX / emote PSOs
+/// sharing shed shaders hits memory without permanently re-pinning `Translated::dxil`.
 fn reload_dxil(container: &[u8], quad: bool) -> Option<Arc<[u8]>> {
-    const MRU_CAP: usize = 32;
-    static MRU: OnceLock<Mutex<std::collections::VecDeque<(usize, usize, bool, Arc<[u8]>)>>> = OnceLock::new();
-    let key = (container.as_ptr() as usize, container.len(), quad);
+    const MAX_BYTES: usize = 16 << 20;
+    const MAX_ENTRIES: usize = 512;
+    type Key = (usize, usize, bool);
+    struct ReloadCache {
+        map: crate::host::FastMap<Key, (u64, Arc<[u8]>)>,
+        bytes: usize,
+        tick: u64,
+        inflight: std::collections::HashSet<Key>,
+    }
+    struct InflightGuard<'a>(&'a (Mutex<ReloadCache>, Condvar), Key);
+    impl Drop for InflightGuard<'_> {
+        fn drop(&mut self) {
+            let mut guard = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+            guard.inflight.remove(&self.1);
+            self.0.1.notify_all();
+        }
+    }
+    static CACHE: OnceLock<(Mutex<ReloadCache>, Condvar)> = OnceLock::new();
+    let cell = CACHE.get_or_init(|| {
+        (
+            Mutex::new(ReloadCache {
+                map: crate::host::FastMap::default(),
+                bytes: 0,
+                tick: 0,
+                inflight: std::collections::HashSet::new(),
+            }),
+            Condvar::new(),
+        )
+    });
+    let key: Key = (container.as_ptr() as usize, container.len(), quad);
     {
-        let mru = MRU
-            .get_or_init(|| Mutex::new(std::collections::VecDeque::with_capacity(MRU_CAP)))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some((_, _, _, hit)) = mru.iter().find(|&&(p, l, q, _)| (p, l, q) == key) {
-            return Some(Arc::clone(hit));
-        }
-    }
-    let reloaded = if quad {
-        crate::shader_cache::host_shader_quad_masked(container)
-    } else {
-        crate::shader_cache::host_shader(container)
-    };
-    match reloaded {
-        Ok(host) => {
-            let bytes = Arc::<[u8]>::from(host.dxil);
-            let mut mru = MRU
-                .get_or_init(|| Mutex::new(std::collections::VecDeque::with_capacity(MRU_CAP)))
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if !mru.iter().any(|&(p, l, q, _)| (p, l, q) == key) {
-                if mru.len() >= MRU_CAP {
-                    mru.pop_front();
-                }
-                mru.push_back((key.0, key.1, key.2, Arc::clone(&bytes)));
+        let mut guard = cell.0.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if guard.map.contains_key(&key) {
+                guard.tick = guard.tick.wrapping_add(1);
+                let now_tick = guard.tick;
+                let entry = guard.map.get_mut(&key).expect("key checked above");
+                entry.0 = now_tick;
+                return Some(Arc::clone(&entry.1));
             }
-            Some(bytes)
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, quad, "shader: shed DXIL could not be reloaded from shader cache");
-            None
+            if guard.inflight.contains(&key) {
+                guard = cell.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+            guard.inflight.insert(key);
+            break;
         }
     }
+    let _inflight = InflightGuard(cell, key);
+    // Fast path: read the already-persisted DXIL directly without rebuilding full
+    // `HostShader` metadata when the shader cache entry is intact on disk.
+    let bytes = if let Some(dxil) = crate::shader_cache::cached_dxil(container, quad) {
+        Some(Arc::<[u8]>::from(dxil))
+    } else {
+        let reloaded = if quad {
+            crate::shader_cache::host_shader_quad_masked(container)
+        } else {
+            crate::shader_cache::host_shader(container)
+        };
+        match reloaded {
+            Ok(host) => Some(Arc::<[u8]>::from(host.dxil)),
+            Err(e) => {
+                tracing::warn!(error = %e, quad, "shader: shed DXIL could not be reloaded from shader cache");
+                None
+            }
+        }
+    };
+    if let Some(ref bytes) = bytes {
+        let add_len = bytes.len();
+        let mut guard = cell.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.tick = guard.tick.wrapping_add(1);
+        let now_tick = guard.tick;
+        if let Some((_, old)) = guard.map.insert(key, (now_tick, Arc::clone(bytes))) {
+            guard.bytes = guard.bytes.saturating_sub(old.len());
+        }
+        guard.bytes = guard.bytes.saturating_add(add_len);
+        while (guard.bytes > MAX_BYTES || guard.map.len() > MAX_ENTRIES) && guard.map.len() > 1 {
+            if let Some((&evict_key, _)) = guard.map.iter().min_by_key(|(_, (t, _))| *t) {
+                if let Some((_, evicted)) = guard.map.remove(&evict_key) {
+                    guard.bytes = guard.bytes.saturating_sub(evicted.len());
+                }
+            } else {
+                break;
+            }
+        }
+    }
+    bytes
 }
 /// Drops translated DXIL bytecodes from non-replaced shaders once warmup has
 /// finished, keeping `Shader::container` and binding metadata resident. Late
@@ -169,55 +261,160 @@ pub(crate) fn shed_dxil() {
     if !shed_dxil_enabled() {
         return;
     }
-    let snapshot: Vec<Arc<Shader>> = {
-        let guard = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().map(|m| m.values().cloned().collect()).unwrap_or_default()
-    };
-    let mut count = 0u64;
-    let mut freed = 0u64;
-    for s in &snapshot {
-        for quad in [false, true] {
-            if let Some(bytes) = s.shed_dxil_if_safe(quad) {
-                count += 1;
-                freed += bytes;
-            }
-        }
-        if let Some(bytes) = s.shed_unreplaced_if_safe() {
-            count += 1;
-            freed += bytes;
-        }
+    // Mirror `blobs::trim_pack_working_set_async`: when the system has ample
+    // free RAM & commit (>= 2 GiB each), keep translated DXIL resident so late
+    // gameplay / emote VFX pipelines never incur disk reload or re-translation.
+    const SHED_PRESSURE_BYTES: u64 = 2 << 30;
+    const SHED_RECOVER_BYTES: u64 = 3 << 30;
+    if let Some((avail_commit, avail_phys)) = make::avail_memory_headroom()
+        && avail_phys >= SHED_PRESSURE_BYTES
+        && avail_commit >= SHED_PRESSURE_BYTES
+    {
+        tracing::debug!(
+            avail_phys_mb = avail_phys >> 20,
+            avail_commit_mb = avail_commit >> 20,
+            "shader translations: keeping DXIL blobs resident after warmup (ample RAM)"
+        );
+        return;
     }
-    if count > 0 {
-        tracing::info!(count, freed_mb = format_args!("{:.1}", freed as f64 / (1024.0 * 1024.0)), "shader translations: shed DXIL blobs after warmup (reloaded from shader cache on demand)");
+    static SHED_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if SHED_BUSY.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("victory-shed-dxil".into())
+        .spawn(|| {
+            struct Reset;
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    SHED_BUSY.store(false, std::sync::atomic::Ordering::Release);
+                }
+            }
+            let _reset = Reset;
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                };
+                // SAFETY: current thread handle is always valid.
+                unsafe {
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+            }
+            let mut snapshot = Vec::new();
+            for shard in &SHADERS {
+                let guard = shard.read().unwrap_or_else(|e| e.into_inner());
+                if let Some(m) = guard.as_ref() {
+                    snapshot.extend(m.values().cloned());
+                }
+            }
+            let mut count = 0u64;
+            let mut freed = 0u64;
+            for (idx, s) in snapshot.into_iter().enumerate() {
+                if idx != 0
+                    && idx % 64 == 0
+                    && let Some((avail_commit, avail_phys)) = make::avail_memory_headroom()
+                    && avail_phys >= SHED_RECOVER_BYTES
+                    && avail_commit >= SHED_RECOVER_BYTES
+                {
+                    break;
+                }
+                let need_false =
+                    slot_has_sheddable(&s.translated) || slot_has_sheddable(&s.unreplaced);
+                if need_false {
+                    let persisted = crate::shader_cache::cached_dxil(&s.container, false);
+                    for slot in [&s.translated, &s.unreplaced] {
+                        if let Some(bytes) = shed_slot_against(slot, persisted.as_deref()) {
+                            count += 1;
+                            freed += bytes;
+                        }
+                    }
+                }
+                if slot_has_sheddable(&s.quad) {
+                    let persisted = crate::shader_cache::cached_dxil(&s.container, true);
+                    if let Some(bytes) = shed_slot_against(&s.quad, persisted.as_deref()) {
+                        count += 1;
+                        freed += bytes;
+                    }
+                }
+            }
+            if count > 0 {
+                tracing::info!(
+                    count,
+                    freed_mb = format_args!("{:.1}", freed as f64 / (1024.0 * 1024.0)),
+                    "shader translations: shed DXIL blobs after warmup (reloaded from shader cache on demand)"
+                );
+            }
+        });
+    if spawned.is_err() {
+        SHED_BUSY.store(false, std::sync::atomic::Ordering::Release);
     }
 }
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
-    shared_shader(stage, blake3::hash(bytes), Cow::Borrowed(bytes))
+    const PTR_SHARD_CAP: usize = 1024;
+    let ptr_key = (bytes.as_ptr() as usize, bytes.len());
+    let mixed = ptr_key
+        .0
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ ptr_key.1.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let pshard = &PTR_SHADERS[(mixed >> (usize::BITS - 6)) & (SHADER_SHARDS - 1)];
+    {
+        let guard = pshard.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(m) = guard.as_ref()
+            && let Some(hit) = m.get(&ptr_key)
+            && hit.container.as_slice() == bytes
+        {
+            return Arc::clone(hit);
+        }
+    }
+    let out = shared_shader(stage, blake3::hash(bytes), Cow::Borrowed(bytes));
+    let mut guard = pshard.write().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(Default::default);
+    if map.len() >= PTR_SHARD_CAP && !map.contains_key(&ptr_key) {
+        map.clear();
+    }
+    map.insert(ptr_key, Arc::clone(&out));
+    out
 }
 
 /// Replay has already hashed the full container when indexing the file.
 fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) -> Arc<Shader> {
-    let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-    match shaders.get_or_insert_with(HashMap::new).entry(*full.as_bytes()) {
-        // On a hit the guard drops before the unused replay bytes are freed.
-        Entry::Occupied(entry) => Arc::clone(entry.get()),
+    let key = *full.as_bytes();
+    let shard = &SHADERS[usize::from(key[0]) & (SHADER_SHARDS - 1)];
+    {
+        let guard = shard.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = guard.as_ref().and_then(|m| m.get(&key)) {
+            return Arc::clone(hit);
+        }
+    }
+    // Build container copy & cull-first probe outside the shard write lock.
+    let byte_len = bytes.len() as u64;
+    let built = Arc::new(Shader {
+        stage,
+        hash: full.to_hex()[..16].to_owned(),
+        cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, &bytes),
+        container: bytes.into_owned(),
+        builder_spilled: OnceLock::new(),
+        translated: OnceLock::new(),
+        compile_started: Default::default(),
+        unreplaced: OnceLock::new(),
+        quad: OnceLock::new(),
+    });
+    let mut shaders = shard.write().unwrap_or_else(|e| e.into_inner());
+    match shaders.get_or_insert_with(Default::default).entry(key) {
+        // On a hit the guard drops before our duplicate `built` is freed.
+        Entry::Occupied(entry) => {
+            let existing = Arc::clone(entry.get());
+            drop(shaders);
+            drop(built);
+            existing
+        }
         Entry::Vacant(entry) => {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            let shader = Arc::new(Shader {
-                stage,
-                hash: full.to_hex()[..16].to_owned(),
-                cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, &bytes),
-                container: bytes.into_owned(),
-                builder_spilled: OnceLock::new(),
-                translated: OnceLock::new(),
-                compile_started: Default::default(),
-                unreplaced: OnceLock::new(),
-                quad: OnceLock::new(),
-            });
-            entry.insert(Arc::clone(&shader));
-            shader
+            KEPT[1].fetch_add(byte_len, std::sync::atomic::Ordering::Relaxed);
+            entry.insert(Arc::clone(&built));
+            built
         }
     }
 }
@@ -302,9 +499,11 @@ impl Shader {
         reload(&self.container, quad)
     }
     /// Sheds held DXIL when safely reloadable; returns bytes freed. Never sheds `container`.
+    #[cfg(test)]
     pub(crate) fn shed_dxil_if_safe(&self, quad: bool) -> Option<u64> {
         self.shed_dxil_if_safe_with(quad, shed_dxil_enabled(), &crate::shader_cache::cached_dxil)
     }
+    #[cfg(test)]
     fn shed_dxil_if_safe_with(
         &self,
         quad: bool,
@@ -317,9 +516,7 @@ impl Shader {
         let slot = if quad { &self.quad } else { &self.translated };
         shed_slot(slot, &self.container, quad, probe)
     }
-    pub(crate) fn shed_unreplaced_if_safe(&self) -> Option<u64> {
-        self.shed_unreplaced_if_safe_with(shed_dxil_enabled(), &crate::shader_cache::cached_dxil)
-    }
+    #[cfg(test)]
     fn shed_unreplaced_if_safe_with(
         &self,
         enabled: bool,
@@ -479,7 +676,14 @@ impl Shader {
             }
             let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
             let zone = victory_tracy::zone!("shader translation (unreplaced fallback)", "{} {}", self.stage, self.hash);
-            let done = translate(&self.container, false, false, spill_cell);
+            let done = if let Some(Some(base)) = self.translated.get()
+                && !base.replaced
+            {
+                crate::descriptor::host::probe_view_limit();
+                crate::shader_cache::host_shader(&self.container).map(|host| native_half_from_base(host, base))
+            } else {
+                translate(&self.container, false, false, spill_cell)
+            };
             drop(zone);
             match done {
                 Ok(mut t) => { t.store_dxil(); Some(t) },
@@ -539,7 +743,19 @@ impl Shader {
                 self.stage,
                 self.hash
             );
-            let done = translate(&self.container, quad, true, spill_cell);
+            let done = if let Some(Some(base)) = self.translated.get()
+                && !base.replaced
+            {
+                crate::descriptor::host::probe_view_limit();
+                let host = if quad {
+                    crate::shader_cache::host_shader_quad_unpromoted(&self.container)
+                } else {
+                    crate::shader_cache::host_shader_unpromoted(&self.container)
+                };
+                host.map(|host| native_half_from_base(host, base))
+            } else {
+                translate(&self.container, quad, true, spill_cell)
+            };
             drop(zone);
             match done {
                 Ok(mut t) => {
@@ -617,7 +833,8 @@ impl Shader {
         timed(
             &self.quad,
             || {
-                if self.stage != "pixel" || self.translated()?.replaced {
+                let base = self.translated()?;
+                if self.stage != "pixel" || base.replaced {
                     if self.stage == "pixel" {
                         tracing::warn!(
                             hash = %self.hash,
@@ -628,20 +845,24 @@ impl Shader {
                     return None;
                 }
                 let zone = victory_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true, false, None);
+                let done = crate::shader_cache::host_shader_quad_masked(&self.container);
                 drop(zone);
                 match done {
-                    Ok(mut t) => { t.store_dxil();
-                        let first = depth_first(&self.container);
-                        let stores = t.stores || t.stores_images;
-                        tracing::trace!(
-                            hash = %self.hash,
-                            depth_tested_first_on_the_console = first,
-                            stores,
-                            "quad mask variant: translated"
-                        );
-                        #[cfg(feature = "diagnostics")]
-                        crate::draw::quad_variant_translated(first, stores);
+                    Ok(host) => {
+                        let mut t = native_half_from_base(host, base);
+                        t.store_dxil();
+                        if cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::TRACE) {
+                            let first = depth_first(&self.container);
+                            let stores = t.stores || t.stores_images;
+                            tracing::trace!(
+                                hash = %self.hash,
+                                depth_tested_first_on_the_console = first,
+                                stores,
+                                "quad mask variant: translated"
+                            );
+                            #[cfg(feature = "diagnostics")]
+                            crate::draw::quad_variant_translated(first, stores);
+                        }
                         Some(t)
                     }
                     Err(e) => {
@@ -682,7 +903,32 @@ fn compute_program_id(stage: &'static str, container: &[u8]) -> Option<u32> {
     Some(crate::occlusion_boxes::program_id(&chosen.code))
 }
 
+fn slot_has_sheddable(slot: &OnceLock<Option<Translated>>) -> bool {
+    slot.get()
+        .and_then(Option::as_ref)
+        .is_some_and(|t| !t.replaced && t.dxil.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+}
+
+fn shed_slot_against(slot: &OnceLock<Option<Translated>>, persisted: Option<&[u8]>) -> Option<u64> {
+    let expected = persisted?;
+    let t = slot.get()?.as_ref()?;
+    if t.replaced {
+        return None;
+    }
+    let mut guard = t.dxil.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.as_deref() != Some(expected) {
+        return None;
+    }
+    let taken = guard.take()?;
+    drop(guard);
+    let len = taken.len() as u64;
+    KEPT[2].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    KEPT[3].fetch_sub(len, std::sync::atomic::Ordering::Relaxed);
+    Some(len)
+}
+
 /// Only a read of the persisted variant can justify dropping the held bytes.
+#[cfg_attr(not(test), allow(dead_code))]
 fn shed_slot(
     slot: &OnceLock<Option<Translated>>,
     container: &[u8],
@@ -867,7 +1113,9 @@ fn untranslated(
     use victory_shader::{Container, FourCC};
     let c = Container::parse(container).ok()?;
     let programs = victory_shader::native_programs(c.part(FourCC::DXIL)?.data).ok()?;
-    if let Some(cell) = builder_spilled {
+    if let Some(cell) = builder_spilled
+        && cell.get().is_none()
+    {
         let _ = cell.set(programs.iter().any(victory_shader::spill::is_spilled));
     }
     use victory_shader::HwStage;
@@ -893,7 +1141,9 @@ fn translate(
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    if let Some(cell) = builder_spilled {
+    if let Some(cell) = builder_spilled
+        && cell.get().is_none()
+    {
         let _ = cell.set(programs.iter().any(victory_shader::spill::is_spilled));
     }
     let host = if quad_masked && unpromoted {
@@ -906,6 +1156,24 @@ fn translate(
         crate::shader_cache::host_shader(container)?
     };
     Ok(native_half(host, programs))
+}
+
+/// Reuses the already-parsed native container metadata (`used`, `store_flags`,
+/// `threads`) from `base` when building a same-container variant (such as a
+/// quad-masked pixel shader), skipping a redundant container parse and full
+/// GFX10 instruction decode.
+fn native_half_from_base(host: victory_shader::emit::HostShader, base: &Translated) -> Translated {
+    Translated {
+        host,
+        used: base.used.clone(),
+        stores: base.stores,
+        stores_by_address: base.stores_by_address,
+        stores_images: base.stores_images,
+        threads: base.threads,
+        replaced: false,
+        dxil: Mutex::new(None),
+        plan: OnceLock::new(),
+    }
 }
 
 /// [`Translated`] of `host` and the console programs of its container.
@@ -968,26 +1236,25 @@ fn store_flags(program: &victory_shader::NativeProgram) -> (bool, bool, bool) {
     };
     let (mut stores, mut by_address, mut images) = (false, false, false);
     for i in &code {
-        let name = i.name();
         match i.encoding {
-            Encoding::Mubuf | Encoding::Mtbuf => {
-                if name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")) {
+            Encoding::Mubuf | Encoding::Mtbuf if !stores => {
+                if i.name().is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")) {
                     stores = true;
                 }
             }
-            Encoding::Smem | Encoding::Flat | Encoding::Global => {
-                if name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")) {
+            Encoding::Smem | Encoding::Flat | Encoding::Global if !(stores && by_address) => {
+                if i.name().is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")) {
                     stores = true;
                     by_address = true;
                 }
             }
-            Encoding::Mimg => {
-                if name.is_none_or(|n| n.contains("store") || n.contains("atomic")) {
+            Encoding::Mimg if !images => {
+                if i.name().is_none_or(|n| n.contains("store") || n.contains("atomic")) {
                     images = true;
                 }
             }
-            Encoding::Sop1 => {
-                if name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")) {
+            Encoding::Sop1 if !(stores && by_address) => {
+                if i.name().is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")) {
                     stores = true;
                     by_address = true;
                 }

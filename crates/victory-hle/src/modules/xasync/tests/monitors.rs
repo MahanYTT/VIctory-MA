@@ -25,7 +25,7 @@ fn immediate_task_can_start_termination_before_monitor_snapshot() {
         // SAFETY: the submitting thread owns the observation until submit returns.
         let observed = unsafe { &*context.cast::<AtomicUsize>() };
         let q = queue(handle).unwrap();
-        observed.store(lock(&q.accounting.term).outstanding, Ordering::Relaxed);
+        observed.store(q.accounting.outstanding() as usize, Ordering::Relaxed);
     }
 
     bounded(|| {
@@ -40,7 +40,7 @@ fn immediate_task_can_start_termination_before_monitor_snapshot() {
         // The immediate task has returned. Only the monitor keeps termination waiting.
         assert!(q.is_terminated());
         assert_eq!(observed.load(Ordering::Relaxed), 1);
-        assert_eq!(lock(&q.accounting.term).outstanding, 0);
+        assert_eq!(q.accounting.outstanding(), 0);
         assert_eq!(XTaskQueueTerminate(handle, true, null_mut(), None), S_OK);
         XTaskQueueUnregisterMonitor(handle, token);
     });

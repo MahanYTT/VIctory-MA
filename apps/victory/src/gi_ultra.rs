@@ -138,24 +138,36 @@ extern "system" fn reflection_frame() -> u8 {
     }
     let whole = traces_whole(base);
     let raw = RAW_ASKED.load(Ordering::Relaxed);
-    let regridded = WHOLE_ACTIVE.swap(whole, Ordering::Relaxed) != whole;
-    let changed = RAW_ACTIVE.swap(raw, Ordering::Relaxed) != raw;
+    let regridded = if WHOLE_ACTIVE.load(Ordering::Relaxed) != whole {
+        WHOLE_ACTIVE.swap(whole, Ordering::Relaxed) != whole
+    } else {
+        false
+    };
+    let changed = if RAW_ACTIVE.load(Ordering::Relaxed) != raw {
+        RAW_ACTIVE.swap(raw, Ordering::Relaxed) != raw
+    } else {
+        false
+    };
     // SAFETY: verified retail reflection globals and `CAMERA_CUT` callee inside mapped image.
     unsafe {
         let upscale = AtomicU8::from_ptr((base + UPSCALE) as *mut u8);
         let filters = AtomicI32::from_ptr((base + FILTERS) as *mut i32);
         if whole {
-            let stock = upscale.swap(0, Ordering::Relaxed);
-            if stock != 0 {
-                STOCK_UPSCALE.store(stock, Ordering::Relaxed);
+            if upscale.load(Ordering::Relaxed) != 0 {
+                let stock = upscale.swap(0, Ordering::Relaxed);
+                if stock != 0 {
+                    STOCK_UPSCALE.store(stock, Ordering::Relaxed);
+                }
             }
         } else if regridded {
             upscale.store(STOCK_UPSCALE.load(Ordering::Relaxed), Ordering::Relaxed);
         }
         if raw {
-            let stock = filters.swap(0, Ordering::Relaxed);
-            if stock != 0 {
-                STOCK_FILTERS.store(stock, Ordering::Relaxed);
+            if filters.load(Ordering::Relaxed) != 0 {
+                let stock = filters.swap(0, Ordering::Relaxed);
+                if stock != 0 {
+                    STOCK_FILTERS.store(stock, Ordering::Relaxed);
+                }
             }
         } else if changed {
             filters.store(STOCK_FILTERS.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -187,11 +199,10 @@ pub(super) unsafe fn full_reflections(hash: &str, base: usize, size: usize) {
 
     let want_full = victory_hle::settings::full_reflections();
     let want_raw = raw_reflections_asked();
-    if !want_full && !want_raw {
-        return;
-    }
     if hash != BUILD {
-        tracing::warn!("reflections: full/raw reflection controls are not known for this game version");
+        if want_full || want_raw {
+            tracing::warn!("reflections: full/raw reflection controls are not known for this game version");
+        }
         return;
     }
     if want_full {

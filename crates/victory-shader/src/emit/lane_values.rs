@@ -96,13 +96,39 @@ const MAX_NODES: usize = 16_384;
 const MAX_VARS: u32 = 192;
 const MAX_MEMO: usize = 65_536;
 
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl std::hash::Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+type FxMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FxHasher>>;
+
 /// Compact, strictly budgeted local ROBDD over [`Atom`]s.
 struct Bdd {
     nodes: Vec<(u32, Bit, Bit)>,
-    unique: HashMap<(u32, Bit, Bit), Bit>,
-    memo: HashMap<(Bit, Bit, Bit), Bit>,
-    atoms: HashMap<Atom, u32>,
-    imported: HashMap<Bool, Bit>,
+    unique: FxMap<(u32, Bit, Bit), Bit>,
+    memo: FxMap<(Bit, Bit, Bit), Bit>,
+    atoms: FxMap<Atom, u32>,
+    imported: FxMap<Bool, Bit>,
     node_limit: usize,
 }
 
@@ -110,12 +136,20 @@ impl Bdd {
     fn with_limit(node_limit: usize) -> Self {
         Self {
             nodes: vec![(TERMINAL, FALSE, FALSE), (TERMINAL, TRUE, TRUE)],
-            unique: HashMap::new(),
-            memo: HashMap::new(),
-            atoms: HashMap::new(),
-            imported: HashMap::new(),
+            unique: FxMap::default(),
+            memo: FxMap::default(),
+            atoms: FxMap::default(),
+            imported: FxMap::default(),
             node_limit,
         }
+    }
+
+    fn reset(&mut self) {
+        self.nodes.truncate(2);
+        self.unique.clear();
+        self.memo.clear();
+        self.atoms.clear();
+        self.imported.clear();
     }
 
     fn atom(&mut self, atom: Atom) -> Option<Bit> {
@@ -156,11 +190,16 @@ impl Bdd {
     }
 
     fn ite(&mut self, f: Bit, g: Bit, h: Bit) -> Option<Bit> {
-        if f == TRUE || g == h {
+        if f == TRUE {
             return Some(g);
         }
         if f == FALSE {
             return Some(h);
+        }
+        let g = if g == f { TRUE } else { g };
+        let h = if h == f { FALSE } else { h };
+        if g == h {
+            return Some(g);
         }
         if (g, h) == (TRUE, FALSE) {
             return Some(f);
@@ -187,11 +226,13 @@ impl Bdd {
 
     #[inline]
     fn and(&mut self, a: Bit, b: Bit) -> Option<Bit> {
+        let (a, b) = if a <= b { (a, b) } else { (b, a) };
         self.ite(a, b, FALSE)
     }
 
     #[inline]
     fn or(&mut self, a: Bit, b: Bit) -> Option<Bit> {
+        let (a, b) = if a <= b { (a, b) } else { (b, a) };
         self.ite(a, TRUE, b)
     }
 
@@ -498,6 +539,7 @@ fn analyze_with_limit(p: &Program, st: &Structured, node_limit: usize) -> LaneVa
     let mut guards: HashMap<Value, GuardCollapse> = HashMap::new();
     let mut cndmasks: HashMap<(usize, usize), CndmaskCollapse> = HashMap::new();
     let mut needs = vec![FALSE; bound];
+    let mut bdd = Bdd::with_limit(node_limit);
 
     for Range {
         first,
@@ -522,24 +564,31 @@ fn analyze_with_limit(p: &Program, st: &Structured, node_limit: usize) -> LaneVa
             }
         }
 
-        let mut bdd = Bdd::with_limit(node_limit);
+        bdd.reset();
         let mut paths = vec![TRUE; end - first];
         for (offset, &b) in order[first..end].iter().enumerate() {
             let pos = first + offset;
-            let reach_preds: Vec<usize> = p.blocks[b]
-                .preds
-                .iter()
-                .copied()
-                .filter(|&pred| rpo[pred] != usize::MAX)
-                .collect();
-            if pos > first
-                && !reach_preds.is_empty()
-                && reach_preds.iter().all(|&pred| (first..pos).contains(&rpo[pred]))
-            {
+            let preds = &p.blocks[b].preds;
+            let mut has_reach = false;
+            let mut all_in_region = true;
+            for &pred in preds {
+                let prpo = rpo[pred];
+                if prpo != usize::MAX {
+                    has_reach = true;
+                    if !(first..pos).contains(&prpo) {
+                        all_in_region = false;
+                        break;
+                    }
+                }
+            }
+            if pos > first && has_reach && all_in_region {
                 let mut path = FALSE;
-                for pred in reach_preds {
-                    let incoming = edge_cond(&mut bdd, st, pred, b, paths[rpo[pred] - first]);
-                    path = bdd.or(path, incoming).unwrap_or(TRUE);
+                for &pred in preds {
+                    let prpo = rpo[pred];
+                    if prpo != usize::MAX {
+                        let incoming = edge_cond(&mut bdd, st, pred, b, paths[prpo - first]);
+                        path = bdd.or(path, incoming).unwrap_or(TRUE);
+                    }
                 }
                 paths[offset] = path;
             } else {
@@ -595,7 +644,13 @@ fn analyze_with_limit(p: &Program, st: &Structured, node_limit: usize) -> LaneVa
                     && let Some(w) = inst.write(Reg::V(reg))
                 {
                     let needed = needs[w.0 as usize];
+                    if needed == FALSE {
+                        continue;
+                    }
                     let active = bdd.and(needed, bpath).unwrap_or(needed);
+                    if active == FALSE {
+                        continue;
+                    }
                     let inner_active = if let Some(g) = guard_bool {
                         if let Some(gb) = bdd.import(&st.bools, g) {
                             let g_yes = bdd.and(active, gb).unwrap_or(active);
@@ -671,18 +726,27 @@ fn analyze_with_limit(p: &Program, st: &Structured, node_limit: usize) -> LaneVa
                     .iter()
                     .any(|&(r, _)| !matches!(r, Reg::V(_)));
                 let mut op_demand = if has_non_vgpr_write { TRUE } else { FALSE };
-                let guard_bit = if can_collapse_guard {
-                    guard_bool.and_then(|g| bdd.import(&st.bools, g))
-                } else {
-                    None
-                };
+                let mut guard_bit: Option<Option<Bit>> = None;
 
                 for &(r, w) in &inst.writes {
                     let Reg::V(reg) = r else { continue };
                     let needed = needs[w.0 as usize];
+                    if needed == FALSE {
+                        continue;
+                    }
                     let active = bdd.and(needed, bpath).unwrap_or(needed);
+                    if active == FALSE {
+                        continue;
+                    }
                     if guard_bool.is_some() {
-                        if let Some(gb) = guard_bit {
+                        let gb_opt = *guard_bit.get_or_insert_with(|| {
+                            if can_collapse_guard {
+                                guard_bool.and_then(|g| bdd.import(&st.bools, g))
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(gb) = gb_opt {
                             let g_yes = bdd.and(active, gb).unwrap_or(active);
                             let g_no = bdd
                                 .not(gb)
@@ -716,10 +780,12 @@ fn analyze_with_limit(p: &Program, st: &Structured, node_limit: usize) -> LaneVa
                     }
                 }
 
-                let op_regs = crate::ir::operand_reads(p, inst);
-                for &(r, rv) in &inst.reads {
-                    if op_regs.contains(&r) {
-                        demand(&mut bdd, &mut needs, rv, op_demand);
+                if op_demand != FALSE && !inst.reads.is_empty() {
+                    let op_regs = crate::ir::operand_reads(p, inst);
+                    for &(r, rv) in &inst.reads {
+                        if op_regs.contains(&r) {
+                            demand(&mut bdd, &mut needs, rv, op_demand);
+                        }
                     }
                 }
             }

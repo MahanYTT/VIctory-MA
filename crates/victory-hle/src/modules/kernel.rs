@@ -183,19 +183,67 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
 /// when we override it: a title that looks a function up by name must not
 /// get past our overrides (the network guard, path rewriting).
 fn host_override(module: *mut c_void, name: *const u8) -> Option<*mut c_void> {
-    if module.is_null() || runtime::image_path(module as usize).is_some() {
+    use std::collections::HashSet;
+    use std::sync::LazyLock;
+
+    static OVERRIDDEN_EXPORTS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+        registry()
+            .iter()
+            .flat_map(|m| m.exports.iter().map(|e| e.name))
+            .collect()
+    });
+
+    if module.is_null() {
         return None;
     }
-    let symbol = if (name as usize) < 0x1_0000 {
-        format!("#{}", name as usize)
+    let mut ord_buf = [0u8; 8];
+    let symbol: std::borrow::Cow<'_, str> = if (name as usize) < 0x1_0000 {
+        let mut n = name as usize;
+        let mut tmp = [0u8; 6];
+        let mut i = 0;
+        loop {
+            tmp[i] = b'0' + (n % 10) as u8;
+            n /= 10;
+            i += 1;
+            if n == 0 {
+                break;
+            }
+        }
+        ord_buf[0] = b'#';
+        for j in 0..i {
+            ord_buf[1 + j] = tmp[i - 1 - j];
+        }
+        // SAFETY: bytes are strictly ASCII `'#'` and `'0'..='9'`.
+        std::borrow::Cow::Borrowed(unsafe { std::str::from_utf8_unchecked(&ord_buf[..1 + i]) })
     } else {
-        narrow(name)
+        // SAFETY: not an ordinal, so the title passes a NUL-terminated name.
+        let sym = unsafe { CStr::from_ptr(name.cast()) }.to_string_lossy();
+        if !OVERRIDDEN_EXPORTS.contains(sym.as_ref()) {
+            return None;
+        }
+        sym
     };
+    if runtime::image_path(module as usize).is_some() {
+        return None;
+    }
     let mut path = [0u16; 260];
     let len = host::get_module_file_name_w(module, path.as_mut_ptr(), path.len() as u32) as usize;
-    let path = String::from_utf16_lossy(&path[..len.min(path.len())]);
-    let file = path.rsplit('\\').next()?;
-    crate::registry::lookup(file, &symbol).map(|address| address as *mut c_void)
+    let units = &path[..len.min(path.len())];
+    let start = units.iter().rposition(|&c| c == u16::from(b'\\')).map_or(0, |i| i + 1);
+    let base = &units[start..];
+    let mut file_buf = [0u8; 128];
+    let file_owned;
+    let file: &str = if base.len() <= file_buf.len() && base.iter().all(|&c| c < 0x80) {
+        for (dst, &src) in file_buf[..base.len()].iter_mut().zip(base) {
+            *dst = src as u8;
+        }
+        // SAFETY: every byte is strictly `< 0x80`, hence valid UTF-8.
+        unsafe { std::str::from_utf8_unchecked(&file_buf[..base.len()]) }
+    } else {
+        file_owned = String::from_utf16_lossy(base);
+        &file_owned
+    };
+    crate::registry::lookup(file, symbol.as_ref()).map(|address| address as *mut c_void)
 }
 
 /// Our pseudo modules and the title's images stay loaded: `LoadLibrary`
@@ -220,24 +268,48 @@ fn title_log_lines(text: &str) -> impl Iterator<Item = &str> {
 }
 
 fn log_title_output(text: &str) {
-    // Keep one crash record, but give each line its own title prefix in the log.
+    // Keep one crash record, but skip line splitting when INFO is disabled for title logs.
     host::note_title_output(text.trim());
-    for line in title_log_lines(text) {
-        tracing::info!(target: "title", "{line}");
+    if tracing::enabled!(target: "title", tracing::Level::INFO) {
+        for line in title_log_lines(text) {
+            tracing::info!(target: "title", "{line}");
+        }
     }
 }
 
 /// Title debug output goes to our log (no debugger needs to be attached).
 pub extern "system" fn OutputDebugStringA(text: *const u8) {
-    if !text.is_null() {
-        log_title_output(&narrow(text));
+    if text.is_null() {
+        return;
     }
+    // SAFETY: caller passes a NUL-terminated string.
+    let text = unsafe { CStr::from_ptr(text.cast()) }.to_string_lossy();
+    log_title_output(&text);
 }
 
 /// See [`OutputDebugStringA`].
 pub extern "system" fn OutputDebugStringW(text: *const u16) {
-    if !text.is_null() {
-        log_title_output(&wide(text));
+    if text.is_null() {
+        return;
+    }
+    // SAFETY: caller passes a NUL-terminated UTF-16 string.
+    let slice = unsafe {
+        let mut len = 0usize;
+        while *text.add(len) != 0 {
+            len += 1;
+        }
+        std::slice::from_raw_parts(text, len)
+    };
+    let mut ascii = [0u8; 256];
+    if slice.len() <= ascii.len() && slice.iter().all(|&c| c < 0x80) {
+        for (dst, &src) in ascii[..slice.len()].iter_mut().zip(slice) {
+            *dst = src as u8;
+        }
+        // SAFETY: every byte is strictly `< 0x80`, hence valid UTF-8.
+        let s = unsafe { std::str::from_utf8_unchecked(&ascii[..slice.len()]) };
+        log_title_output(s);
+    } else {
+        log_title_output(&String::from_utf16_lossy(slice));
     }
 }
 
@@ -353,6 +425,9 @@ pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 
         tracing::info!(code, from = %host::callers(), "title: terminates the process");
         super::lifecycle::drain_saves();
         super::gameinput::shutdown();
+        if code == 0 {
+            victory_gpu::pipeline::save_pipeline_cache();
+        }
         victory_gpu::dlss::nr::clean_exit(code);
         victory_core::logging::shutdown();
     }
@@ -369,17 +444,25 @@ fn handle(m: &HleModule) -> *mut c_void {
 /// import binding); others fail. With `load`, a title DLL not mapped yet is
 /// mapped now.
 fn find_module(path: &str, load: bool) -> Option<*mut c_void> {
-    let file = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    let base = path.rsplit(['\\', '/']).next().unwrap_or(path);
     // As the Windows loader does, a name without extension means a DLL.
-    let file = if file.contains('.') {
-        file.to_owned()
+    let mut dll_buf = [0u8; 260];
+    let owned;
+    let file: &str = if base.contains('.') {
+        base
+    } else if base.len() + 4 <= dll_buf.len() {
+        dll_buf[..base.len()].copy_from_slice(base.as_bytes());
+        dll_buf[base.len()..base.len() + 4].copy_from_slice(b".dll");
+        // SAFETY: `base` is valid UTF-8 and `b".dll"` is ASCII.
+        unsafe { std::str::from_utf8_unchecked(&dll_buf[..base.len() + 4]) }
     } else {
-        format!("{file}.dll")
+        owned = format!("{base}.dll");
+        &owned
     };
     // Loads go through the title DLL loader first: it waits for a DLL that
     // another thread is still initialising, as the Windows loader lock does.
     if load {
-        match runtime::load_title_dll(&file) {
+        match runtime::load_title_dll(file) {
             Ok(Some(base)) => return Some(base as *mut c_void),
             Ok(None) => {}
             // Not the host: it would load the unpatched DLL from the title's folder.
@@ -390,12 +473,12 @@ fn find_module(path: &str, load: bool) -> Option<*mut c_void> {
             }
         }
     }
-    if let Some(base) = runtime::image_named(&file) {
+    if let Some(base) = runtime::image_named(file) {
         return Some(base as *mut c_void);
     }
     // DLLs the host has too are real host modules, whatever `--strict` says.
-    let host_dll = HostPolicy::default().allows(&file);
-    if !host_dll && let Some(m) = registry().iter().find(|m| m.serves(&file)) {
+    let host_dll = HostPolicy::default().allows(file);
+    if !host_dll && let Some(m) = registry().iter().find(|m| m.serves(file)) {
         if load {
             tracing::debug!(dll = file, "pseudo module: loaded");
         }
@@ -406,7 +489,7 @@ fn find_module(path: &str, load: bool) -> Option<*mut c_void> {
     }
     // Any other host DLL (wininet, urlmon, ...) is beyond what we guard, and
     // the console does not have it.
-    refuse(&file);
+    refuse(file);
     host::set_last_error(ERROR_MOD_NOT_FOUND);
     Some(std::ptr::null_mut())
 }

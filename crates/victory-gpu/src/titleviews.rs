@@ -19,7 +19,7 @@ const ALIAS_BLOCK: usize = 64 << 10;
 
 /// Maximum number of coalesced contiguous spans published in the lock-free
 /// [`SHOWN`] cache. Beyond this, [`shown`] falls back to [`VIEWS`]'s read lock.
-const SHOWN_INLINE: usize = 64;
+const SHOWN_INLINE: usize = 2048;
 
 #[inline]
 fn is_whole_aligned(at: usize, len: usize, offset: u64) -> bool {
@@ -155,7 +155,14 @@ impl SectionIndex {
 struct ShownCache {
     seq: AtomicUsize,
     count: AtomicUsize,
+    _pad: [u8; 64 - 2 * std::mem::size_of::<usize>()],
     slots: [(AtomicUsize, AtomicUsize); SHOWN_INLINE],
+}
+
+thread_local! {
+    /// Per-thread last-hit cache for [`ShownCache::try_contains`]: `(cache_addr, seq, start, end)`.
+    static LAST_SHOWN_HIT: std::cell::Cell<(usize, usize, usize, usize)> =
+        const { std::cell::Cell::new((0, usize::MAX, 0, 0)) };
 }
 
 impl ShownCache {
@@ -163,6 +170,7 @@ impl ShownCache {
         Self {
             seq: AtomicUsize::new(0),
             count: AtomicUsize::new(0),
+            _pad: [0; 64 - 2 * std::mem::size_of::<usize>()],
             slots: [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; SHOWN_INLINE],
         }
     }
@@ -195,6 +203,20 @@ impl ShownCache {
         if s1 & 1 != 0 || count > SHOWN_INLINE {
             return None;
         }
+        // Fast O(1) hit against the last verified span on this cache instance at the same even sequence number.
+        let cache_id = self as *const ShownCache as usize;
+        if let Ok((last_id, last_s, last_b, last_e)) = LAST_SHOWN_HIT.try_with(std::cell::Cell::get)
+            && last_id == cache_id
+            && last_s == s1
+            && last_b <= at
+            && end <= last_e
+        {
+            std::sync::atomic::fence(Acquire);
+            if self.seq.load(Relaxed) == s1 {
+                return Some(true);
+            }
+            return None;
+        }
         let (mut lo, mut hi) = (0usize, count);
         while lo < hi {
             let mid = lo + ((hi - lo) >> 1);
@@ -204,15 +226,27 @@ impl ShownCache {
                 hi = mid;
             }
         }
+        let mut hit_span = None;
         let found = lo > 0 && {
             let (b, e) = (
                 self.slots[lo - 1].0.load(Relaxed),
                 self.slots[lo - 1].1.load(Relaxed),
             );
-            b <= at && end <= e
+            if b <= at && end <= e {
+                hit_span = Some((b, e));
+                true
+            } else {
+                false
+            }
         };
         std::sync::atomic::fence(Acquire);
-        (self.seq.load(Relaxed) == s1).then_some(found)
+        if self.seq.load(Relaxed) != s1 {
+            return None;
+        }
+        if let Some((b, e)) = hit_span {
+            let _ = LAST_SHOWN_HIT.try_with(|c| c.set((cache_id, s1, b, e)));
+        }
+        Some(found)
     }
 }
 
@@ -386,6 +420,7 @@ impl Views {
             .map_or(first, |(&base, _)| base);
         let mut overlaps = smallvec::SmallVec::<[(u64, u64, usize); 4]>::new();
         let mut aliases = smallvec::SmallVec::<[usize; 4]>::new();
+        let mut cuts = smallvec::SmallVec::<[u64; 16]>::new();
         for (&base, &(bytes, section, offset)) in self.views.range(start..end) {
             let index = &self.by_section[&section];
             if !index.has_overlap && index.unindexed == 0 {
@@ -397,12 +432,37 @@ impl Views {
                 continue;
             }
             // Unaligned sources can still name an aligned section block.
-            // Match the scalar query for these and for partial tails.
+            // Match the scalar query for these and for partial tails without
+            // allocating a heap Vec per block.
             if !is_whole_aligned(base, bytes, offset) {
                 for b in from..to {
-                    let found = self.aliases_of_block(b * ALIAS_BLOCK);
-                    if found.len() < fewer_than {
-                        found.into_iter().for_each(&mut each);
+                    let block = b * ALIAS_BLOCK;
+                    let Some(delta) = block.checked_sub(base) else {
+                        continue;
+                    };
+                    let Some(off) = offset.checked_add(delta as u64) else {
+                        continue;
+                    };
+                    if !off.is_multiple_of(ALIAS_BLOCK as u64) {
+                        continue;
+                    }
+                    let sec_block = off / ALIAS_BLOCK as u64;
+                    aliases.clear();
+                    index.each_overlapping(sec_block, sec_block + 1, |v_blk, _, v_at| {
+                        let alias = v_at + ((sec_block - v_blk) as usize) * ALIAS_BLOCK;
+                        if alias != block {
+                            aliases.push(alias);
+                            if aliases.len() == fewer_than {
+                                return false;
+                            }
+                        }
+                        true
+                    });
+                    if !aliases.is_empty() && aliases.len() < fewer_than {
+                        aliases.sort_unstable();
+                        for &a in &aliases {
+                            each(a);
+                        }
                     }
                 }
                 continue;
@@ -420,20 +480,41 @@ impl Views {
             if overlaps.is_empty() {
                 continue;
             }
-            for i in 0..to - from {
-                let cur = sec + i as u64;
+            // Sweep uniform interval sub-runs so `aliases` is collected and sorted
+            // once per constant-overlap run instead of once per block.
+            let sec_end = sec + (to - from) as u64;
+            cuts.clear();
+            cuts.push(sec);
+            cuts.push(sec_end);
+            for &(s, e, _) in &overlaps {
+                let lo = s.max(sec);
+                let hi = e.min(sec_end);
+                if lo < hi {
+                    cuts.push(lo);
+                    cuts.push(hi);
+                }
+            }
+            cuts.sort_unstable();
+            cuts.dedup();
+            for w in cuts.windows(2) {
+                let (run_lo, run_hi) = (w[0], w[1]);
                 aliases.clear();
                 for &(s, e, addr) in &overlaps {
-                    if s <= cur && cur < e {
-                        aliases.push(addr + (cur - s) as usize * ALIAS_BLOCK);
+                    if s <= run_lo && run_lo < e {
+                        aliases.push(addr + (run_lo - s) as usize * ALIAS_BLOCK);
                         if aliases.len() == fewer_than {
                             break;
                         }
                     }
                 }
-                if aliases.len() < fewer_than {
+                if !aliases.is_empty() && aliases.len() < fewer_than {
                     aliases.sort_unstable();
-                    aliases.iter().copied().for_each(&mut each);
+                    for d in 0..(run_hi - run_lo) as usize {
+                        let off = d * ALIAS_BLOCK;
+                        for &a in &aliases {
+                            each(a + off);
+                        }
+                    }
                 }
             }
         }

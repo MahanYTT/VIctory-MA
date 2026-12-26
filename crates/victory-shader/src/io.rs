@@ -246,7 +246,7 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
         }
         (StageIo::Ms(ms), HwStage::Ms) => {
             // The group input, and the phis that may carry it past a join.
-            let mut group: Vec<Value> = p
+            let mut group: std::collections::HashSet<Value> = p
                 .inputs
                 .iter()
                 .filter(|i| i.0 == Reg::V(5))
@@ -266,18 +266,26 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                 }
                 _ => false,
             };
-            while let Some(v) = p
-                .blocks
-                .iter()
-                .enumerate()
-                .flat_map(|(b, k)| k.phis.iter().map(move |f| (b, f)))
-                .find_map(|(b, f)| {
-                    let mut args = f.args.iter().zip(&p.blocks[b].preds);
-                    let carried = args.any(|(a, &q)| group.contains(a) && !no_lanes(q, b));
-                    (carried && !group.contains(&f.value)).then_some(f.value)
-                })
-            {
-                group.push(v);
+            let mut phi_uses: std::collections::HashMap<Value, Vec<Value>> =
+                std::collections::HashMap::new();
+            for (b, k) in p.blocks.iter().enumerate() {
+                for f in &k.phis {
+                    for (&a, &q) in f.args.iter().zip(&k.preds) {
+                        if !no_lanes(q, b) {
+                            phi_uses.entry(a).or_default().push(f.value);
+                        }
+                    }
+                }
+            }
+            let mut work: Vec<Value> = group.iter().copied().collect();
+            while let Some(v) = work.pop() {
+                if let Some(nexts) = phi_uses.get(&v) {
+                    for &nxt in nexts {
+                        if group.insert(nxt) {
+                            work.push(nxt);
+                        }
+                    }
+                }
             }
             // The group input holds the same value in every lane only as the
             // first lane reads it. A write to v5 reads its old value too, which
@@ -342,35 +350,53 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
         },
         ..Io::default()
     };
-    let defs: std::collections::HashMap<Value, Site> = p
+    // `defs` and `phis` are only queried by pixel-stage `v_interp_p2_*`
+    // interpolation pairing (which only matches `v_interp_p1_f32` /
+    // `v_interp_p1ll_f16`); skip building maps when no `v_interp_p2_*` exists
+    // and use Fx-hashed maps instead of SipHash.
+    let has_p2 = p
         .blocks
         .iter()
-        .enumerate()
-        .flat_map(|(b, block)| {
-            block
-                .insts
-                .iter()
-                .enumerate()
-                .flat_map(move |(i, inst)| inst.writes.iter().map(move |w| (w.1, (b, i))))
-        })
-        .collect();
-    let phis: std::collections::HashMap<Value, (usize, usize)> = p
-        .blocks
-        .iter()
-        .enumerate()
-        .flat_map(|(b, block)| {
-            block
-                .phis
-                .iter()
-                .enumerate()
-                .map(move |(i, phi)| (phi.value, (b, i)))
-        })
-        .collect();
+        .flat_map(|b| &b.insts)
+        .any(|inst| matches!(inst.name(), "v_interp_p2_f32" | "v_interp_p2_f16"));
+    let (defs, phis) = if has_p2 {
+        let defs: crate::structure::Map<Value, Site> = p
+            .blocks
+            .iter()
+            .enumerate()
+            .flat_map(|(b, block)| {
+                block.insts.iter().enumerate().filter_map(move |(i, inst)| {
+                    matches!(inst.name(), "v_interp_p1_f32" | "v_interp_p1ll_f16")
+                        .then_some((b, i, inst))
+                })
+            })
+            .flat_map(|(b, i, inst)| inst.writes.iter().map(move |w| (w.1, (b, i))))
+            .collect();
+        let phis: crate::structure::Map<Value, (usize, usize)> = p
+            .blocks
+            .iter()
+            .enumerate()
+            .flat_map(|(b, block)| {
+                block
+                    .phis
+                    .iter()
+                    .enumerate()
+                    .map(move |(i, phi)| (phi.value, (b, i)))
+            })
+            .collect();
+        (defs, phis)
+    } else {
+        (
+            crate::structure::Map::default(),
+            crate::structure::Map::default(),
+        )
+    };
     let halves = Halves {
         p,
         defs: &defs,
         phis: &phis,
     };
+    let mut seen_interps: crate::structure::Set<Site> = crate::structure::Set::default();
     for (b, block) in p.blocks.iter().enumerate() {
         for (i, inst) in block.insts.iter().enumerate() {
             let site = (b, i);
@@ -381,6 +407,7 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                     let attribute = attribute(inst, attr)?;
                     match (name, *src) {
                         ("v_interp_mov_f32", Operand::Const(vertex)) => {
+                            seen_interps.insert(site);
                             io.interps
                                 .push((site, Interp::Vertex { attribute, vertex }));
                         }
@@ -398,7 +425,7 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                                     &barycentric,
                                 )
                                 .map_err(|what| unsupported(at, what))?;
-                            push_pair(&mut io, site, interp, attribute);
+                            push_pair(&mut io, &mut seen_interps, site, interp, attribute);
                         }
                         _ => return Err(unsupported(at, "an interpolation form")),
                     }
@@ -414,7 +441,7 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                         let interp = halves
                             .pair(&v.src[0], read(2), read(1), &barycentric)
                             .map_err(|what| unsupported(at, what))?;
-                        push_pair(&mut io, site, interp, attribute);
+                        push_pair(&mut io, &mut seen_interps, site, interp, attribute);
                     }
                     _ => return Err(unsupported(at, "an interpolation form")),
                 },
@@ -507,22 +534,29 @@ impl Pair {
 
 /// Records interpolation `pair` at `site`, and its first halves too when
 /// they evaluate on their own (computed barycentrics).
-fn push_pair(io: &mut Io, site: Site, pair: Pair, attribute: Attribute) {
+fn push_pair(
+    io: &mut Io,
+    seen_interps: &mut crate::structure::Set<Site>,
+    site: Site,
+    pair: Pair,
+    attribute: Attribute,
+) {
     if pair.barycentric.is_none() {
         for &f in &pair.first {
-            if !io.interps.iter().any(|(s, _)| *s == f) {
+            if seen_interps.insert(f) {
                 io.interps.push((f, Interp::Weighted { attribute }));
             }
         }
     }
+    seen_interps.insert(site);
     io.interps.push((site, pair.with(attribute)));
 }
 
 /// Finds the first halves of interpolations.
 struct Halves<'a> {
     p: &'a Program,
-    defs: &'a std::collections::HashMap<Value, Site>,
-    phis: &'a std::collections::HashMap<Value, (usize, usize)>,
+    defs: &'a crate::structure::Map<Value, Site>,
+    phis: &'a crate::structure::Map<Value, (usize, usize)>,
 }
 
 impl Halves<'_> {

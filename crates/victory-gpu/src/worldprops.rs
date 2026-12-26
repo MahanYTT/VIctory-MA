@@ -12,23 +12,24 @@
 //! temporal ghosting via a bloom-inclusive reactive mask.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::ffi::CStr;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::core::s;
+use windows::core::{Interface, s};
 
 use crate::barriers::{
     ACCESS_COMMON, ACCESS_DEPTH_STENCIL_WRITE, ACCESS_RENDER_TARGET,
     ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, LAYOUT_COMMON,
     LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE,
     LAYOUT_UNORDERED_ACCESS, SYNC_ALL, SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING,
-    SYNC_DEPTH_STENCIL, SYNC_RENDER_TARGET, Texture as TexBarrier, whole_texture,
+    SYNC_DEPTH_STENCIL, SYNC_NONE, SYNC_RENDER_TARGET, Texture as TexBarrier, whole_texture,
 };
 use crate::host::HostList;
 
@@ -328,11 +329,70 @@ unsafe impl Send for ShmMapping {}
 // SAFETY: as above.
 unsafe impl Sync for ShmMapping {}
 
-static SHM: Mutex<Option<ShmMapping>> = Mutex::new(None);
+struct ShmState {
+    mapping: Option<ShmMapping>,
+    last_ver: u32,
+    last_seq: u64,
+    last_ptick: u64,
+    last_snap: Option<Arc<SceneSnap>>,
+}
+
+impl ShmState {
+    const fn new() -> Self {
+        Self { mapping: None, last_ver: 0, last_seq: 0, last_ptick: 0, last_snap: None }
+    }
+
+    fn clear_cache(&mut self) {
+        self.last_ver = 0;
+        self.last_seq = 0;
+        self.last_ptick = 0;
+        self.last_snap = None;
+    }
+}
+
+static SHM: Mutex<ShmState> = Mutex::new(ShmState::new());
 static LAST_OPEN_TRY_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_V4_PROBE_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_HEARTBEAT_MS: AtomicU64 = AtomicU64::new(0);
 static LOGGED_ONCE: AtomicBool = AtomicBool::new(false);
+static LAST_CACHE_GEN: AtomicU32 = AtomicU32::new(0);
+
+/// Copies `len` bytes from shared memory `src` to `dst` using aligned 64-bit
+/// volatile word reads to avoid tearing/UB under a seqlock while staying much
+/// faster than per-struct `read_volatile`.
+///
+/// # Safety
+/// `src` must be valid for volatile reads of `len` bytes; `dst` must be valid
+/// for writes of `len` bytes and non-overlapping with `src`.
+unsafe fn volatile_copy_bytes(src: *const u8, dst: *mut u8, len: usize) {
+    let mut i = 0usize;
+    let misalign = (src as usize) & 7;
+    if misalign != 0 {
+        let head = (8 - misalign).min(len);
+        while i < head {
+            // SAFETY: caller guarantees `i < len` is within bounds.
+            unsafe {
+                dst.add(i).write(src.add(i).read_volatile());
+            }
+            i += 1;
+        }
+    }
+    while i + 8 <= len {
+        // SAFETY: `src.add(i)` is 8-byte aligned and within `len`; `dst` uses `write_unaligned`.
+        unsafe {
+            let v = std::ptr::read_volatile(src.add(i).cast::<u64>());
+            dst.add(i).cast::<u64>().write_unaligned(v);
+        }
+        i += 8;
+    }
+    while i < len {
+        // SAFETY: `i < len` is within bounds.
+        unsafe {
+            dst.add(i).write(src.add(i).read_volatile());
+        }
+        i += 1;
+    }
+}
 
 fn tick_ms() -> u64 {
     // SAFETY: Win32 monotonic millisecond counter.
@@ -402,7 +462,7 @@ fn sanitize_rgb(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
 }
 
 enum ReadStatus {
-    Ok(SceneSnap),
+    Ok(Arc<SceneSnap>),
     EmptyOrStale,
     InvalidHeader,
 }
@@ -430,7 +490,17 @@ struct SceneSnap {
     fx_textures: Vec<String>,
 }
 
-fn read_scene_v4(ptr: *mut ShmBlockV4, now: u64) -> ReadStatus {
+fn read_scene_v4(
+    ptr: *mut ShmBlockV4,
+    now: u64,
+    last_ver: &mut u32,
+    last_seq: &mut u64,
+    last_ptick: &mut u64,
+    last_snap: &mut Option<Arc<SceneSnap>>,
+) -> ReadStatus {
+    let mut meshes: Vec<ShmMeshV4> = Vec::new();
+    let mut particles: Vec<ShmParticleV4> = Vec::new();
+    let mut raw_fx: Vec<[u8; 260]> = Vec::new();
     // SAFETY: mapped ShmBlockV4 of verified size; volatile seqlock reads.
     unsafe {
         let magic = std::ptr::addr_of!((*ptr).magic).read_volatile();
@@ -465,6 +535,17 @@ fn read_scene_v4(ptr: *mut ShmBlockV4, now: u64) -> ReadStatus {
                 }
                 return ReadStatus::EmptyOrStale;
             }
+            if *last_ver == SHM_VERSION_V4 && *last_seq == s0 && *last_ptick == ptick {
+                if let Some(cached) = last_snap.as_ref() {
+                    std::sync::atomic::fence(Acquire);
+                    let s1 = std::ptr::addr_of!((*ptr).pub_seq).read_volatile();
+                    if s0 == s1 {
+                        return ReadStatus::Ok(Arc::clone(cached));
+                    }
+                    std::hint::spin_loop();
+                    continue;
+                }
+            }
             let fov_deg = std::ptr::addr_of!((*ptr).fov_deg).read_volatile();
             let time_s = std::ptr::addr_of!((*ptr).time_s).read_volatile();
             let ground_z = std::ptr::addr_of!((*ptr).ground_z).read_volatile();
@@ -480,24 +561,42 @@ fn read_scene_v4(ptr: *mut ShmBlockV4, now: u64) -> ReadStatus {
             let bloom_threshold = std::ptr::addr_of!((*ptr).bloom_threshold).read_volatile();
             let exposure_bias = std::ptr::addr_of!((*ptr).exposure_bias).read_volatile();
             let ped_ground_pos = std::ptr::addr_of!((*ptr).ped_ground_pos).read_volatile();
-            let mut meshes = Vec::with_capacity(mc);
-            for i in 0..mc {
-                meshes.push(std::ptr::addr_of!((*ptr).meshes[i]).read_volatile());
+            meshes.clear();
+            meshes.reserve(mc);
+            if mc > 0 {
+                volatile_copy_bytes(
+                    std::ptr::addr_of!((*ptr).meshes).cast::<u8>(),
+                    meshes.as_mut_ptr().cast::<u8>(),
+                    mc * std::mem::size_of::<ShmMeshV4>(),
+                );
+                meshes.set_len(mc);
             }
-            let mut particles = Vec::with_capacity(pc);
-            for i in 0..pc {
-                particles.push(std::ptr::addr_of!((*ptr).particles[i]).read_volatile());
+            particles.clear();
+            particles.reserve(pc);
+            if pc > 0 {
+                volatile_copy_bytes(
+                    std::ptr::addr_of!((*ptr).particles).cast::<u8>(),
+                    particles.as_mut_ptr().cast::<u8>(),
+                    pc * std::mem::size_of::<ShmParticleV4>(),
+                );
+                particles.set_len(pc);
             }
-            let mut raw_fx = Vec::with_capacity(tc);
-            for i in 0..tc {
-                raw_fx.push(std::ptr::addr_of!((*ptr).fx_textures[i]).read_volatile());
+            raw_fx.clear();
+            raw_fx.reserve(tc);
+            if tc > 0 {
+                volatile_copy_bytes(
+                    std::ptr::addr_of!((*ptr).fx_textures).cast::<u8>(),
+                    raw_fx.as_mut_ptr().cast::<u8>(),
+                    tc * 260,
+                );
+                raw_fx.set_len(tc);
             }
             std::sync::atomic::fence(Acquire);
             let s1 = std::ptr::addr_of!((*ptr).pub_seq).read_volatile();
             if s0 == s1 {
                 let fx_textures = raw_fx.iter().map(|p| cstr_field(p)).collect();
                 let (enable_bloom, bloom_strength) = sanitize_bloom_strength(bloom_strength, flags & 2 != 0);
-                return ReadStatus::Ok(SceneSnap {
+                let snap = Arc::new(SceneSnap {
                     shm_version: 4,
                     enable_bloom,
                     fov_deg,
@@ -519,6 +618,11 @@ fn read_scene_v4(ptr: *mut ShmBlockV4, now: u64) -> ReadStatus {
                     particles,
                     fx_textures,
                 });
+                *last_ver = SHM_VERSION_V4;
+                *last_seq = s0;
+                *last_ptick = ptick;
+                *last_snap = Some(Arc::clone(&snap));
+                return ReadStatus::Ok(snap);
             }
             std::hint::spin_loop();
         }
@@ -526,7 +630,17 @@ fn read_scene_v4(ptr: *mut ShmBlockV4, now: u64) -> ReadStatus {
     ReadStatus::EmptyOrStale
 }
 
-fn read_scene_v3(ptr: *mut ShmBlockV3, now: u64) -> ReadStatus {
+fn read_scene_v3(
+    ptr: *mut ShmBlockV3,
+    now: u64,
+    last_ver: &mut u32,
+    last_seq: &mut u64,
+    last_ptick: &mut u64,
+    last_snap: &mut Option<Arc<SceneSnap>>,
+) -> ReadStatus {
+    let mut raw_meshes: Vec<ShmMeshV3> = Vec::new();
+    let mut raw_particles: Vec<ShmParticleV3> = Vec::new();
+    let mut raw_fx: Vec<[u8; 260]> = Vec::new();
     // SAFETY: mapped ShmBlockV3 of verified size; volatile seqlock reads.
     unsafe {
         let magic = std::ptr::addr_of!((*ptr).magic).read_volatile();
@@ -561,6 +675,17 @@ fn read_scene_v3(ptr: *mut ShmBlockV3, now: u64) -> ReadStatus {
                 }
                 return ReadStatus::EmptyOrStale;
             }
+            if *last_ver == SHM_VERSION_V3 && *last_seq == s0 && *last_ptick == ptick {
+                if let Some(cached) = last_snap.as_ref() {
+                    std::sync::atomic::fence(Acquire);
+                    let s1 = std::ptr::addr_of!((*ptr).pub_seq).read_volatile();
+                    if s0 == s1 {
+                        return ReadStatus::Ok(Arc::clone(cached));
+                    }
+                    std::hint::spin_loop();
+                    continue;
+                }
+            }
             let fov_deg = std::ptr::addr_of!((*ptr).fov_deg).read_volatile();
             let time_s = std::ptr::addr_of!((*ptr).time_s).read_volatile();
             let ground_z = std::ptr::addr_of!((*ptr).ground_z).read_volatile();
@@ -572,24 +697,44 @@ fn read_scene_v3(ptr: *mut ShmBlockV3, now: u64) -> ReadStatus {
             let sun_dir = std::ptr::addr_of!((*ptr).sun_dir).read_volatile();
             let sun_rgb = std::ptr::addr_of!((*ptr).sun_rgb).read_volatile();
             let amb_rgb = std::ptr::addr_of!((*ptr).amb_rgb).read_volatile();
-            let mut meshes = Vec::with_capacity(mc);
-            for i in 0..mc {
-                meshes.push(std::ptr::addr_of!((*ptr).meshes[i]).read_volatile().widen());
+            raw_meshes.clear();
+            raw_meshes.reserve(mc);
+            if mc > 0 {
+                volatile_copy_bytes(
+                    std::ptr::addr_of!((*ptr).meshes).cast::<u8>(),
+                    raw_meshes.as_mut_ptr().cast::<u8>(),
+                    mc * std::mem::size_of::<ShmMeshV3>(),
+                );
+                raw_meshes.set_len(mc);
             }
-            let mut particles = Vec::with_capacity(pc);
-            for i in 0..pc {
-                particles.push(std::ptr::addr_of!((*ptr).particles[i]).read_volatile().widen());
+            raw_particles.clear();
+            raw_particles.reserve(pc);
+            if pc > 0 {
+                volatile_copy_bytes(
+                    std::ptr::addr_of!((*ptr).particles).cast::<u8>(),
+                    raw_particles.as_mut_ptr().cast::<u8>(),
+                    pc * std::mem::size_of::<ShmParticleV3>(),
+                );
+                raw_particles.set_len(pc);
             }
-            let mut raw_fx = Vec::with_capacity(tc);
-            for i in 0..tc {
-                raw_fx.push(std::ptr::addr_of!((*ptr).fx_textures[i]).read_volatile());
+            raw_fx.clear();
+            raw_fx.reserve(tc);
+            if tc > 0 {
+                volatile_copy_bytes(
+                    std::ptr::addr_of!((*ptr).fx_textures).cast::<u8>(),
+                    raw_fx.as_mut_ptr().cast::<u8>(),
+                    tc * 260,
+                );
+                raw_fx.set_len(tc);
             }
             std::sync::atomic::fence(Acquire);
             let s1 = std::ptr::addr_of!((*ptr).pub_seq).read_volatile();
             if s0 == s1 {
+                let meshes: Vec<ShmMeshV4> = raw_meshes.iter().map(ShmMeshV3::widen).collect();
+                let particles: Vec<ShmParticleV4> = raw_particles.iter().map(ShmParticleV3::widen).collect();
                 let fx_textures = raw_fx.iter().map(|p| cstr_field(p)).collect();
                 let ped_xy = meshes.first().map_or([cam_pos[0], cam_pos[1]], |m| [m.pos[0], m.pos[1]]);
-                return ReadStatus::Ok(SceneSnap {
+                let snap = Arc::new(SceneSnap {
                     shm_version: 3,
                     enable_bloom: true,
                     fov_deg,
@@ -611,6 +756,11 @@ fn read_scene_v3(ptr: *mut ShmBlockV3, now: u64) -> ReadStatus {
                     particles,
                     fx_textures,
                 });
+                *last_ver = SHM_VERSION_V3;
+                *last_seq = s0;
+                *last_ptick = ptick;
+                *last_snap = Some(Arc::clone(&snap));
+                return ReadStatus::Ok(snap);
             }
             std::hint::spin_loop();
         }
@@ -618,39 +768,50 @@ fn read_scene_v3(ptr: *mut ShmBlockV3, now: u64) -> ReadStatus {
     ReadStatus::EmptyOrStale
 }
 
-fn read_scene() -> Option<SceneSnap> {
+fn read_scene() -> Option<Arc<SceneSnap>> {
     let now = tick_ms();
     let mut guard = SHM.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.is_none() {
+    if guard.mapping.is_none() {
         let last = LAST_OPEN_TRY_MS.load(Relaxed);
         if now.saturating_sub(last) < OPEN_RETRY_MS {
             return None;
         }
         LAST_OPEN_TRY_MS.store(now, Relaxed);
-        *guard = try_open_shm();
-        if guard.is_some() {
+        guard.mapping = try_open_shm();
+        if guard.mapping.is_some() {
             LAST_HEARTBEAT_MS.store(0, Relaxed);
+            guard.clear_cache();
         }
-    } else if matches!(*guard, Some(ShmMapping::V3 { .. })) {
+    } else if matches!(guard.mapping, Some(ShmMapping::V3 { .. })) {
         // Periodically check if a newer VIWP0004 publisher came online after V3.
         let last_v4 = LAST_V4_PROBE_MS.load(Relaxed);
         if now.saturating_sub(last_v4) >= OPEN_RETRY_MS {
             LAST_V4_PROBE_MS.store(now, Relaxed);
             if let Some(v4) = try_open_v4() {
-                *guard = Some(v4);
+                guard.mapping = Some(v4);
                 LAST_HEARTBEAT_MS.store(0, Relaxed);
+                guard.clear_cache();
             }
         }
     }
-    let status = match guard.as_ref()? {
-        ShmMapping::V4 { ptr, .. } => read_scene_v4(*ptr, now),
-        ShmMapping::V3 { ptr, .. } => read_scene_v3(*ptr, now),
+    let state = &mut *guard;
+    let status = match state.mapping.as_ref()? {
+        ShmMapping::V4 { ptr, .. } => {
+            read_scene_v4(*ptr, now, &mut state.last_ver, &mut state.last_seq, &mut state.last_ptick, &mut state.last_snap)
+        }
+        ShmMapping::V3 { ptr, .. } => {
+            read_scene_v3(*ptr, now, &mut state.last_ver, &mut state.last_seq, &mut state.last_ptick, &mut state.last_snap)
+        }
     };
     match status {
         ReadStatus::Ok(snap) => Some(snap),
-        ReadStatus::EmptyOrStale => None,
+        ReadStatus::EmptyOrStale => {
+            state.clear_cache();
+            None
+        }
         ReadStatus::InvalidHeader => {
-            *guard = None;
+            state.mapping = None;
+            state.clear_cache();
             LAST_HEARTBEAT_MS.store(0, Relaxed);
             LAST_OPEN_TRY_MS.store(now.saturating_sub(OPEN_RETRY_MS), Relaxed);
             None
@@ -709,39 +870,8 @@ fn q_norm(q: [f32; 4]) -> [f32; 4] {
     if l > 1e-8 && l.is_finite() { [q[0] / l, q[1] / l, q[2] / l, q[3] / l] } else { [0.0, 0.0, 0.0, 1.0] }
 }
 
-fn q_slerp(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
-    let a = q_norm(a);
-    let mut b = q_norm(b);
-    if !t.is_finite() {
-        return a;
-    }
-    let mut d = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
-    if !d.is_finite() {
-        return a;
-    }
-    if d < 0.0 {
-        b = [-b[0], -b[1], -b[2], -b[3]];
-        d = -d;
-    }
-    if d > 0.9995 {
-        return q_norm([
-            a[0] + (b[0] - a[0]) * t,
-            a[1] + (b[1] - a[1]) * t,
-            a[2] + (b[2] - a[2]) * t,
-            a[3] + (b[3] - a[3]) * t,
-        ]);
-    }
-    let th = d.clamp(-1.0, 1.0).acos();
-    let s = th.sin();
-    let wa = ((1.0 - t) * th).sin() / s;
-    let wb = (t * th).sin() / s;
-    q_norm([a[0] * wa + b[0] * wb, a[1] * wa + b[1] * wb, a[2] * wa + b[2] * wb, a[3] * wa + b[3] * wb])
-}
-
-fn m4_trs(p: [f32; 3], q: [f32; 4], s: [f32; 3]) -> M4 {
-    let p = sanitize_vec3(p, [0.0, 0.0, 0.0]);
-    let s = sanitize_vec3(s, [1.0, 1.0, 1.0]);
-    let q = q_norm(q);
+#[inline]
+fn m4_trs_unit(p: [f32; 3], q: [f32; 4], s: [f32; 3]) -> M4 {
     let (xx, yy, zz) = (q[0] * q[0], q[1] * q[1], q[2] * q[2]);
     let (xy, xz, yz) = (q[0] * q[1], q[0] * q[2], q[1] * q[2]);
     let (wx, wy, wz) = (q[3] * q[0], q[3] * q[1], q[3] * q[2]);
@@ -751,6 +881,10 @@ fn m4_trs(p: [f32; 3], q: [f32; 4], s: [f32; 3]) -> M4 {
         [(2.0 * (xz + wy)) * s[2], (2.0 * (yz - wx)) * s[2], (1.0 - 2.0 * (xx + yy)) * s[2], 0.0],
         [p[0], p[1], p[2], 1.0],
     ]
+}
+
+fn m4_trs(p: [f32; 3], q: [f32; 4], s: [f32; 3]) -> M4 {
+    m4_trs_unit(sanitize_vec3(p, [0.0, 0.0, 0.0]), q_norm(q), sanitize_vec3(s, [1.0, 1.0, 1.0]))
 }
 
 /// Full 4x4 affine matrix inverse (`[A, 0; t, 1]^-1 = [A^-1, 0; -t * A^-1, 1]`).
@@ -983,7 +1117,7 @@ fn validate_shm_asset_path(path: &Path, expected_ext: &str) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
 }
 
-fn safe_child_filename(dir: &Path, name: &str) -> Option<PathBuf> {
+fn safe_child_filename_cached(canon_dir: &Path, dir: &Path, name: &str) -> Option<PathBuf> {
     let trimmed = name.trim();
     if trimmed.is_empty()
         || trimmed.contains('\0')
@@ -1002,9 +1136,8 @@ fn safe_child_filename(dir: &Path, name: &str) -> Option<PathBuf> {
     if !joined.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("png")) {
         return None;
     }
-    let canon_dir = std::fs::canonicalize(dir).ok()?;
     let canon_file = std::fs::canonicalize(&joined).ok()?;
-    (canon_file.starts_with(&canon_dir) && canon_file.is_file()).then_some(canon_file)
+    (canon_file.starts_with(canon_dir) && canon_file.is_file()).then_some(canon_file)
 }
 
 fn decode_png(path: &Path) -> Option<DecodedImage> {
@@ -1144,19 +1277,59 @@ fn decode_png(path: &Path) -> Option<DecodedImage> {
         let ftype = raw[y * (stride + 1)];
         let src = &raw[y * (stride + 1) + 1..(y + 1) * (stride + 1)];
         let dst_off = y * stride;
-        for x in 0..stride {
-            let a = if x >= bpp { recon[dst_off + x - bpp] } else { 0 };
-            let b = if y > 0 { recon[dst_off - stride + x] } else { 0 };
-            let c = if x >= bpp && y > 0 { recon[dst_off - stride + x - bpp] } else { 0 };
-            let v = match ftype {
-                0 => src[x],
-                1 => src[x].wrapping_add(a),
-                2 => src[x].wrapping_add(b),
-                3 => src[x].wrapping_add(((u16::from(a) + u16::from(b)) / 2) as u8),
-                4 => src[x].wrapping_add(paeth(a, b, c)),
-                _ => return None,
-            };
-            recon[dst_off + x] = v;
+        let (prev_rows, cur_rows) = recon.split_at_mut(dst_off);
+        let dst = &mut cur_rows[..stride];
+        match ftype {
+            0 => dst.copy_from_slice(src),
+            1 => {
+                dst[..bpp].copy_from_slice(&src[..bpp]);
+                for x in bpp..stride {
+                    dst[x] = src[x].wrapping_add(dst[x - bpp]);
+                }
+            }
+            2 => {
+                if y == 0 {
+                    dst.copy_from_slice(src);
+                } else {
+                    let up = &prev_rows[dst_off - stride..];
+                    for x in 0..stride {
+                        dst[x] = src[x].wrapping_add(up[x]);
+                    }
+                }
+            }
+            3 => {
+                if y == 0 {
+                    dst[..bpp].copy_from_slice(&src[..bpp]);
+                    for x in bpp..stride {
+                        dst[x] = src[x].wrapping_add(dst[x - bpp] >> 1);
+                    }
+                } else {
+                    let up = &prev_rows[dst_off - stride..];
+                    for x in 0..bpp {
+                        dst[x] = src[x].wrapping_add(up[x] >> 1);
+                    }
+                    for x in bpp..stride {
+                        dst[x] = src[x].wrapping_add(((u16::from(dst[x - bpp]) + u16::from(up[x])) >> 1) as u8);
+                    }
+                }
+            }
+            4 => {
+                if y == 0 {
+                    dst[..bpp].copy_from_slice(&src[..bpp]);
+                    for x in bpp..stride {
+                        dst[x] = src[x].wrapping_add(paeth(dst[x - bpp], 0, 0));
+                    }
+                } else {
+                    let up = &prev_rows[dst_off - stride..];
+                    for x in 0..bpp {
+                        dst[x] = src[x].wrapping_add(paeth(0, up[x], 0));
+                    }
+                    for x in bpp..stride {
+                        dst[x] = src[x].wrapping_add(paeth(dst[x - bpp], up[x], up[x - bpp]));
+                    }
+                }
+            }
+            _ => return None,
         }
     }
     let rgba = match ct {
@@ -1197,23 +1370,37 @@ fn decode_png(path: &Path) -> Option<DecodedImage> {
     Some(DecodedImage { width: w, height: h, rgba })
 }
 
-fn srgb_u8_to_linear(v: u8) -> f32 {
+fn srgb_to_lin_lut() -> &'static [f32; 256] {
     static LUT: OnceLock<[f32; 256]> = OnceLock::new();
-    let tbl = LUT.get_or_init(|| {
-        let mut t = [0.0f32; 256];
-        for (i, slot) in t.iter_mut().enumerate() {
+    LUT.get_or_init(|| {
+        std::array::from_fn(|i| {
             let c = (i as f32) * (1.0 / 255.0);
-            *slot = if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
-        }
-        t
-    });
-    tbl[v as usize]
+            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        })
+    })
 }
 
-fn linear_to_srgb_u8(v: f32) -> u8 {
-    let c = v.clamp(0.0, 1.0);
-    let s = if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
-    (s.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+fn lin_to_srgb_lut() -> &'static [u8; 4096] {
+    static LUT: OnceLock<[u8; 4096]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let x = (i as f32) * (1.0 / 4095.0);
+            let s = 1.055 * x.powf(1.0 / 2.4) - 0.055;
+            (s.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+        })
+    })
+}
+
+#[inline(always)]
+fn lin_to_srgb_fast(v: f32, tbl: &[u8; 4096]) -> u8 {
+    if !(v > 0.0) {
+        return 0;
+    }
+    let c = v.min(1.0);
+    if c <= 0.0031308 {
+        return (c * (12.92 * 255.0) + 0.5) as u8;
+    }
+    tbl[(c * 4095.0 + 0.5) as usize]
 }
 
 /// Empirically verified 3-way `_S` channel classifier + canonicalizer ->
@@ -1300,11 +1487,12 @@ fn bleed_transparent_borders(w: u32, h: u32, rgba: &mut [u8]) {
     if w == 0 || h == 0 || rgba.len() != expected {
         return;
     }
-    let mut seeded = vec![false; w * h];
+    // 0 = empty, 1 = seeded, 2 = queued for ring 1 (deduped in O(1), no sort needed).
+    let mut state = vec![0u8; w * h];
     let (mut has_zero, mut has_nonzero) = (false, false);
     for (i, px) in rgba.chunks_exact(4).enumerate() {
         if px[3] > 0 {
-            seeded[i] = true;
+            state[i] = 1;
             has_nonzero = true;
         } else {
             has_zero = true;
@@ -1313,57 +1501,117 @@ fn bleed_transparent_borders(w: u32, h: u32, rgba: &mut [u8]) {
     if !has_zero || !has_nonzero {
         return;
     }
-    // Two-ring dilation in linear RGB using a sparse update list so memory scales
-    // with border texels instead of cloning the full RGBA buffer each ring.
+    let to_lin = srgb_to_lin_lut();
+    let to_srgb = lin_to_srgb_lut();
     let mut pending: Vec<(usize, [u8; 3])> = Vec::new();
-    for _ in 0..2 {
-        pending.clear();
-        for y in 0..h {
-            let y0 = y.saturating_sub(1);
-            let y1 = (y + 1).min(h - 1);
-            for x in 0..w {
-                let idx = y * w + x;
-                if seeded[idx] {
-                    continue;
-                }
-                let x0 = x.saturating_sub(1);
-                let x1 = (x + 1).min(w - 1);
-                let (mut r_acc, mut g_acc, mut b_acc, mut w_acc) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-                for ny in y0..=y1 {
-                    for nx in x0..=x1 {
-                        let nidx = ny * w + nx;
-                        if seeded[nidx] {
-                            let o = nidx * 4;
-                            let wt = f32::from(rgba[o + 3].max(1));
-                            r_acc += srgb_u8_to_linear(rgba[o]) * wt;
-                            g_acc += srgb_u8_to_linear(rgba[o + 1]) * wt;
-                            b_acc += srgb_u8_to_linear(rgba[o + 2]) * wt;
-                            w_acc += wt;
-                        }
+    // Ring 0: inspect only A==0 pixels adjacent to a seeded pixel.
+    for y in 0..h {
+        let y0 = y.saturating_sub(1);
+        let y1 = (y + 1).min(h - 1);
+        for x in 0..w {
+            let idx = y * w + x;
+            if state[idx] == 1 {
+                continue;
+            }
+            let x0 = x.saturating_sub(1);
+            let x1 = (x + 1).min(w - 1);
+            let (mut r_acc, mut g_acc, mut b_acc, mut w_acc) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            for ny in y0..=y1 {
+                for nx in x0..=x1 {
+                    let nidx = ny * w + nx;
+                    if state[nidx] == 1 {
+                        let o = nidx * 4;
+                        let wt = f32::from(rgba[o + 3].max(1));
+                        r_acc += to_lin[rgba[o] as usize] * wt;
+                        g_acc += to_lin[rgba[o + 1] as usize] * wt;
+                        b_acc += to_lin[rgba[o + 2] as usize] * wt;
+                        w_acc += wt;
                     }
                 }
-                if w_acc > 0.0 {
-                    pending.push((
-                        idx,
-                        [
-                            linear_to_srgb_u8(r_acc / w_acc),
-                            linear_to_srgb_u8(g_acc / w_acc),
-                            linear_to_srgb_u8(b_acc / w_acc),
-                        ],
-                    ));
+            }
+            if w_acc > 0.0 {
+                let inv_w = 1.0 / w_acc;
+                pending.push((
+                    idx,
+                    [
+                        lin_to_srgb_fast(r_acc * inv_w, to_srgb),
+                        lin_to_srgb_fast(g_acc * inv_w, to_srgb),
+                        lin_to_srgb_fast(b_acc * inv_w, to_srgb),
+                    ],
+                ));
+            }
+        }
+    }
+    if pending.is_empty() {
+        return;
+    }
+    let mut ring1_candidates: Vec<usize> = Vec::with_capacity(pending.len() * 4);
+    for &(idx, rgb) in &pending {
+        let o = idx * 4;
+        rgba[o] = rgb[0];
+        rgba[o + 1] = rgb[1];
+        rgba[o + 2] = rgb[2];
+        state[idx] = 1;
+    }
+    for &(idx, _) in &pending {
+        let y = idx / w;
+        let x = idx % w;
+        let y0 = y.saturating_sub(1);
+        let y1 = (y + 1).min(h - 1);
+        let x0 = x.saturating_sub(1);
+        let x1 = (x + 1).min(w - 1);
+        for ny in y0..=y1 {
+            for nx in x0..=x1 {
+                let nidx = ny * w + nx;
+                if state[nidx] == 0 {
+                    state[nidx] = 2;
+                    ring1_candidates.push(nidx);
                 }
             }
         }
-        if pending.is_empty() {
-            break;
+    }
+    if ring1_candidates.is_empty() {
+        return;
+    }
+    pending.clear();
+    for idx in ring1_candidates {
+        let y = idx / w;
+        let x = idx % w;
+        let y0 = y.saturating_sub(1);
+        let y1 = (y + 1).min(h - 1);
+        let x0 = x.saturating_sub(1);
+        let x1 = (x + 1).min(w - 1);
+        let (mut r_acc, mut g_acc, mut b_acc, mut w_acc) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        for ny in y0..=y1 {
+            for nx in x0..=x1 {
+                let nidx = ny * w + nx;
+                if state[nidx] == 1 {
+                    let o = nidx * 4;
+                    let wt = f32::from(rgba[o + 3].max(1));
+                    r_acc += to_lin[rgba[o] as usize] * wt;
+                    g_acc += to_lin[rgba[o + 1] as usize] * wt;
+                    b_acc += to_lin[rgba[o + 2] as usize] * wt;
+                    w_acc += wt;
+                }
+            }
         }
-        for &(idx, rgb) in &pending {
-            let o = idx * 4;
-            rgba[o] = rgb[0];
-            rgba[o + 1] = rgb[1];
-            rgba[o + 2] = rgb[2];
-            seeded[idx] = true;
+        if w_acc > 0.0 {
+            let inv_w = 1.0 / w_acc;
+            pending.push((
+                idx,
+                [
+                    lin_to_srgb_fast(r_acc * inv_w, to_srgb),
+                    lin_to_srgb_fast(g_acc * inv_w, to_srgb),
+                    lin_to_srgb_fast(b_acc * inv_w, to_srgb),
+                ],
+            ));
         }
+    }
+    for &(idx, rgb) in &pending {
+        let o = idx * 4;
+        rgba[o] = rgb[0];
+        rgba[o + 1] = rgb[1];
+        rgba[o + 2] = rgb[2];
     }
 }
 
@@ -1394,23 +1642,21 @@ fn build_mip_chain(img: &DecodedImage, kind: TexKind) -> (Vec<MipLevel>, bool) {
 
     let mip_count = (img.width.max(img.height).max(1).ilog2() + 1) as usize;
     let mut mips = Vec::with_capacity(mip_count);
+    let to_lin = srgb_to_lin_lut();
+    let to_srgb = lin_to_srgb_lut();
 
-    // For normal maps, track unnormalized 3D float normal accumulation per level so Toksvig
-    // variance accumulates accurately across the entire mip pyramid!
-    let mut nrm_prev: Vec<[f32; 3]> = if kind == TexKind::NormalMap {
-        mip0.chunks_exact(4)
-            .map(|p| {
-                let nx = f32::from(p[0]) * (2.0 / 255.0) - 1.0;
-                let ny = f32::from(p[1]) * (2.0 / 255.0) - 1.0;
-                let nz = (1.0 - (nx * nx + ny * ny)).max(0.0).sqrt().max(1e-4);
-                v3_norm([nx, ny, nz], [0.0, 0.0, 1.0])
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-
+    // For normal maps, decode mip 0 directly on the fly while building mip 1 so
+    // `nrm_prev` starts at `(w/2) x (h/2)` (4x lower peak RAM on 4K normal maps).
+    let mut nrm_prev: Vec<[f32; 3]> = Vec::new();
     mips.push(MipLevel { width: img.width, height: img.height, rgba: mip0 });
+
+    #[inline(always)]
+    fn decode_normal_px(p: &[u8]) -> [f32; 3] {
+        let nx = f32::from(p[0]) * (2.0 / 255.0) - 1.0;
+        let ny = f32::from(p[1]) * (2.0 / 255.0) - 1.0;
+        let nz = (1.0 - (nx * nx + ny * ny)).max(0.0).sqrt().max(1e-4);
+        v3_norm([nx, ny, nz], [0.0, 0.0, 1.0])
+    }
 
     while mips.last().is_some_and(|m| m.width > 1 || m.height > 1) {
         let prev = mips.last().unwrap();
@@ -1419,25 +1665,27 @@ fn build_mip_chain(img: &DecodedImage, kind: TexKind) -> (Vec<MipLevel>, bool) {
         let nh = (prev.height / 2).max(1) as usize;
         let mut next_rgba = vec![0u8; nw * nh * 4];
         let mut next_nrm = if kind == TexKind::NormalMap { vec![[0.0f32; 3]; nw * nh] } else { Vec::new() };
+        let from_mip0_bytes = kind == TexKind::NormalMap && nrm_prev.is_empty();
 
         for y in 0..nh {
+            let sy0 = (y * 2).min(ph - 1);
+            let sy1 = (y * 2 + 1).min(ph - 1);
+            let row0 = sy0 * pw;
+            let row1 = sy1 * pw;
             for x in 0..nw {
-                let coords = [
-                    ((x * 2).min(pw - 1), (y * 2).min(ph - 1)),
-                    ((x * 2 + 1).min(pw - 1), (y * 2).min(ph - 1)),
-                    ((x * 2).min(pw - 1), (y * 2 + 1).min(ph - 1)),
-                    ((x * 2 + 1).min(pw - 1), (y * 2 + 1).min(ph - 1)),
-                ];
+                let sx0 = (x * 2).min(pw - 1);
+                let sx1 = (x * 2 + 1).min(pw - 1);
+                let idxs = [row0 + sx0, row0 + sx1, row1 + sx0, row1 + sx1];
                 let o = (y * nw + x) * 4;
                 match kind {
                     TexKind::SrgbColor => {
                         let (mut r_prem, mut g_prem, mut b_prem, mut a_sum) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
                         let (mut r_unw, mut g_unw, mut b_unw) = (0.0f32, 0.0f32, 0.0f32);
-                        for &(sx, sy) in &coords {
-                            let si = (sy * pw + sx) * 4;
-                            let rl = srgb_u8_to_linear(prev.rgba[si]);
-                            let gl = srgb_u8_to_linear(prev.rgba[si + 1]);
-                            let bl = srgb_u8_to_linear(prev.rgba[si + 2]);
+                        for si_px in idxs {
+                            let si = si_px * 4;
+                            let rl = to_lin[prev.rgba[si] as usize];
+                            let gl = to_lin[prev.rgba[si + 1] as usize];
+                            let bl = to_lin[prev.rgba[si + 2] as usize];
                             let al = f32::from(prev.rgba[si + 3]) * (1.0 / 255.0);
                             r_prem += rl * al;
                             g_prem += gl * al;
@@ -1448,28 +1696,40 @@ fn build_mip_chain(img: &DecodedImage, kind: TexKind) -> (Vec<MipLevel>, bool) {
                             b_unw += bl;
                         }
                         let (ro, go, bo) = if a_sum > 1e-5 {
-                            (r_prem / a_sum, g_prem / a_sum, b_prem / a_sum)
+                            let inv_a = 1.0 / a_sum;
+                            (r_prem * inv_a, g_prem * inv_a, b_prem * inv_a)
                         } else {
                             (r_unw * 0.25, g_unw * 0.25, b_unw * 0.25)
                         };
-                        next_rgba[o] = linear_to_srgb_u8(ro);
-                        next_rgba[o + 1] = linear_to_srgb_u8(go);
-                        next_rgba[o + 2] = linear_to_srgb_u8(bo);
+                        next_rgba[o] = lin_to_srgb_fast(ro, to_srgb);
+                        next_rgba[o + 1] = lin_to_srgb_fast(go, to_srgb);
+                        next_rgba[o + 2] = lin_to_srgb_fast(bo, to_srgb);
                         next_rgba[o + 3] = ((a_sum * 0.25).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                     }
                     TexKind::NormalMap => {
                         let mut avg = [0.0f32; 3];
-                        for &(sx, sy) in &coords {
-                            let n = nrm_prev[sy * pw + sx];
-                            avg[0] += n[0] * 0.25;
-                            avg[1] += n[1] * 0.25;
-                            avg[2] += n[2] * 0.25;
+                        if from_mip0_bytes {
+                            for si_px in idxs {
+                                let si = si_px * 4;
+                                let n = decode_normal_px(&prev.rgba[si..si + 4]);
+                                avg[0] += n[0] * 0.25;
+                                avg[1] += n[1] * 0.25;
+                                avg[2] += n[2] * 0.25;
+                            }
+                        } else {
+                            for si_px in idxs {
+                                let n = nrm_prev[si_px];
+                                avg[0] += n[0] * 0.25;
+                                avg[1] += n[1] * 0.25;
+                                avg[2] += n[2] * 0.25;
+                            }
                         }
                         next_nrm[y * nw + x] = avg;
                         let raw_len = (avg[0] * avg[0] + avg[1] * avg[1] + avg[2] * avg[2]).sqrt();
                         let toksvig = raw_len.clamp(0.05, 1.0);
                         let unit = if raw_len > 1e-5 {
-                            [avg[0] / raw_len, avg[1] / raw_len, avg[2] / raw_len]
+                            let inv_l = 1.0 / raw_len;
+                            [avg[0] * inv_l, avg[1] * inv_l, avg[2] * inv_l]
                         } else {
                             [0.0, 0.0, 1.0]
                         };
@@ -1480,8 +1740,8 @@ fn build_mip_chain(img: &DecodedImage, kind: TexKind) -> (Vec<MipLevel>, bool) {
                     }
                     TexKind::LinearData => {
                         let mut sums = [0u32; 4];
-                        for &(sx, sy) in &coords {
-                            let si = (sy * pw + sx) * 4;
+                        for si_px in idxs {
+                            let si = si_px * 4;
                             for c in 0..4 {
                                 sums[c] += u32::from(prev.rgba[si + c]);
                             }
@@ -1506,13 +1766,15 @@ struct GpuTex {
     srv_format: DXGI_FORMAT,
     mip_levels: u32,
     has_alpha: bool,
+    cpu_srv: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 }
 
-fn upload_texture(
+fn upload_texture_batched(
     device: &ID3D12Device,
     list: &HostList,
     img: &DecodedImage,
     kind: TexKind,
+    pending_bars: Option<&mut Vec<D3D12_RESOURCE_BARRIER>>,
 ) -> Option<(GpuTex, ID3D12Resource)> {
     let (mips, has_alpha) = build_mip_chain(img, kind);
     let fmt = match kind {
@@ -1583,8 +1845,10 @@ fn upload_texture(
         }
         let written = D3D12_RANGE { Begin: 0, End: total_up as usize };
         up.Unmap(0, Some(&written));
-        list.note_gpu_work();
-        list.flush_pending_barriers();
+        if pending_bars.is_none() {
+            list.note_gpu_work();
+            list.flush_pending_barriers();
+        }
         for (mip_idx, &(offset, pitch, mw, mh)) in layouts.iter().enumerate() {
             let src_loc = D3D12_TEXTURE_COPY_LOCATION {
                 pResource: std::mem::transmute_copy(&up),
@@ -1622,19 +1886,33 @@ fn upload_texture(
                 }),
             },
         };
-        list.list.ResourceBarrier(&[bar]);
         list.keep(&dst);
         list.keep(&up);
+        if let Some(bars) = pending_bars {
+            bars.push(bar);
+        } else {
+            list.list.ResourceBarrier(&[bar]);
+        }
         Some((
             GpuTex {
                 res: dst,
                 srv_format: fmt,
                 mip_levels: u32::from(mip_levels),
                 has_alpha,
+                cpu_srv: None,
             },
             up,
         ))
     }
+}
+
+fn upload_texture(
+    device: &ID3D12Device,
+    list: &HostList,
+    img: &DecodedImage,
+    kind: TexKind,
+) -> Option<(GpuTex, ID3D12Resource)> {
+    upload_texture_batched(device, list, img, kind, None)
 }
 
 // ---------------------------------------------------------------------------
@@ -1740,6 +2018,12 @@ fn rd_f32(b: &[u8], o: usize) -> f32 {
 fn cstr_field(b: &[u8]) -> String {
     let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
     String::from_utf8_lossy(&b[..end]).into_owned()
+}
+
+#[inline]
+fn cstr_bytes_as_str(b: &[u8]) -> Option<&str> {
+    let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+    std::str::from_utf8(&b[..end]).ok()
 }
 
 /// Classifies per-vertex colors across a mesh:
@@ -1923,11 +2207,12 @@ fn resolve_mask_override_path(mask_raw: &str, mesh_path: &Path) -> Option<PathBu
     None
 }
 
-fn make_default_buffer(
+fn make_default_buffer_batched(
     device: &ID3D12Device,
     list: &HostList,
     bytes: &[u8],
     final_state: D3D12_RESOURCE_STATES,
+    pending_bars: &mut Vec<D3D12_RESOURCE_BARRIER>,
 ) -> Option<(ID3D12Resource, ID3D12Resource)> {
     let sz = bytes.len().max(16) as u64;
     let def_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
@@ -1945,8 +2230,8 @@ fn make_default_buffer(
     let mut dst: Option<ID3D12Resource> = None;
     let mut up: Option<ID3D12Resource> = None;
     // SAFETY: committed default + upload buffer creation and initial copy.
-    // The `transmute_copy` borrow lives through `ResourceBarrier`, and both buffers
-    // are retained via `list.keep`.
+    // The `transmute_copy` borrow lives through the caller's batched `ResourceBarrier`,
+    // and both buffers are retained via `list.keep`.
     unsafe {
         device.CreateCommittedResource(&def_heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut dst).ok()?;
         device.CreateCommittedResource(&up_heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut up).ok()?;
@@ -1961,12 +2246,7 @@ fn make_default_buffer(
             }
             let written = D3D12_RANGE { Begin: 0, End: sz as usize };
             up.Unmap(0, Some(&written));
-            list.note_gpu_work();
-            list.flush_pending_barriers();
             list.list.CopyBufferRegion(&dst, 0, &up, 0, bytes.len() as u64);
-        } else {
-            list.note_gpu_work();
-            list.flush_pending_barriers();
         }
         let bar = D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
@@ -1980,14 +2260,21 @@ fn make_default_buffer(
                 }),
             },
         };
-        list.list.ResourceBarrier(&[bar]);
         list.keep(&dst);
         list.keep(&up);
+        pending_bars.push(bar);
         Some((dst, up))
     }
 }
 
-fn load_vimesh(device: &ID3D12Device, list: &HostList, path_str: &str) -> Option<GpuMesh> {
+fn load_vimesh(
+    device: &ID3D12Device,
+    list: &HostList,
+    path_str: &str,
+    tex_cache: &mut HashMap<(PathBuf, u8), Option<GpuTex>>,
+    spec_cache: &mut HashMap<(PathBuf, Option<PathBuf>, bool, Option<String>), (Option<GpuTex>, SpecPacking)>,
+    static_srvs: &mut StaticSrvHeap,
+) -> Option<GpuMesh> {
     let path = Path::new(path_str);
     if !validate_shm_asset_path(path, "vimesh") {
         return None;
@@ -2162,14 +2449,19 @@ fn load_vimesh(device: &ID3D12Device, list: &HostList, path_str: &str) -> Option
         detected_vcol
     };
 
+    list.note_gpu_work();
+    list.flush_pending_barriers();
+    let mut pending_bars: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(2 + sc * 4);
+
     let vb_bytes_len = gpu_verts.len() * std::mem::size_of::<GpuMeshVert>();
     // SAFETY: `GpuMeshVert` is `#[repr(C)]` plain POD floats/integers with zero padding.
     let vb_raw = unsafe { std::slice::from_raw_parts(gpu_verts.as_ptr().cast::<u8>(), vb_bytes_len) };
-    let (vb, _vb_up) = make_default_buffer(device, list, vb_raw, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER)?;
-    let (ib, _ib_up) = make_default_buffer(device, list, i_slice, D3D12_RESOURCE_STATE_INDEX_BUFFER)?;
+    let (vb, _vb_up) = make_default_buffer_batched(device, list, vb_raw, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, &mut pending_bars)?;
+    let (ib, _ib_up) = make_default_buffer_batched(device, list, i_slice, D3D12_RESOURCE_STATE_INDEX_BUFFER, &mut pending_bars)?;
 
     let stem_lower = path.file_stem().map_or_else(String::new, |s| s.to_string_lossy().to_ascii_lowercase());
     let canonical_smrao = (flags & VIMESH_FLAG_CANONICAL_SMRAO) != 0;
+    let canon_dir = std::fs::canonicalize(dir).ok()?;
     let mut sibling_red_mask: Option<Option<DecodedImage>> = None;
 
     let mut submeshes = Vec::with_capacity(sc);
@@ -2178,6 +2470,10 @@ fn load_vimesh(device: &ID3D12Device, list: &HostList, path_str: &str) -> Option
         let first_index = rd_u32(sm_slice, so);
         let index_count = rd_u32(sm_slice, so + 4);
         if index_count % 3 != 0 || u64::from(first_index).saturating_add(u64::from(index_count)) > ic as u64 {
+            if !pending_bars.is_empty() {
+                // SAFETY: all referenced resources are retained by `list.keep`.
+                unsafe { list.list.ResourceBarrier(&pending_bars) };
+            }
             return None;
         }
         let sm_flags = rd_u32(sm_slice, so + 8);
@@ -2217,34 +2513,72 @@ fn load_vimesh(device: &ID3D12Device, list: &HostList, path_str: &str) -> Option
             )
         };
 
-        let load_kind = |tex_path: &Path, kind: TexKind| -> Option<GpuTex> {
-            let img = decode_png(tex_path)?;
-            let (tex, _up) = upload_texture(device, list, &img, kind)?;
-            Some(tex)
+        let mut load_kind = |tex_path: &Path, kind: TexKind| -> Option<GpuTex> {
+            let tag = match kind {
+                TexKind::SrgbColor => 0u8,
+                TexKind::NormalMap => 1u8,
+                TexKind::LinearData => 2u8,
+            };
+            let key = (tex_path.to_path_buf(), tag);
+            if let Some(cached) = tex_cache.get(&key) {
+                return cached.clone();
+            }
+            let uploaded = decode_png(tex_path).and_then(|img| {
+                let (mut tex, _) = upload_texture_batched(device, list, &img, kind, Some(&mut pending_bars))?;
+                tex.cpu_srv = static_srvs.alloc_tex(device, &tex);
+                Some(tex)
+            });
+            tex_cache.insert(key, uploaded.clone());
+            uploaded
         };
 
         let tex_d = if !name_d.is_empty() {
-            safe_child_filename(dir, &name_d).and_then(|p| load_kind(&p, TexKind::SrgbColor))
+            safe_child_filename_cached(&canon_dir, dir, &name_d).and_then(|p| load_kind(&p, TexKind::SrgbColor))
         } else if !is_v2 {
             discover_sibling_diffuse(dir, &stem_lower).and_then(|p| load_kind(&p, TexKind::SrgbColor))
         } else {
             None
         };
-        let tex_n = safe_child_filename(dir, &name_n).and_then(|p| load_kind(&p, TexKind::NormalMap));
-        let tex_e = safe_child_filename(dir, &name_e).and_then(|p| load_kind(&p, TexKind::SrgbColor));
+        let tex_n = safe_child_filename_cached(&canon_dir, dir, &name_n).and_then(|p| load_kind(&p, TexKind::NormalMap));
+        let tex_e = safe_child_filename_cached(&canon_dir, dir, &name_e).and_then(|p| load_kind(&p, TexKind::SrgbColor));
         // Masks stay `SrgbColor` because Styles 1/2/3/5/8 multiply `mask_rgb` directly into linear color.
-        let img_m = safe_child_filename(dir, &name_m).and_then(|p| decode_png(&p));
-        let tex_m = img_m.as_ref().and_then(|img| upload_texture(device, list, img, TexKind::SrgbColor).map(|(tex, _)| tex));
+        let path_m = safe_child_filename_cached(&canon_dir, dir, &name_m);
+        let mut img_m_lazy: Option<Option<DecodedImage>> = None;
+        let tex_m = path_m.as_deref().and_then(|pm| {
+            let key = (pm.to_path_buf(), 0u8);
+            if let Some(cached) = tex_cache.get(&key) {
+                return cached.clone();
+            }
+            let decoded = decode_png(pm);
+            let uploaded = decoded.as_ref().and_then(|img| {
+                let (mut tex, _) = upload_texture_batched(device, list, img, TexKind::SrgbColor, Some(&mut pending_bars))?;
+                tex.cpu_srv = static_srvs.alloc_tex(device, &tex);
+                Some(tex)
+            });
+            tex_cache.insert(key, uploaded.clone());
+            img_m_lazy = Some(decoded);
+            uploaded
+        });
 
         let mut tex_s_packing = SpecPacking::Smr;
-        let tex_s = safe_child_filename(dir, &name_s)
-            .and_then(|p| decode_png(&p))
-            .and_then(|mut simg| {
+        let tex_s = safe_child_filename_cached(&canon_dir, dir, &name_s).and_then(|p| {
+            let use_sibling = path_m.is_none() && name_m.is_empty() && name_e.is_empty();
+            let key = (
+                p.clone(),
+                path_m.clone(),
+                canonical_smrao,
+                use_sibling.then(|| stem_lower.clone()),
+            );
+            if let Some((cached_tex, cached_pack)) = spec_cache.get(&key) {
+                tex_s_packing = *cached_pack;
+                return cached_tex.clone();
+            }
+            let uploaded = decode_png(&p).and_then(|mut simg| {
                 if !canonical_smrao {
                     let mode = classify_spec_packing(&simg.rgba);
                     let red_mask = if mode == SpecPacking::Srao {
-                        if let Some(ref im) = img_m {
-                            Some(im)
+                        if let Some(pm) = path_m.as_deref() {
+                            img_m_lazy.get_or_insert_with(|| decode_png(pm)).as_ref()
                         } else if name_m.is_empty() && name_e.is_empty() {
                             sibling_red_mask.get_or_insert_with(|| discover_sibling_red_mask(dir, &stem_lower)).as_ref()
                         } else {
@@ -2255,10 +2589,19 @@ fn load_vimesh(device: &ID3D12Device, list: &HostList, path_str: &str) -> Option
                     };
                     tex_s_packing = canonicalize_spec_image(&mut simg, Some(mode), red_mask);
                 }
-                upload_texture(device, list, &simg, TexKind::LinearData).map(|(tex, _)| tex)
+                let (mut tex, _) = upload_texture_batched(device, list, &simg, TexKind::LinearData, Some(&mut pending_bars))?;
+                tex.cpu_srv = static_srvs.alloc_tex(device, &tex);
+                Some(tex)
             });
+            spec_cache.insert(key, (uploaded.clone(), tex_s_packing));
+            uploaded
+        });
 
         submeshes.push(GpuSubmesh { first_index, index_count, defaults, tex_s_packing, tex_d, tex_n, tex_e, tex_s, tex_m });
+    }
+    if !pending_bars.is_empty() {
+        // SAFETY: every resource referenced in `pending_bars` is live and retained by `list.keep`.
+        unsafe { list.list.ResourceBarrier(&pending_bars) };
     }
 
     let mut bones = Vec::with_capacity(bc);
@@ -2300,9 +2643,9 @@ fn load_vimesh(device: &ID3D12Device, list: &HostList, path_str: &str) -> Option
     for k in 0..(af * bc) {
         let ko = k * 40;
         anim_keys.push(VimeshKey {
-            pos: [rd_f32(a_slice, ko), rd_f32(a_slice, ko + 4), rd_f32(a_slice, ko + 8)],
-            quat: [rd_f32(a_slice, ko + 12), rd_f32(a_slice, ko + 16), rd_f32(a_slice, ko + 20), rd_f32(a_slice, ko + 24)],
-            scale: [rd_f32(a_slice, ko + 28), rd_f32(a_slice, ko + 32), rd_f32(a_slice, ko + 36)],
+            pos: sanitize_vec3([rd_f32(a_slice, ko), rd_f32(a_slice, ko + 4), rd_f32(a_slice, ko + 8)], [0.0; 3]),
+            quat: q_norm([rd_f32(a_slice, ko + 12), rd_f32(a_slice, ko + 16), rd_f32(a_slice, ko + 20), rd_f32(a_slice, ko + 24)]),
+            scale: sanitize_vec3([rd_f32(a_slice, ko + 28), rd_f32(a_slice, ko + 32), rd_f32(a_slice, ko + 36)], [1.0; 3]),
         });
     }
 
@@ -2335,12 +2678,28 @@ fn load_vimesh(device: &ID3D12Device, list: &HostList, path_str: &str) -> Option
     })
 }
 
-fn eval_skin(m: &GpuMesh, t_s: f32, loop_anim: bool) -> [M4; MAX_BONES] {
-    let mut out = [m4_identity(); MAX_BONES];
+/// Evaluates skeletal skinning matrices for `0..m.bones.len()` directly into
+/// `out_ptr` (mapped upload ring) using reusable scratch `anim_w` without
+/// zeroing/copying 32 KB on the stack.
+///
+/// # Safety
+/// `out_ptr` must be valid for writing `MAX_BONES` `M4` matrices (16 KiB).
+unsafe fn eval_skin_into(
+    m: &GpuMesh,
+    t_s: f32,
+    loop_anim: bool,
+    anim_w: &mut [M4; MAX_BONES],
+    out_ptr: *mut M4,
+) {
     let nb = m.bones.len();
     let nf = m.anim_frames;
     if nb == 0 || nb > MAX_BONES || nf == 0 || m.anim_keys.len() < (nf as usize).saturating_mul(nb) {
-        return out;
+        let id = m4_identity();
+        for b in 0..MAX_BONES {
+            // SAFETY: caller guarantees `MAX_BONES` writable slots.
+            unsafe { out_ptr.add(b).write(id) };
+        }
+        return;
     }
     let t_safe = if t_s.is_finite() && t_s > 0.0 { f64::from(t_s) } else { 0.0 };
     let loop_start = m.loop_start_frame.min(nf.saturating_sub(1));
@@ -2367,27 +2726,92 @@ fn eval_skin(m: &GpuMesh, t_s: f32, loop_anim: bool) -> [M4; MAX_BONES] {
         (i0, i1, ((fpos - fpos.floor()) as f32).clamp(0.0, 1.0))
     };
 
-    let mut anim_w = [m4_identity(); MAX_BONES];
-    for b in 0..nb {
-        let k0 = m.anim_keys[(f0 as usize) * nb + b];
-        let k1 = m.anim_keys[(f1 as usize) * nb + b];
-        let p = [
-            k0.pos[0] + (k1.pos[0] - k0.pos[0]) * frac,
-            k0.pos[1] + (k1.pos[1] - k0.pos[1]) * frac,
-            k0.pos[2] + (k1.pos[2] - k0.pos[2]) * frac,
-        ];
-        let q = q_slerp(k0.quat, k1.quat, frac);
-        let sc = [
-            k0.scale[0] + (k1.scale[0] - k0.scale[0]) * frac,
-            k0.scale[1] + (k1.scale[1] - k0.scale[1]) * frac,
-            k0.scale[2] + (k1.scale[2] - k0.scale[2]) * frac,
-        ];
-        let loc = m4_trs(p, q, sc);
-        let par = m.bones[b].parent;
-        anim_w[b] = if par >= 0 && (par as usize) < b { m4_mul(&loc, &anim_w[par as usize]) } else { loc };
-        out[b] = m4_mul(&m.inv_bind[b], &anim_w[b]);
+    #[inline(always)]
+    fn m4_mul_affine(a: &M4, b: &M4) -> M4 {
+        let mut r = [[0.0f32; 4]; 4];
+        for i in 0..3 {
+            r[i][0] = a[i][0] * b[0][0] + a[i][1] * b[1][0] + a[i][2] * b[2][0];
+            r[i][1] = a[i][0] * b[0][1] + a[i][1] * b[1][1] + a[i][2] * b[2][1];
+            r[i][2] = a[i][0] * b[0][2] + a[i][1] * b[1][2] + a[i][2] * b[2][2];
+        }
+        r[3][0] = a[3][0] * b[0][0] + a[3][1] * b[1][0] + a[3][2] * b[2][0] + b[3][0];
+        r[3][1] = a[3][0] * b[0][1] + a[3][1] * b[1][1] + a[3][2] * b[2][1] + b[3][1];
+        r[3][2] = a[3][0] * b[0][2] + a[3][1] * b[1][2] + a[3][2] * b[2][2] + b[3][2];
+        r[3][3] = 1.0;
+        r
     }
-    out
+
+    #[inline(always)]
+    fn q_nlerp_or_slerp_unit(a: [f32; 4], mut b: [f32; 4], t: f32) -> [f32; 4] {
+        let mut d = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+        if !d.is_finite() || !t.is_finite() {
+            return a;
+        }
+        if d < 0.0 {
+            d = -d;
+            b = [-b[0], -b[1], -b[2], -b[3]];
+        }
+        // Shortest-arc NLERP matches slerp to <0.05 deg when |dot| >= 0.9,
+        // avoiding acos + 2*sin per bone.
+        if d >= 0.9 {
+            return q_norm([
+                a[0] + (b[0] - a[0]) * t,
+                a[1] + (b[1] - a[1]) * t,
+                a[2] + (b[2] - a[2]) * t,
+                a[3] + (b[3] - a[3]) * t,
+            ]);
+        }
+        let th = d.clamp(-1.0, 1.0).acos();
+        let s = th.sin();
+        let wa = ((1.0 - t) * th).sin() / s;
+        let wb = (t * th).sin() / s;
+        q_norm([
+            a[0] * wa + b[0] * wb,
+            a[1] * wa + b[1] * wb,
+            a[2] * wa + b[2] * wb,
+            a[3] * wa + b[3] * wb,
+        ])
+    }
+
+    let exact_frame = f0 == f1 || frac <= 1e-6;
+    let base0 = (f0 as usize) * nb;
+    let base1 = (f1 as usize) * nb;
+    for b in 0..nb {
+        let k0 = m.anim_keys[base0 + b];
+        let loc = if exact_frame {
+            m4_trs_unit(k0.pos, k0.quat, k0.scale)
+        } else {
+            let k1 = m.anim_keys[base1 + b];
+            let p = [
+                k0.pos[0] + (k1.pos[0] - k0.pos[0]) * frac,
+                k0.pos[1] + (k1.pos[1] - k0.pos[1]) * frac,
+                k0.pos[2] + (k1.pos[2] - k0.pos[2]) * frac,
+            ];
+            let q = q_nlerp_or_slerp_unit(k0.quat, k1.quat, frac);
+            let sc = [
+                k0.scale[0] + (k1.scale[0] - k0.scale[0]) * frac,
+                k0.scale[1] + (k1.scale[1] - k0.scale[1]) * frac,
+                k0.scale[2] + (k1.scale[2] - k0.scale[2]) * frac,
+            ];
+            m4_trs_unit(p, q, sc)
+        };
+        let par = m.bones[b].parent;
+        anim_w[b] = if par >= 0 && (par as usize) < b {
+            m4_mul_affine(&loc, &anim_w[par as usize])
+        } else {
+            loc
+        };
+        // SAFETY: `b < nb <= MAX_BONES` and caller guarantees `MAX_BONES` writable slots.
+        unsafe { out_ptr.add(b).write(m4_mul_affine(&m.inv_bind[b], &anim_w[b])) };
+    }
+    if nb < MAX_BONES {
+        let id = m4_identity();
+        for b in nb..MAX_BONES {
+            // SAFETY: `nb..MAX_BONES` are inside the caller's `MAX_BONES` writable slots;
+            // keeps unused slots deterministic against out-of-range bone indices on recycled ring memory.
+            unsafe { out_ptr.add(b).write(id) };
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2642,70 +3066,84 @@ Texture2D<float4>   gSceneColor  : register(t0);
 Texture2D<float4>   gPrevExp     : register(t1);
 RWTexture2D<float4> gExposureOut : register(u0);
 
-[numthreads(1, 1, 1)]
+groupshared float  sLog[32];
+groupshared float3 sTint[32];
+groupshared float  sTrimLog[32];
+
+// 32-lane parallel exposure reduction: eliminates serialized 32-tap loads and
+// dynamic `float logs[32]` scratch-memory spilling while producing the exact
+// trimmed log-luminance mean (trim 4 darkest + 6 brightest).
+[numthreads(32, 1, 1)]
 void main(uint3 tid : SV_DispatchThreadID) {
+    uint lane = tid.x;
     float exp_bias = (gExposureBias > 1e-3) ? gExposureBias : 1.0;
     if (gHdr == 0) {
-        gExposureOut[int2(0, 0)] = float4(exp_bias, 1.0, 1.0, 1.0);
+        if (lane == 0u) {
+            gExposureOut[int2(0, 0)] = float4(exp_bias, 1.0, 1.0, 1.0);
+        }
         return;
     }
     int w = max((int)gWidth, 1);
     int h = max((int)gHeight, 1);
     float pre_exp = max(gPreExposure, 1e-4);
-    float logs[32];
-    float3 sum_c = float3(0.0, 0.0, 0.0);
-    int k = 0;
+
     // Sample an 8x4 grid restricted to x in [0.12..0.88], y in [0.34..0.88]
     // (character & street zone, excluding the top 34% daytime sky dome).
+    uint gx = lane & 7u;
+    uint gy = lane >> 3u;
+    float fx = lerp(0.12, 0.88, ((float)gx + 0.5) / 8.0);
+    float fy = lerp(0.34, 0.88, ((float)gy + 0.5) / 4.0);
+    int px = clamp((int)(fx * (float)w), 0, w - 1);
+    int py = clamp((int)(fy * (float)h), 0, h - 1);
+
+    float3 raw = gSceneColor.Load(int3(px, py, 0)).rgb;
+    float3 scaled = raw / pre_exp;
+    float3 c = (all(isfinite(raw)) && all(isfinite(scaled))) ? clamp(scaled, 0.0, 400.0) : float3(0.0, 0.0, 0.0);
+    float l = max(dot(c, float3(0.2126, 0.7152, 0.0722)), 1e-4);
+    float my_log = log(l);
+
+    sLog[lane] = my_log;
+    sTint[lane] = min(c / max(l, 1e-3), 3.0);
+    GroupMemoryBarrierWithGroupSync();
+
+    // Parallel rank-count sort with deterministic tie-breaking: zero swaps,
+    // zero dynamic local array indexing.
+    uint rank = 0u;
     [unroll]
-    for (int gy = 0; gy < 4; ++gy) {
-        float fy = lerp(0.34, 0.88, ((float)gy + 0.5) / 4.0);
-        int py = clamp((int)(fy * (float)h), 0, h - 1);
-        [unroll]
-        for (int gx = 0; gx < 8; ++gx) {
-            float fx = lerp(0.12, 0.88, ((float)gx + 0.5) / 8.0);
-            int px = clamp((int)(fx * (float)w), 0, w - 1);
-            float3 raw = gSceneColor.Load(int3(px, py, 0)).rgb;
-            float3 scaled = raw / pre_exp;
-            float3 c = (all(isfinite(raw)) && all(isfinite(scaled))) ? clamp(scaled, 0.0, 400.0) : float3(0.0, 0.0, 0.0);
-            float l = max(dot(c, float3(0.2126, 0.7152, 0.0722)), 1e-4);
-            logs[k] = log(l);
-            sum_c += min(c / max(l, 1e-3), 3.0);
-            k += 1;
+    for (uint k = 0u; k < 32u; ++k) {
+        float other = sLog[k];
+        rank += (other < my_log || (other == my_log && k < lane)) ? 1u : 0u;
+    }
+    sTrimLog[lane] = (rank >= 4u && rank < 26u) ? my_log : 0.0;
+    GroupMemoryBarrierWithGroupSync();
+
+    if (lane < 16u) { sTrimLog[lane] += sTrimLog[lane + 16u]; sTint[lane] += sTint[lane + 16u]; }
+    GroupMemoryBarrierWithGroupSync();
+    if (lane < 8u)  { sTrimLog[lane] += sTrimLog[lane + 8u];  sTint[lane] += sTint[lane + 8u];  }
+    GroupMemoryBarrierWithGroupSync();
+    if (lane < 4u)  { sTrimLog[lane] += sTrimLog[lane + 4u];  sTint[lane] += sTint[lane + 4u];  }
+    GroupMemoryBarrierWithGroupSync();
+    if (lane < 2u)  { sTrimLog[lane] += sTrimLog[lane + 2u];  sTint[lane] += sTint[lane + 2u];  }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (lane == 0u) {
+        float mid_l = exp((sTrimLog[0] + sTrimLog[1]) / 22.0);
+        float unexposed_scale = clamp(lerp(1.0, mid_l / 0.18, 0.72), 0.08, 32.0) * exp_bias;
+        float hdr_scale = unexposed_scale * pre_exp;
+        float3 raw_tint = normalize((sTint[0] + sTint[1]) / 32.0 + float3(0.45, 0.45, 0.45)) * 1.73205;
+        float3 env_tint = lerp(float3(1.0, 1.0, 1.0), raw_tint, 0.28);
+        float4 cur = float4(hdr_scale, env_tint.r, env_tint.g, env_tint.b);
+        if (gHasPrev != 0) {
+            float4 prev = gPrevExp.Load(int3(0, 0, 0));
+            float max_exp = max(500.0, 64.0 * pre_exp * exp_bias);
+            if (all(isfinite(prev)) && prev.x > 0.005 && prev.x < max_exp) {
+                float sm_l = exp(lerp(log(prev.x), log(cur.x), 0.18));
+                float3 sm_t = lerp(prev.yzw, cur.yzw, 0.18);
+                cur = float4(sm_l, sm_t);
+            }
         }
+        gExposureOut[int2(0, 0)] = cur;
     }
-    // Sort 32 log-luminance samples so we can trim the 4 darkest and 6 brightest outliers.
-    for (int i = 1; i < 32; ++i) {
-        float v = logs[i];
-        int j = i - 1;
-        [loop]
-        while (j >= 0 && logs[j] > v) {
-            logs[j + 1] = logs[j];
-            j -= 1;
-        }
-        logs[j + 1] = v;
-    }
-    float sum_trim = 0.0;
-    [unroll]
-    for (int m = 4; m < 26; ++m) {
-        sum_trim += logs[m];
-    }
-    float mid_l = exp(sum_trim / 22.0);
-    float unexposed_scale = clamp(lerp(1.0, mid_l / 0.18, 0.72), 0.08, 32.0) * exp_bias;
-    float hdr_scale = unexposed_scale * pre_exp;
-    float3 raw_tint = normalize(sum_c / 32.0 + float3(0.45, 0.45, 0.45)) * 1.73205;
-    float3 env_tint = lerp(float3(1.0, 1.0, 1.0), raw_tint, 0.28);
-    float4 cur = float4(hdr_scale, env_tint.r, env_tint.g, env_tint.b);
-    if (gHasPrev != 0) {
-        float4 prev = gPrevExp.Load(int3(0, 0, 0));
-        float max_exp = max(500.0, 64.0 * pre_exp * exp_bias);
-        if (all(isfinite(prev)) && prev.x > 0.005 && prev.x < max_exp) {
-            float sm_l = exp(lerp(log(prev.x), log(cur.x), 0.18));
-            float3 sm_t = lerp(prev.yzw, cur.yzw, 0.18);
-            cur = float4(sm_l, sm_t);
-        }
-    }
-    gExposureOut[int2(0, 0)] = cur;
 }
 "#;
 
@@ -2771,8 +3209,10 @@ VSOut vs_main(VSIn i) {
         if (wsum > 1e-5) {
             float4 w = i.weights / wsum;
             uint4 bi = min(i.bones, uint4(255u, 255u, 255u, 255u));
-            row_major float4x4 skin = w.x * gBones[bi.x] + w.y * gBones[bi.y]
-                                    + w.z * gBones[bi.z] + w.w * gBones[bi.w];
+            row_major float4x4 skin = w.x * gBones[bi.x];
+            if (w.y > 0.0) skin += w.y * gBones[bi.y];
+            if (w.z > 0.0) skin += w.z * gBones[bi.z];
+            if (w.w > 0.0) skin += w.w * gBones[bi.w];
             M = mul(skin, gWorld);
         }
     }
@@ -2965,7 +3405,8 @@ float4 ps_main(VSOut i, bool isFront : SV_IsFrontFace) : SV_TARGET {
     }
 
     // Winding-invariant front-face normal orientation (handles CCW, legacy CW, and negative mirror).
-    float3 Ng = cross(ddy_fine(i.wpos), ddx_fine(i.wpos));
+    // `gSunDirSpec.w` is a cbuffer uniform, so evaluating fine quad derivatives
+    // only inside the auto-winding branch avoids quad shuffles on known windings.
     float3 N = safe_norm(i.wnrm, float3(0.0, 0.0, 1.0));
     float face_flip;
     if (gSunDirSpec.w > 0.5) {
@@ -2973,9 +3414,22 @@ float4 ps_main(VSOut i, bool isFront : SV_IsFrontFace) : SV_TARGET {
     } else if (gSunDirSpec.w < -0.5) {
         face_flip = isFront ? 1.0 : -1.0;
     } else {
+        float3 Ng = cross(ddy_fine(i.wpos), ddx_fine(i.wpos));
         face_flip = (dot(N, Ng) < 0.0) ? -1.0 : 1.0;
     }
     N *= face_flip;
+
+    int style = (int)round(gEdgeStyle.w);
+    // Hoist Style 0 diffuse alpha-cutout discard before gTexN fetch + TBN math.
+    float4 alb = float4(0.85, 0.85, 0.88, 1.0);
+    float out_alpha = vcol_a;
+    if (style == 0) {
+        if (gTexFlags.x > 0.5) {
+            alb = gTexD.Sample(gSampAniso, uv);
+            out_alpha = alb.a * vcol_a;
+        }
+        if (out_alpha < gDepthPlanes.w) discard;
+    }
 
     float toksvig_len = 1.0;
     if (gDepthExposure.w > 0.5) {
@@ -3007,7 +3461,6 @@ float4 ps_main(VSOut i, bool isFront : SV_IsFrontFace) : SV_TARGET {
     float3 V = safe_norm(gCamPosOpacity.xyz - i.wpos, N);
     float3 L = safe_norm(gSunDirSpec.xyz, float3(0.35, -0.45, 0.82));
     float ndv = saturate(dot(N, V));
-    int style = (int)round(gEdgeStyle.w);
     float bloom_boost = max(gSceneParams.z, 0.1);
 
     // Style 1: Basic translucent ethereal shell
@@ -3142,6 +3595,10 @@ float4 ps_main(VSOut i, bool isFront : SV_IsFrontFace) : SV_TARGET {
     if (style == 5) {
         float edge_fade = pow(ndv, 1.85);
         float v_fade = smoothstep(0.0, 0.10, saturate(i.uv.y)) * (1.0 - smoothstep(0.04, 1.0, saturate(i.uv.y)));
+        // `shape_mod` and `tex_m` are <= 1.0, so discard early before sampling
+        // the effect mask and evaluating two 3-octave 3D FBM noises.
+        float base_mask = edge_fade * v_fade * soft_depth * r_mask * vcol_a;
+        if (gCamPosOpacity.w * base_mask < 0.004) discard;
         float3 m_rgb = float3(1.0, 1.0, 1.0);
         bool has_bound_tex = (gMatFlags.y != 0u) || (gTexFlags.x > 0.5);
         float tex_m = has_bound_tex ? sample_effect_mask(uv, m_rgb) : 1.0;
@@ -3153,7 +3610,7 @@ float4 ps_main(VSOut i, bool isFront : SV_IsFrontFace) : SV_TARGET {
         float is_fire = saturate((gTintGlow.r - gTintGlow.b) * 1.4);
         float shape_mod = lerp(0.84 + 0.16 * turb1, smoothstep(0.18, 0.82, flame_n + (1.0 - saturate(i.uv.y)) * 0.32), is_fire);
 
-        float mask = edge_fade * v_fade * soft_depth * shape_mod * tex_m * r_mask * vcol_a;
+        float mask = base_mask * shape_mod * tex_m;
         float a = saturate(gCamPosOpacity.w * mask);
         if (a < 0.004) discard;
         float3 c_core = tint_to_lin(gTintGlow.rgb) * vcol_rgb * m_rgb;
@@ -3253,9 +3710,7 @@ float4 ps_main(VSOut i, bool isFront : SV_IsFrontFace) : SV_TARGET {
     }
 
     // Style 0: Cook-Torrance Smith-GGX + Karis Split-Sum Analytic Specular/Diffuse IBL + Localized Contact Shadow
-    float4 alb = (gTexFlags.x > 0.5) ? gTexD.Sample(gSampAniso, uv) : float4(0.85, 0.85, 0.88, 1.0);
-    float out_alpha = alb.a * vcol_a;
-    if (out_alpha < gDepthPlanes.w) discard;
+    // (`alb` and `out_alpha` cutout discard were hoisted above `gTexN`.)
     float3 base_alb = alb.rgb * tint_to_lin(gTintGlow.rgb) * vcol_rgb;
 
     float4 s_tap = (gTexFlags.z > 0.5) ? gTexS.Sample(gSampAniso, uv) : float4(0.50, 0.0, 0.45, 1.0);
@@ -3383,17 +3838,18 @@ float4 sample_sprite(float2 uv) {
 float4 ps_main(VSOut i) : SV_TARGET {
     int2 px = clamp(int2(i.pos.xy), int2(0, 0), int2((int)gDepthExposure.x - 1, (int)gDepthExposure.y - 1));
     float title_d = gSceneDepth.Load(int3(px, 0)).x;
-    float z_scene = linearize_depth(title_d);
-    float z_part  = linearize_depth(i.pos.z);
-    float dz = z_scene - z_part;
     float kind = i.extra.x;
     int sprite_mode = (int)round(gTimeMode.y);
     float depth_fade = 1.0;
     if (gTimeMode.w > 0.5) {
+        float dz = linearize_depth(title_d) - linearize_depth(i.pos.z);
         if (dz < -0.14) discard;
         depth_fade = smoothstep(-0.14, -0.02, dz);
     } else {
-        if (dz <= 0.0) discard;
+        // Early raw-depth discard before linearize_depth divisions on occluded particles.
+        bool occluded = (gDepthExposure.w > 0.5) ? (title_d >= i.pos.z) : (title_d <= i.pos.z);
+        if (occluded) discard;
+        float dz = linearize_depth(title_d) - linearize_depth(i.pos.z);
         float req_soft = (i.extra.w > 1e-3) ? i.extra.w : gDepthParams.z;
         float fade_m = (sprite_mode == 4 || (kind > 8.5 && kind < 9.5)) ? min(req_soft, 0.04) : max(req_soft, 0.02);
         depth_fade = smoothstep(0.0, fade_m, dz);
@@ -3568,17 +4024,63 @@ float karis_w(float3 c, float hdr_s) {
     return 1.0 / (1.0 + l / max(hdr_s, 0.05));
 }
 
+groupshared float3 sTile[20][20];
+
 [numthreads(8, 8, 1)]
-void main(uint3 tid : SV_DispatchThreadID) {
-    if (tid.x >= gDstW || tid.y >= gDstH) return;
+void main(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gidx : SV_GroupIndex) {
     float hdr_s = max(gExposureTex.Load(int3(0, 0, 0)).x, 0.04);
     float thresh = hdr_s * max(gParam0, 0.1);
     float knee = 0.5 * thresh;
 
+    if (gSrcW == gDstW * 2u && gSrcH == gDstH * 2u) {
+        int2 base = int2(gid.xy) * 16 - int2(2, 2);
+        int2 max_p = int2((int)gSrcW - 1, (int)gSrcH - 1);
+        for (uint i = gidx; i < 400u; i += 64u) {
+            uint ly = i / 20u;
+            uint lx = i - ly * 20u;
+            int2 sp = clamp(base + int2(lx, ly), int2(0, 0), max_p);
+            sTile[ly][lx] = prefilter_tap(gSrc.Load(int3(sp, 0)).rgb, thresh, knee);
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (tid.x >= gDstW || tid.y >= gDstH) return;
+
+        uint ox = gtid.x * 2u;
+        uint oy = gtid.y * 2u;
+        float3 a = (sTile[oy+0][ox+0] + sTile[oy+0][ox+1] + sTile[oy+1][ox+0] + sTile[oy+1][ox+1]) * 0.25;
+        float3 b = (sTile[oy+0][ox+2] + sTile[oy+0][ox+3] + sTile[oy+1][ox+2] + sTile[oy+1][ox+3]) * 0.25;
+        float3 c = (sTile[oy+0][ox+4] + sTile[oy+0][ox+5] + sTile[oy+1][ox+4] + sTile[oy+1][ox+5]) * 0.25;
+        float3 d = (sTile[oy+1][ox+1] + sTile[oy+1][ox+2] + sTile[oy+2][ox+1] + sTile[oy+2][ox+2]) * 0.25;
+        float3 e = (sTile[oy+1][ox+3] + sTile[oy+1][ox+4] + sTile[oy+2][ox+3] + sTile[oy+2][ox+4]) * 0.25;
+        float3 f = (sTile[oy+2][ox+0] + sTile[oy+2][ox+1] + sTile[oy+3][ox+0] + sTile[oy+3][ox+1]) * 0.25;
+        float3 g = (sTile[oy+2][ox+2] + sTile[oy+2][ox+3] + sTile[oy+3][ox+2] + sTile[oy+3][ox+3]) * 0.25;
+        float3 h = (sTile[oy+2][ox+4] + sTile[oy+2][ox+5] + sTile[oy+3][ox+4] + sTile[oy+3][ox+5]) * 0.25;
+        float3 j = (sTile[oy+3][ox+1] + sTile[oy+3][ox+2] + sTile[oy+4][ox+1] + sTile[oy+4][ox+2]) * 0.25;
+        float3 k = (sTile[oy+3][ox+3] + sTile[oy+3][ox+4] + sTile[oy+4][ox+3] + sTile[oy+4][ox+4]) * 0.25;
+        float3 l = (sTile[oy+4][ox+0] + sTile[oy+4][ox+1] + sTile[oy+5][ox+0] + sTile[oy+5][ox+1]) * 0.25;
+        float3 m = (sTile[oy+4][ox+2] + sTile[oy+4][ox+3] + sTile[oy+5][ox+2] + sTile[oy+5][ox+3]) * 0.25;
+        float3 n = (sTile[oy+4][ox+4] + sTile[oy+4][ox+5] + sTile[oy+5][ox+4] + sTile[oy+5][ox+5]) * 0.25;
+
+        float3 q0 = (d + e + j + k) * 0.25;
+        float3 q1 = (a + b + f + g) * 0.25;
+        float3 q2 = (b + c + g + h) * 0.25;
+        float3 q3 = (f + g + l + m) * 0.25;
+        float3 q4 = (g + h + m + n) * 0.25;
+
+        float w0 = 0.500 * karis_w(q0, hdr_s);
+        float w1 = 0.125 * karis_w(q1, hdr_s);
+        float w2 = 0.125 * karis_w(q2, hdr_s);
+        float w3 = 0.125 * karis_w(q3, hdr_s);
+        float w4 = 0.125 * karis_w(q4, hdr_s);
+        float3 sum = (q0 * w0 + q1 * w1 + q2 * w2 + q3 * w3 + q4 * w4) / max(w0 + w1 + w2 + w3 + w4, 1e-5);
+        gDst[tid.xy] = float4(max(sum, 0.0), 0.0);
+        return;
+    }
+
+    if (tid.x >= gDstW || tid.y >= gDstH) return;
     float2 uv = (float2(tid.xy) + 0.5) / float2(gDstW, gDstH);
     float2 tx = 1.0 / float2(max(gSrcW, 1u), max(gSrcH, 1u));
 
-    // 13-tap Jimenez bilinear downsample with soft-knee threshold + Karis firefly suppression
+    // Fallback 13-tap Jimenez bilinear downsample for odd render dimensions
     float3 a = prefilter_tap(gSrc.SampleLevel(gLinClamp, uv + float2(-2.0, -2.0) * tx, 0).rgb, thresh, knee);
     float3 b = prefilter_tap(gSrc.SampleLevel(gLinClamp, uv + float2( 0.0, -2.0) * tx, 0).rgb, thresh, knee);
     float3 c = prefilter_tap(gSrc.SampleLevel(gLinClamp, uv + float2( 2.0, -2.0) * tx, 0).rgb, thresh, knee);
@@ -3724,16 +4226,23 @@ void main(uint3 tid : SV_DispatchThreadID) {
         prop = float4(0.0, 0.0, 0.0, 0.0);
     }
     float2 uv = (float2(tid.xy) + 0.5) / float2(gWidth, gHeight);
-    float3 bloom = (gBloomStrength > 1e-4)
-        ? max(gBloomMip0.SampleLevel(gLinClamp, uv, 0).rgb, 0.0) * gBloomStrength
-        : float3(0.0, 0.0, 0.0);
+    float3 bloom = float3(0.0, 0.0, 0.0);
+    [branch] if (gBloomStrength > 1e-4) {
+        bloom = max(gBloomMip0.SampleLevel(gLinClamp, uv, 0).rgb, 0.0) * gBloomStrength;
+    }
 
-    float hdr_scale = max(gExposureTex.Load(int3(0, 0, 0)).x, 0.04);
     float a = saturate(prop.a);
     float3 prop_hdr = max(prop.rgb, 0.0) + bloom;
 
     // Chroma-preserving incandescent white-hot core shift
     float peak = max(prop_hdr.r, max(prop_hdr.g, prop_hdr.b));
+    if (a < 1e-4 && peak < 1e-5) {
+        float3 passthrough = (gHdr != 0) ? clamp(base.rgb, 0.0, 65000.0) : saturate(base.rgb);
+        gOut[tid.xy] = float4(passthrough, base.a);
+        gReactiveOut[tid.xy] = (gHasTitleReactive != 0) ? gTitleReactive.SampleLevel(gLinClamp, uv, 0) : 0.0;
+        return;
+    }
+    float hdr_scale = max(gExposureTex.Load(int3(0, 0, 0)).x, 0.04);
     float core_shift = saturate((peak - hdr_scale * 5.0) / max(hdr_scale * 10.0, 1.0)) * 0.18;
     prop_hdr = lerp(prop_hdr, peak.xxx, core_shift);
 
@@ -3873,10 +4382,102 @@ pub(crate) struct Output {
     pub(crate) reactive: ID3D12Resource,
 }
 
+const STATIC_SRV_CAP: u32 = 4096;
+const STATIC_SRV_WHITE: u32 = 0;
+const STATIC_SRV_BLACK: u32 = 1;
+const STATIC_SRV_DEPTH: u32 = 2;
+const STATIC_SRV_EXP: u32 = 3;
+const STATIC_SRV_FIRST_DYNAMIC: u32 = 4;
+
+/// Non-shader-visible CPU descriptor heap caching static texture SRVs so
+/// per-draw recording uses `CopyDescriptorsSimple` instead of `CreateShaderResourceView`.
+struct StaticSrvHeap {
+    _heap: ID3D12DescriptorHeap,
+    cpu_start: D3D12_CPU_DESCRIPTOR_HANDLE,
+    stride: usize,
+    cursor: u32,
+}
+
+impl StaticSrvHeap {
+    fn new(device: &ID3D12Device, stride: u32) -> Option<Self> {
+        let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: STATIC_SRV_CAP,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            NodeMask: 0,
+        };
+        // SAFETY: non-shader-visible CPU descriptor heap creation and start query.
+        unsafe {
+            let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&desc).ok()?;
+            let cpu_start = heap.GetCPUDescriptorHandleForHeapStart();
+            Some(Self { _heap: heap, cpu_start, stride: stride as usize, cursor: STATIC_SRV_FIRST_DYNAMIC })
+        }
+    }
+
+    #[inline]
+    fn slot(&self, idx: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.cpu_start.ptr + (idx as usize) * self.stride }
+    }
+
+    fn alloc_tex(&mut self, device: &ID3D12Device, tex: &GpuTex) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        if self.cursor >= STATIC_SRV_CAP {
+            return None;
+        }
+        let h = self.slot(self.cursor);
+        self.cursor += 1;
+        write_srv(device, h, &tex.res, tex.srv_format, tex.mip_levels);
+        Some(h)
+    }
+
+    fn reset_dynamic(&mut self) {
+        self.cursor = STATIC_SRV_FIRST_DYNAMIC;
+    }
+}
+
+struct DepthPsos {
+    mesh_opaque_none: ID3D12PipelineState,
+    mesh_opaque_back: ID3D12PipelineState,
+    mesh_opaque_front: ID3D12PipelineState,
+    mesh_premul_none: ID3D12PipelineState,
+    mesh_premul_back: ID3D12PipelineState,
+    mesh_premul_front: ID3D12PipelineState,
+    mesh_add: ID3D12PipelineState,
+    pt_add: ID3D12PipelineState,
+    pt_premul: ID3D12PipelineState,
+}
+
+struct InstDrawData {
+    world: M4,
+    opacity: f32,
+    tint: [f32; 3],
+    untex_glow: f32,
+    edge_rgb: [f32; 3],
+    uv_scale_pan: [f32; 4],
+    pbr_params: [f32; 4],
+    bloom_rim: [f32; 2],
+    anim_time_s: f32,
+    anim_loop: bool,
+    world_det_sign: f32,
+    winding_sign: f32,
+    use_skin: bool,
+}
+
+struct DrawCmd {
+    inst_idx: u32,
+    sub_idx: u16,
+    style: u8,
+    pso_key: u8,
+    blend: ResolvedMeshBlend,
+    mat_flags: u32,
+    emissive_boost: f32,
+    dist2: f32,
+}
+
 struct Targets {
     w: u32,
     h: u32,
     color_fmt: DXGI_FORMAT,
+    bloom_fmt: DXGI_FORMAT,
     props: ID3D12Resource,
     depth: ID3D12Resource,
     out_color: ID3D12Resource,
@@ -3888,6 +4489,8 @@ struct Targets {
     bloom_up: [ID3D12Resource; BLOOM_MIPS - 1],
     bloom_dims: [(u32, u32); BLOOM_MIPS],
     out_valid: bool,
+    scratch_primed: bool,
+    bloom_primed: bool,
 }
 
 struct RingSlice {
@@ -3954,25 +4557,12 @@ impl UploadRing {
 struct GpuState {
     device: ID3D12Device,
     mesh_rs: ID3D12RootSignature,
-    pso_mesh_opaque_none: ID3D12PipelineState,
-    pso_mesh_opaque_back: ID3D12PipelineState,
-    pso_mesh_opaque_front: ID3D12PipelineState,
-    pso_mesh_premul_none: ID3D12PipelineState,
-    pso_mesh_premul_back: ID3D12PipelineState,
-    pso_mesh_premul_front: ID3D12PipelineState,
-    pso_mesh_add: ID3D12PipelineState,
-    pso_mesh_opaque_none_inv: ID3D12PipelineState,
-    pso_mesh_opaque_back_inv: ID3D12PipelineState,
-    pso_mesh_opaque_front_inv: ID3D12PipelineState,
-    pso_mesh_premul_none_inv: ID3D12PipelineState,
-    pso_mesh_premul_back_inv: ID3D12PipelineState,
-    pso_mesh_premul_front_inv: ID3D12PipelineState,
-    pso_mesh_add_inv: ID3D12PipelineState,
     pt_rs: ID3D12RootSignature,
-    pso_pt_add: ID3D12PipelineState,
-    pso_pt_premul: ID3D12PipelineState,
-    pso_pt_add_inv: ID3D12PipelineState,
-    pso_pt_premul_inv: ID3D12PipelineState,
+    vs_mesh: Vec<u8>,
+    ps_mesh: Vec<u8>,
+    vs_pt: Vec<u8>,
+    ps_pt: Vec<u8>,
+    depth_psos: [Option<DepthPsos>; 2],
     exp_rs: ID3D12RootSignature,
     pso_exp: ID3D12PipelineState,
     bloom_rs: ID3D12RootSignature,
@@ -3982,22 +4572,34 @@ struct GpuState {
     comp_rs: ID3D12RootSignature,
     pso_comp: ID3D12PipelineState,
     desc_heap: ID3D12DescriptorHeap,
+    static_srvs: StaticSrvHeap,
     rtv_heap: ID3D12DescriptorHeap,
     dsv_heap: ID3D12DescriptorHeap,
     desc_cpu_start: D3D12_CPU_DESCRIPTOR_HANDLE,
     desc_gpu_start: D3D12_GPU_DESCRIPTOR_HANDLE,
     desc_stride: u32,
     desc_cursor: u32,
+    bloom_fmt: DXGI_FORMAT,
     cb_ring: UploadRing,
     pt_vb_ring: UploadRing,
+    identity_bones: ID3D12Resource,
+    identity_bones_gpu: u64,
     white_tex: GpuTex,
     black_tex: GpuTex,
     zero_r8: ID3D12Resource,
     targets: Option<Targets>,
     mesh_cache: HashMap<String, Option<GpuMesh>>,
+    tex_cache: HashMap<(PathBuf, u8), Option<GpuTex>>,
+    spec_cache: HashMap<(PathBuf, Option<PathBuf>, bool, Option<String>), (Option<GpuTex>, SpecPacking)>,
     fx_cache: HashMap<String, Option<(GpuTex, u32)>>,
     mask_cache: HashMap<String, Option<GpuTex>>,
-    mask_path_cache: HashMap<(String, String), Option<String>>,
+    mask_path_cache: HashMap<String, HashMap<String, Option<String>>>,
+    anim_w: Box<[M4; MAX_BONES]>,
+    inst_data: Vec<InstDrawData>,
+    opaque_draws: Vec<DrawCmd>,
+    trans_draws: Vec<DrawCmd>,
+    inst_bones_gpu: Vec<Option<u64>>,
+    pt_batch_verts: Vec<PtVert>,
     cache_gen: u32,
     frame_seq: u64,
 }
@@ -4344,62 +4946,8 @@ fn compile_stage(src: &str, entry: windows::core::PCSTR, target: windows::core::
     }
 }
 
-fn init_gpu(device: &ID3D12Device, list: &HostList) -> Option<GpuState> {
-    let vs_mesh = compile_stage(MESH_HLSL, s!("vs_main"), s!("vs_5_0"), "mesh_vs")?;
-    let ps_mesh = compile_stage(MESH_HLSL, s!("ps_main"), s!("ps_5_0"), "mesh_ps")?;
-    let vs_pt = compile_stage(PARTICLE_HLSL, s!("vs_main"), s!("vs_5_0"), "particle_vs")?;
-    let ps_pt = compile_stage(PARTICLE_HLSL, s!("ps_main"), s!("ps_5_0"), "particle_ps")?;
-    let cs_exp = compile_stage(EXPOSURE_HLSL, s!("main"), s!("cs_5_0"), "exposure_cs")?;
-    let cs_bpre = compile_stage(BLOOM_PREFILTER_HLSL, s!("main"), s!("cs_5_0"), "bloom_prefilter_cs")?;
-    let cs_bdown = compile_stage(BLOOM_DOWN_HLSL, s!("main"), s!("cs_5_0"), "bloom_down_cs")?;
-    let cs_bup = compile_stage(BLOOM_UP_HLSL, s!("main"), s!("cs_5_0"), "bloom_up_cs")?;
-    let cs_comp = compile_stage(COMPOSITE_HLSL, s!("main"), s!("cs_5_0"), "composite_cs")?;
-
-    let (mesh_srv_r, mut mesh_srv_p) = root_param_srv_table(0, 7);
-    mesh_srv_p.Anonymous.DescriptorTable.pDescriptorRanges = &mesh_srv_r;
-    let mesh_params = [
-        crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_CBV, 0),
-        crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_CBV, 1),
-        mesh_srv_p,
-    ];
-    let mesh_samps = [
-        static_sampler(0, D3D12_FILTER_ANISOTROPIC, D3D12_TEXTURE_ADDRESS_MODE_WRAP, 8, D3D12_SHADER_VISIBILITY_PIXEL),
-        static_sampler(1, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, 1, D3D12_SHADER_VISIBILITY_PIXEL),
-    ];
-    let mesh_rs = serialize_root_sig(device, &mesh_params, &mesh_samps, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT)?;
-
-    let (pt_srv_r, mut pt_srv_p) = root_param_srv_table(0, 3);
-    pt_srv_p.Anonymous.DescriptorTable.pDescriptorRanges = &pt_srv_r;
-    let pt_params = [crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_CBV, 0), pt_srv_p];
-    let pt_samps = [
-        static_sampler(0, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, 1, D3D12_SHADER_VISIBILITY_PIXEL),
-        static_sampler(1, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_WRAP, 1, D3D12_SHADER_VISIBILITY_PIXEL),
-    ];
-    let pt_rs = serialize_root_sig(device, &pt_params, &pt_samps, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT)?;
-
-    let (exp_srv_r, mut exp_srv_p) = root_param_srv_table(0, 2);
-    exp_srv_p.Anonymous.DescriptorTable.pDescriptorRanges = &exp_srv_r;
-    let (exp_uav_r, mut exp_uav_p) = root_param_uav_table(0, 1);
-    exp_uav_p.Anonymous.DescriptorTable.pDescriptorRanges = &exp_uav_r;
-    let exp_params = [crate::host::root_param_constants(0, 8), exp_srv_p, exp_uav_p];
-    let exp_rs = serialize_root_sig(device, &exp_params, &[], D3D12_ROOT_SIGNATURE_FLAG_NONE)?;
-
-    let (bl_srv_r, mut bl_srv_p) = root_param_srv_table(0, 2);
-    bl_srv_p.Anonymous.DescriptorTable.pDescriptorRanges = &bl_srv_r;
-    let (bl_uav_r, mut bl_uav_p) = root_param_uav_table(0, 1);
-    bl_uav_p.Anonymous.DescriptorTable.pDescriptorRanges = &bl_uav_r;
-    let bl_params = [crate::host::root_param_constants(0, 8), bl_srv_p, bl_uav_p];
-    let bl_samps = [static_sampler(0, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, 1, D3D12_SHADER_VISIBILITY_ALL)];
-    let bloom_rs = serialize_root_sig(device, &bl_params, &bl_samps, D3D12_ROOT_SIGNATURE_FLAG_NONE)?;
-
-    let (cp_srv_r, mut cp_srv_p) = root_param_srv_table(0, 5);
-    cp_srv_p.Anonymous.DescriptorTable.pDescriptorRanges = &cp_srv_r;
-    let (cp_uav_r, mut cp_uav_p) = root_param_uav_table(0, 2);
-    cp_uav_p.Anonymous.DescriptorTable.pDescriptorRanges = &cp_uav_r;
-    let cp_params = [crate::host::root_param_constants(0, 8), cp_srv_p, cp_uav_p];
-    let comp_rs = serialize_root_sig(device, &cp_params, &bl_samps, D3D12_ROOT_SIGNATURE_FLAG_NONE)?;
-
-    let mesh_layout = [
+fn mesh_input_layout() -> [D3D12_INPUT_ELEMENT_DESC; 7] {
+    [
         D3D12_INPUT_ELEMENT_DESC {
             SemanticName: s!("POSITION"),
             Format: DXGI_FORMAT_R32G32B32_FLOAT,
@@ -4449,8 +4997,11 @@ fn init_gpu(device: &ID3D12Device, list: &HostList) -> Option<GpuState> {
             InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
             ..Default::default()
         },
-    ];
-    let pt_layout = [
+    ]
+}
+
+fn pt_input_layout() -> [D3D12_INPUT_ELEMENT_DESC; 5] {
+    [
         D3D12_INPUT_ELEMENT_DESC {
             SemanticName: s!("POSITION"),
             Format: DXGI_FORMAT_R32G32B32_FLOAT,
@@ -4489,31 +5040,184 @@ fn init_gpu(device: &ID3D12Device, list: &HostList) -> Option<GpuState> {
             InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
             ..Default::default()
         },
-    ];
+    ]
+}
 
-    let pso_mesh_opaque_none = make_gfx_pso(device, &mesh_rs, &vs_mesh, &ps_mesh, &mesh_layout, blend_opaque(), D3D12_CULL_MODE_NONE, true, false)?;
-    let pso_mesh_opaque_back = make_gfx_pso(device, &mesh_rs, &vs_mesh, &ps_mesh, &mesh_layout, blend_opaque(), D3D12_CULL_MODE_BACK, true, false)?;
-    let pso_mesh_opaque_front = make_gfx_pso(device, &mesh_rs, &vs_mesh, &ps_mesh, &mesh_layout, blend_opaque(), D3D12_CULL_MODE_FRONT, true, false)?;
-    let pso_mesh_premul_none = make_gfx_pso(device, &mesh_rs, &vs_mesh, &ps_mesh, &mesh_layout, blend_premul(), D3D12_CULL_MODE_NONE, false, false)?;
-    let pso_mesh_premul_back = make_gfx_pso(device, &mesh_rs, &vs_mesh, &ps_mesh, &mesh_layout, blend_premul(), D3D12_CULL_MODE_BACK, false, false)?;
-    let pso_mesh_premul_front = make_gfx_pso(device, &mesh_rs, &vs_mesh, &ps_mesh, &mesh_layout, blend_premul(), D3D12_CULL_MODE_FRONT, false, false)?;
-    let pso_mesh_add = make_gfx_pso(device, &mesh_rs, &vs_mesh, &ps_mesh, &mesh_layout, blend_add(), D3D12_CULL_MODE_NONE, false, false)?;
-    let pso_mesh_opaque_none_inv = make_gfx_pso(device, &mesh_rs, &vs_mesh, &ps_mesh, &mesh_layout, blend_opaque(), D3D12_CULL_MODE_NONE, true, true)?;
-    let pso_mesh_opaque_back_inv = make_gfx_pso(device, &mesh_rs, &vs_mesh, &ps_mesh, &mesh_layout, blend_opaque(), D3D12_CULL_MODE_BACK, true, true)?;
-    let pso_mesh_opaque_front_inv = make_gfx_pso(device, &mesh_rs, &vs_mesh, &ps_mesh, &mesh_layout, blend_opaque(), D3D12_CULL_MODE_FRONT, true, true)?;
-    let pso_mesh_premul_none_inv = make_gfx_pso(device, &mesh_rs, &vs_mesh, &ps_mesh, &mesh_layout, blend_premul(), D3D12_CULL_MODE_NONE, false, true)?;
-    let pso_mesh_premul_back_inv = make_gfx_pso(device, &mesh_rs, &vs_mesh, &ps_mesh, &mesh_layout, blend_premul(), D3D12_CULL_MODE_BACK, false, true)?;
-    let pso_mesh_premul_front_inv = make_gfx_pso(device, &mesh_rs, &vs_mesh, &ps_mesh, &mesh_layout, blend_premul(), D3D12_CULL_MODE_FRONT, false, true)?;
-    let pso_mesh_add_inv = make_gfx_pso(device, &mesh_rs, &vs_mesh, &ps_mesh, &mesh_layout, blend_add(), D3D12_CULL_MODE_NONE, false, true)?;
-    let pso_pt_add = make_gfx_pso(device, &pt_rs, &vs_pt, &ps_pt, &pt_layout, blend_add(), D3D12_CULL_MODE_NONE, false, false)?;
-    let pso_pt_premul = make_gfx_pso(device, &pt_rs, &vs_pt, &ps_pt, &pt_layout, blend_premul(), D3D12_CULL_MODE_NONE, false, false)?;
-    let pso_pt_add_inv = make_gfx_pso(device, &pt_rs, &vs_pt, &ps_pt, &pt_layout, blend_add(), D3D12_CULL_MODE_NONE, false, true)?;
-    let pso_pt_premul_inv = make_gfx_pso(device, &pt_rs, &vs_pt, &ps_pt, &pt_layout, blend_premul(), D3D12_CULL_MODE_NONE, false, true)?;
-    let pso_exp = make_cs_pso(device, &exp_rs, &cs_exp)?;
-    let pso_bloom_pre = make_cs_pso(device, &bloom_rs, &cs_bpre)?;
-    let pso_bloom_down = make_cs_pso(device, &bloom_rs, &cs_bdown)?;
-    let pso_bloom_up = make_cs_pso(device, &bloom_rs, &cs_bup)?;
-    let pso_comp = make_cs_pso(device, &comp_rs, &cs_comp)?;
+fn build_depth_psos(
+    device: &ID3D12Device,
+    mesh_rs: &ID3D12RootSignature,
+    pt_rs: &ID3D12RootSignature,
+    vs_mesh: &[u8],
+    ps_mesh: &[u8],
+    vs_pt: &[u8],
+    ps_pt: &[u8],
+    depth_inverted: bool,
+) -> Option<DepthPsos> {
+    std::thread::scope(|sc| {
+        let j0 = sc.spawn(|| make_gfx_pso(device, mesh_rs, vs_mesh, ps_mesh, &mesh_input_layout(), blend_opaque(), D3D12_CULL_MODE_NONE, true, depth_inverted));
+        let j1 = sc.spawn(|| make_gfx_pso(device, mesh_rs, vs_mesh, ps_mesh, &mesh_input_layout(), blend_opaque(), D3D12_CULL_MODE_BACK, true, depth_inverted));
+        let j2 = sc.spawn(|| make_gfx_pso(device, mesh_rs, vs_mesh, ps_mesh, &mesh_input_layout(), blend_opaque(), D3D12_CULL_MODE_FRONT, true, depth_inverted));
+        let j3 = sc.spawn(|| make_gfx_pso(device, mesh_rs, vs_mesh, ps_mesh, &mesh_input_layout(), blend_premul(), D3D12_CULL_MODE_NONE, false, depth_inverted));
+        let j4 = sc.spawn(|| make_gfx_pso(device, mesh_rs, vs_mesh, ps_mesh, &mesh_input_layout(), blend_premul(), D3D12_CULL_MODE_BACK, false, depth_inverted));
+        let j5 = sc.spawn(|| make_gfx_pso(device, mesh_rs, vs_mesh, ps_mesh, &mesh_input_layout(), blend_premul(), D3D12_CULL_MODE_FRONT, false, depth_inverted));
+        let j6 = sc.spawn(|| make_gfx_pso(device, mesh_rs, vs_mesh, ps_mesh, &mesh_input_layout(), blend_add(), D3D12_CULL_MODE_NONE, false, depth_inverted));
+        let j7 = sc.spawn(|| make_gfx_pso(device, pt_rs, vs_pt, ps_pt, &pt_input_layout(), blend_add(), D3D12_CULL_MODE_NONE, false, depth_inverted));
+        let j8 = sc.spawn(|| make_gfx_pso(device, pt_rs, vs_pt, ps_pt, &pt_input_layout(), blend_premul(), D3D12_CULL_MODE_NONE, false, depth_inverted));
+        Some(DepthPsos {
+            mesh_opaque_none: j0.join().ok().flatten()?,
+            mesh_opaque_back: j1.join().ok().flatten()?,
+            mesh_opaque_front: j2.join().ok().flatten()?,
+            mesh_premul_none: j3.join().ok().flatten()?,
+            mesh_premul_back: j4.join().ok().flatten()?,
+            mesh_premul_front: j5.join().ok().flatten()?,
+            mesh_add: j6.join().ok().flatten()?,
+            pt_add: j7.join().ok().flatten()?,
+            pt_premul: j8.join().ok().flatten()?,
+        })
+    })
+}
+
+fn ensure_depth_psos(state: &mut GpuState, depth_inverted: bool) -> bool {
+    let slot = usize::from(depth_inverted);
+    if state.depth_psos[slot].is_some() {
+        return true;
+    }
+    let Some(built) = build_depth_psos(
+        &state.device,
+        &state.mesh_rs,
+        &state.pt_rs,
+        &state.vs_mesh,
+        &state.ps_mesh,
+        &state.vs_pt,
+        &state.ps_pt,
+        depth_inverted,
+    ) else {
+        return false;
+    };
+    state.depth_psos[slot] = Some(built);
+    true
+}
+
+fn pick_bloom_format(device: &ID3D12Device) -> DXGI_FORMAT {
+    let mut info = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+        Format: DXGI_FORMAT_R11G11B10_FLOAT,
+        ..Default::default()
+    };
+    // SAFETY: valid device and stack-allocated format-support struct.
+    let ok = unsafe {
+        device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_FORMAT_SUPPORT,
+                std::ptr::from_mut(&mut info).cast(),
+                std::mem::size_of::<D3D12_FEATURE_DATA_FORMAT_SUPPORT>() as u32,
+            )
+            .is_ok()
+    };
+    let req1 = D3D12_FORMAT_SUPPORT1_TEXTURE2D
+        | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE
+        | windows::Win32::Graphics::Direct3D12::D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW;
+    let req2 = D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE;
+    if ok && (info.Support1 & req1) == req1 && (info.Support2 & req2) == req2 {
+        DXGI_FORMAT_R11G11B10_FLOAT
+    } else {
+        DXGI_FORMAT_R16G16B16A16_FLOAT
+    }
+}
+
+fn init_gpu(device: &ID3D12Device, list: &HostList, depth_inverted: bool) -> Option<GpuState> {
+    let (vs_mesh, ps_mesh, vs_pt, ps_pt, cs_exp, cs_bpre, cs_bdown, cs_bup, cs_comp) =
+        std::thread::scope(|sc| {
+            let j_vsm = sc.spawn(|| compile_stage(MESH_HLSL, s!("vs_main"), s!("vs_5_0"), "mesh_vs"));
+            let j_psm = sc.spawn(|| compile_stage(MESH_HLSL, s!("ps_main"), s!("ps_5_0"), "mesh_ps"));
+            let j_vsp = sc.spawn(|| compile_stage(PARTICLE_HLSL, s!("vs_main"), s!("vs_5_0"), "particle_vs"));
+            let j_psp = sc.spawn(|| compile_stage(PARTICLE_HLSL, s!("ps_main"), s!("ps_5_0"), "particle_ps"));
+            let j_exp = sc.spawn(|| compile_stage(EXPOSURE_HLSL, s!("main"), s!("cs_5_0"), "exposure_cs"));
+            let j_bpr = sc.spawn(|| compile_stage(BLOOM_PREFILTER_HLSL, s!("main"), s!("cs_5_0"), "bloom_prefilter_cs"));
+            let j_bdn = sc.spawn(|| compile_stage(BLOOM_DOWN_HLSL, s!("main"), s!("cs_5_0"), "bloom_down_cs"));
+            let j_bup = sc.spawn(|| compile_stage(BLOOM_UP_HLSL, s!("main"), s!("cs_5_0"), "bloom_up_cs"));
+            let j_cmp = sc.spawn(|| compile_stage(COMPOSITE_HLSL, s!("main"), s!("cs_5_0"), "composite_cs"));
+            (
+                j_vsm.join().ok().flatten(),
+                j_psm.join().ok().flatten(),
+                j_vsp.join().ok().flatten(),
+                j_psp.join().ok().flatten(),
+                j_exp.join().ok().flatten(),
+                j_bpr.join().ok().flatten(),
+                j_bdn.join().ok().flatten(),
+                j_bup.join().ok().flatten(),
+                j_cmp.join().ok().flatten(),
+            )
+        });
+    let (vs_mesh, ps_mesh, vs_pt, ps_pt, cs_exp, cs_bpre, cs_bdown, cs_bup, cs_comp) =
+        (vs_mesh?, ps_mesh?, vs_pt?, ps_pt?, cs_exp?, cs_bpre?, cs_bdown?, cs_bup?, cs_comp?);
+
+    let (mesh_srv_r, mut mesh_srv_p) = root_param_srv_table(0, 7);
+    mesh_srv_p.Anonymous.DescriptorTable.pDescriptorRanges = &mesh_srv_r;
+    let mesh_params = [
+        crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_CBV, 0),
+        crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_CBV, 1),
+        mesh_srv_p,
+    ];
+    let mesh_samps = [
+        static_sampler(0, D3D12_FILTER_ANISOTROPIC, D3D12_TEXTURE_ADDRESS_MODE_WRAP, 8, D3D12_SHADER_VISIBILITY_PIXEL),
+        static_sampler(1, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, 1, D3D12_SHADER_VISIBILITY_PIXEL),
+    ];
+    let mesh_rs = serialize_root_sig(device, &mesh_params, &mesh_samps, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT)?;
+
+    let (pt_srv_r, mut pt_srv_p) = root_param_srv_table(0, 3);
+    pt_srv_p.Anonymous.DescriptorTable.pDescriptorRanges = &pt_srv_r;
+    let pt_params = [crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_CBV, 0), pt_srv_p];
+    let pt_samps = [
+        static_sampler(0, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, 1, D3D12_SHADER_VISIBILITY_PIXEL),
+        static_sampler(1, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_WRAP, 1, D3D12_SHADER_VISIBILITY_PIXEL),
+    ];
+    let pt_rs = serialize_root_sig(device, &pt_params, &pt_samps, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT)?;
+
+    let (exp_srv_r, mut exp_srv_p) = root_param_srv_table(0, 2);
+    exp_srv_p.Anonymous.DescriptorTable.pDescriptorRanges = &exp_srv_r;
+    let (exp_uav_r, mut exp_uav_p) = root_param_uav_table(0, 1);
+    exp_uav_p.Anonymous.DescriptorTable.pDescriptorRanges = &exp_uav_r;
+    let exp_params = [crate::host::root_param_constants(0, 8), exp_srv_p, exp_uav_p];
+    let exp_rs = serialize_root_sig(device, &exp_params, &[], D3D12_ROOT_SIGNATURE_FLAG_NONE)?;
+
+    let (bl_srv_r, mut bl_srv_p) = root_param_srv_table(0, 2);
+    bl_srv_p.Anonymous.DescriptorTable.pDescriptorRanges = &bl_srv_r;
+    let (bl_uav_r, mut bl_uav_p) = root_param_uav_table(0, 1);
+    bl_uav_p.Anonymous.DescriptorTable.pDescriptorRanges = &bl_uav_r;
+    let bl_params = [crate::host::root_param_constants(0, 8), bl_srv_p, bl_uav_p];
+    let bl_samps = [static_sampler(0, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, 1, D3D12_SHADER_VISIBILITY_ALL)];
+    let bloom_rs = serialize_root_sig(device, &bl_params, &bl_samps, D3D12_ROOT_SIGNATURE_FLAG_NONE)?;
+
+    let (cp_srv_r, mut cp_srv_p) = root_param_srv_table(0, 5);
+    cp_srv_p.Anonymous.DescriptorTable.pDescriptorRanges = &cp_srv_r;
+    let (cp_uav_r, mut cp_uav_p) = root_param_uav_table(0, 2);
+    cp_uav_p.Anonymous.DescriptorTable.pDescriptorRanges = &cp_uav_r;
+    let cp_params = [crate::host::root_param_constants(0, 8), cp_srv_p, cp_uav_p];
+    let comp_rs = serialize_root_sig(device, &cp_params, &bl_samps, D3D12_ROOT_SIGNATURE_FLAG_NONE)?;
+
+    // Parallelize PSO creation and build only the active depth polarity at startup
+    // (the opposite polarity compiles lazily on demand if ever needed).
+    let (active_psos, pso_exp, pso_bloom_pre, pso_bloom_down, pso_bloom_up, pso_comp) =
+        std::thread::scope(|sc| {
+            let j_dp = sc.spawn(|| build_depth_psos(device, &mesh_rs, &pt_rs, &vs_mesh, &ps_mesh, &vs_pt, &ps_pt, depth_inverted));
+            let j_exp = sc.spawn(|| make_cs_pso(device, &exp_rs, &cs_exp));
+            let j_bpr = sc.spawn(|| make_cs_pso(device, &bloom_rs, &cs_bpre));
+            let j_bdn = sc.spawn(|| make_cs_pso(device, &bloom_rs, &cs_bdown));
+            let j_bup = sc.spawn(|| make_cs_pso(device, &bloom_rs, &cs_bup));
+            let j_cmp = sc.spawn(|| make_cs_pso(device, &comp_rs, &cs_comp));
+            (
+                j_dp.join().ok().flatten(),
+                j_exp.join().ok().flatten(),
+                j_bpr.join().ok().flatten(),
+                j_bdn.join().ok().flatten(),
+                j_bup.join().ok().flatten(),
+                j_cmp.join().ok().flatten(),
+            )
+        });
+    let (active_psos, pso_exp, pso_bloom_pre, pso_bloom_down, pso_bloom_up, pso_comp) =
+        (active_psos?, pso_exp?, pso_bloom_pre?, pso_bloom_down?, pso_bloom_up?, pso_comp?);
+    let mut depth_psos: [Option<DepthPsos>; 2] = [None, None];
+    depth_psos[usize::from(depth_inverted)] = Some(active_psos);
 
     let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
         Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -4565,17 +5269,65 @@ fn init_gpu(device: &ID3D12Device, list: &HostList) -> Option<GpuState> {
             return None;
         }
     };
+    let identity_bones_bytes = std::mem::size_of::<[M4; MAX_BONES]>();
+    let Some((identity_bones, identity_bones_gpu)) = (|| -> Option<(ID3D12Resource, u64)> {
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: identity_bones_bytes as u64,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut res: Option<ID3D12Resource> = None;
+        // SAFETY: immutable upload buffer populated once with identity bone matrices and unmapped.
+        unsafe {
+            device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut res)
+                .ok()?;
+            let res = res?;
+            let mut p = std::ptr::null_mut();
+            let empty_read = D3D12_RANGE { Begin: 0, End: 0 };
+            res.Map(0, Some(&empty_read), Some(&mut p)).ok()?;
+            let dst = p.cast::<M4>();
+            let id = m4_identity();
+            for i in 0..MAX_BONES {
+                std::ptr::write(dst.add(i), id);
+            }
+            res.Unmap(0, None);
+            let gpu = res.GetGPUVirtualAddress();
+            Some((res, gpu))
+        }
+    })() else {
+        tracing::warn!("worldprops: failed to allocate static identity bones buffer");
+        return None;
+    };
+
+    let Some(static_srvs) = StaticSrvHeap::new(device, desc_stride) else {
+        tracing::warn!("worldprops: static CPU SRV heap creation failed");
+        return None;
+    };
+    let bloom_fmt = pick_bloom_format(device);
 
     let white_img = DecodedImage { width: 1, height: 1, rgba: vec![255, 255, 255, 255] };
     let black_img = DecodedImage { width: 1, height: 1, rgba: vec![0, 0, 0, 255] };
-    let Some((white_tex, _wu)) = upload_texture(device, list, &white_img, TexKind::LinearData) else {
+    let Some((mut white_tex, _wu)) = upload_texture(device, list, &white_img, TexKind::LinearData) else {
         tracing::warn!("worldprops: failed to upload white fallback texture");
         return None;
     };
-    let Some((black_tex, _bu)) = upload_texture(device, list, &black_img, TexKind::LinearData) else {
+    let Some((mut black_tex, _bu)) = upload_texture(device, list, &black_img, TexKind::LinearData) else {
         tracing::warn!("worldprops: failed to upload black fallback texture");
         return None;
     };
+    let white_cpu = static_srvs.slot(STATIC_SRV_WHITE);
+    write_srv(device, white_cpu, &white_tex.res, white_tex.srv_format, white_tex.mip_levels);
+    white_tex.cpu_srv = Some(white_cpu);
+    let black_cpu = static_srvs.slot(STATIC_SRV_BLACK);
+    write_srv(device, black_cpu, &black_tex.res, black_tex.srv_format, black_tex.mip_levels);
+    black_tex.cpu_srv = Some(black_cpu);
     let Some(zero_r8) = make_tex2d(device, 1, 1, DXGI_FORMAT_R8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, None) else {
         tracing::warn!("worldprops: failed to create zero_r8 fallback texture");
         return None;
@@ -4597,25 +5349,12 @@ fn init_gpu(device: &ID3D12Device, list: &HostList) -> Option<GpuState> {
     Some(GpuState {
         device: device.clone(),
         mesh_rs,
-        pso_mesh_opaque_none,
-        pso_mesh_opaque_back,
-        pso_mesh_opaque_front,
-        pso_mesh_premul_none,
-        pso_mesh_premul_back,
-        pso_mesh_premul_front,
-        pso_mesh_add,
-        pso_mesh_opaque_none_inv,
-        pso_mesh_opaque_back_inv,
-        pso_mesh_opaque_front_inv,
-        pso_mesh_premul_none_inv,
-        pso_mesh_premul_back_inv,
-        pso_mesh_premul_front_inv,
-        pso_mesh_add_inv,
         pt_rs,
-        pso_pt_add,
-        pso_pt_premul,
-        pso_pt_add_inv,
-        pso_pt_premul_inv,
+        vs_mesh,
+        ps_mesh,
+        vs_pt,
+        ps_pt,
+        depth_psos,
         exp_rs,
         pso_exp,
         bloom_rs,
@@ -4625,22 +5364,34 @@ fn init_gpu(device: &ID3D12Device, list: &HostList) -> Option<GpuState> {
         comp_rs,
         pso_comp,
         desc_heap,
+        static_srvs,
         rtv_heap,
         dsv_heap,
         desc_cpu_start,
         desc_gpu_start,
         desc_stride,
         desc_cursor: 0,
+        bloom_fmt,
         cb_ring,
         pt_vb_ring,
+        identity_bones,
+        identity_bones_gpu,
         white_tex,
         black_tex,
         zero_r8,
         targets: None,
         mesh_cache: HashMap::new(),
+        tex_cache: HashMap::new(),
+        spec_cache: HashMap::new(),
         fx_cache: HashMap::new(),
         mask_cache: HashMap::new(),
         mask_path_cache: HashMap::new(),
+        anim_w: Box::new([m4_identity(); MAX_BONES]),
+        inst_data: Vec::new(),
+        opaque_draws: Vec::new(),
+        trans_draws: Vec::new(),
+        inst_bones_gpu: Vec::new(),
+        pt_batch_verts: Vec::with_capacity(256),
         cache_gen: 0,
         frame_seq: 0,
     })
@@ -4736,12 +5487,13 @@ fn ensure_targets(state: &mut GpuState, w: u32, h: u32, color_fmt: DXGI_FORMAT) 
         bw = (bw / 2).max(1);
         bh = (bh / 2).max(1);
     }
+    let bloom_fmt = state.bloom_fmt;
     let make_b = |mw: u32, mh: u32| {
         make_tex2d(
             &state.device,
             mw,
             mh,
-            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            bloom_fmt,
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             D3D12_RESOURCE_STATE_COMMON,
             None,
@@ -4773,6 +5525,7 @@ fn ensure_targets(state: &mut GpuState, w: u32, h: u32, color_fmt: DXGI_FORMAT) 
         w,
         h,
         color_fmt: uav_fmt,
+        bloom_fmt,
         props,
         depth,
         out_color,
@@ -4784,35 +5537,57 @@ fn ensure_targets(state: &mut GpuState, w: u32, h: u32, color_fmt: DXGI_FORMAT) 
         bloom_up: [bu0, bu1, bu2],
         bloom_dims,
         out_valid: false,
+        scratch_primed: false,
+        bloom_primed: false,
     }) {
         crate::host::retire(old);
     }
     true
 }
 
-fn alloc_desc_block(
-    state: &mut GpuState,
+fn alloc_desc_block_parts(
+    cursor: &mut u32,
+    cpu_start: D3D12_CPU_DESCRIPTOR_HANDLE,
+    gpu_start: D3D12_GPU_DESCRIPTOR_HANDLE,
+    stride: u32,
     count: u32,
 ) -> Option<(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_GPU_DESCRIPTOR_HANDLE)> {
     if count == 0 || count > DESCRIPTOR_RING {
         return None;
     }
-    let idx = match state.desc_cursor.checked_add(count) {
+    let idx = match cursor.checked_add(count) {
         Some(end) if end <= DESCRIPTOR_RING => {
-            let start = state.desc_cursor;
-            state.desc_cursor = end;
+            let start = *cursor;
+            *cursor = end;
             start
         }
         _ => {
-            state.desc_cursor = count;
+            *cursor = count;
             0
         }
     };
-    let off = (idx as usize) * (state.desc_stride as usize);
+    let off = (idx as usize) * (stride as usize);
     Some((
-        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: state.desc_cpu_start.ptr + off },
-        D3D12_GPU_DESCRIPTOR_HANDLE { ptr: state.desc_gpu_start.ptr + off as u64 },
+        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu_start.ptr + off },
+        D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu_start.ptr + off as u64 },
     ))
+}
+
+#[inline]
+fn copy_desc(device: &ID3D12Device, dst: D3D12_CPU_DESCRIPTOR_HANDLE, src: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    // SAFETY: `src` is a valid descriptor in `StaticSrvHeap` (non-shader-visible) and `dst` is in `desc_heap`.
+    unsafe {
+        device.CopyDescriptorsSimple(1, dst, src, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    }
+}
+
+#[inline]
+fn copy_or_write_tex_srv(device: &ID3D12Device, dst: D3D12_CPU_DESCRIPTOR_HANDLE, tex: &GpuTex) {
+    if let Some(src) = tex.cpu_srv {
+        copy_desc(device, dst, src);
+    } else {
+        write_srv(device, dst, &tex.res, tex.srv_format, tex.mip_levels);
+    }
 }
 
 fn write_srv(device: &ID3D12Device, cpu: D3D12_CPU_DESCRIPTOR_HANDLE, res: &ID3D12Resource, fmt: DXGI_FORMAT, mips: u32) {
@@ -5023,11 +5798,20 @@ fn is_back_cull_cw(winding_sign: f32, world_det_sign: f32) -> bool {
 }
 
 fn load_or_get_mesh(state: &mut GpuState, list: &HostList, path: &str) -> bool {
-    if !state.mesh_cache.contains_key(path) {
-        let loaded = load_vimesh(&state.device, list, path);
-        state.mesh_cache.insert(path.to_string(), loaded);
+    if let Some(existing) = state.mesh_cache.get(path) {
+        return existing.is_some();
     }
-    state.mesh_cache.get(path).is_some_and(Option::is_some)
+    let loaded = load_vimesh(
+        &state.device,
+        list,
+        path,
+        &mut state.tex_cache,
+        &mut state.spec_cache,
+        &mut state.static_srvs,
+    );
+    let ok = loaded.is_some();
+    state.mesh_cache.insert(path.to_string(), loaded);
+    ok
 }
 
 fn ensure_fx_tex(state: &mut GpuState, list: &HostList, path: &str) {
@@ -5035,7 +5819,8 @@ fn ensure_fx_tex(state: &mut GpuState, list: &HostList, path: &str) {
         return;
     }
     let loaded = decode_png(Path::new(path)).and_then(|img| {
-        let (tex, _up) = upload_texture(&state.device, list, &img, TexKind::SrgbColor)?;
+        let (mut tex, _up) = upload_texture(&state.device, list, &img, TexKind::SrgbColor)?;
+        tex.cpu_srv = state.static_srvs.alloc_tex(&state.device, &tex);
         let mode = detect_sprite_mode(path, &tex);
         Some((tex, mode))
     });
@@ -5048,7 +5833,8 @@ fn ensure_mask_tex(state: &mut GpuState, list: &HostList, resolved: &str) {
     }
     // Masks stay `SrgbColor` because Styles 1/2/3/5/8 multiply `mask_rgb` directly into linear color.
     let loaded = decode_png(Path::new(resolved)).and_then(|img| {
-        let (tex, _up) = upload_texture(&state.device, list, &img, TexKind::SrgbColor)?;
+        let (mut tex, _up) = upload_texture(&state.device, list, &img, TexKind::SrgbColor)?;
+        tex.cpu_srv = state.static_srvs.alloc_tex(&state.device, &tex);
         Some(tex)
     });
     state.mask_cache.insert(resolved.to_string(), loaded);
@@ -5067,6 +5853,16 @@ fn retire_caches(st: &mut GpuState) {
             }
         }
     }
+    for (_, entry) in st.tex_cache.drain() {
+        if let Some(tex) = entry {
+            retired.push(tex.res);
+        }
+    }
+    for (_, (entry, _)) in st.spec_cache.drain() {
+        if let Some(tex) = entry {
+            retired.push(tex.res);
+        }
+    }
     for (_, entry) in st.fx_cache.drain() {
         if let Some((tex, _)) = entry {
             retired.push(tex.res);
@@ -5078,6 +5874,7 @@ fn retire_caches(st: &mut GpuState) {
         }
     }
     st.mask_path_cache.clear();
+    st.static_srvs.reset_dynamic();
     if !retired.is_empty() {
         crate::host::retire(retired);
     }
@@ -5108,6 +5905,13 @@ fn compose_snap(
     if GPU_FAILED.load(Relaxed) {
         return None;
     }
+    let has_visible_particles = snap.particles.iter().any(|p| p.alpha > 0.002 && p.size > 0.001);
+    if snap.meshes.is_empty()
+        && !has_visible_particles
+        && LAST_CACHE_GEN.load(Relaxed) == snap.cache_gen
+    {
+        return None;
+    }
     let host = crate::host::host()?;
     // SAFETY: live D3D12 resource descriptor queries.
     let (color_desc, depth_desc) = unsafe { (scene_color.GetDesc(), scene_depth.GetDesc()) };
@@ -5120,7 +5924,7 @@ fn compose_snap(
     if guard.is_none() {
         list.note_gpu_work();
         list.flush_pending_barriers();
-        let Some(init) = init_gpu(&host.device, list) else {
+        let Some(init) = init_gpu(&host.device, list, depth_inverted) else {
             tracing::warn!("worldprops: init_gpu failed; disabling pass for this process");
             GPU_FAILED.store(true, Relaxed);
             return None;
@@ -5131,6 +5935,10 @@ fn compose_snap(
     if st.cache_gen != snap.cache_gen {
         retire_caches(st);
         st.cache_gen = snap.cache_gen;
+        LAST_CACHE_GEN.store(snap.cache_gen, Relaxed);
+    }
+    if !ensure_depth_psos(st, depth_inverted) {
+        return None;
     }
 
     let color_fmt = concrete_srv_format(color_desc.Format);
@@ -5144,31 +5952,38 @@ fn compose_snap(
         reactive_srv_format(&desc, [rw, rh]).map(|fmt| (res, fmt))
     });
 
-    // Flush queued enhanced barriers before preloads (uploads) or raw pass commands execute.
-    list.note_gpu_work();
-    list.flush_pending_barriers();
-
-    // Preload meshes and cached mask overrides once per instance so we never double-stat or double-decode.
-    let mut inst_paths: Vec<(String, Option<String>)> = Vec::with_capacity(snap.meshes.len());
+    // Preload meshes and cached mask overrides once per instance (zero-alloc on cache hit).
+    let mut inst_mask_paths: Vec<Option<String>> = Vec::with_capacity(snap.meshes.len());
+    let mut inst_owned_paths: Vec<Option<String>> = Vec::with_capacity(snap.meshes.len());
     for m in &snap.meshes {
-        let path_s = cstr_field(&m.path);
+        let borrowed = cstr_bytes_as_str(&m.path);
+        let owned = if borrowed.is_none() { Some(cstr_field(&m.path)) } else { None };
+        let path_s = borrowed.or(owned.as_deref()).unwrap_or("");
         if path_s.is_empty() {
-            inst_paths.push((String::new(), None));
+            inst_owned_paths.push(owned);
+            inst_mask_paths.push(None);
             continue;
         }
-        let loaded = load_or_get_mesh(st, list, &path_s);
+        let loaded = load_or_get_mesh(st, list, path_s);
         let mask_resolved = if loaded {
-            let mask_s = cstr_field(&m.mask_tex);
+            let mask_b = cstr_bytes_as_str(&m.mask_tex);
+            let mask_owned = if mask_b.is_none() { Some(cstr_field(&m.mask_tex)) } else { None };
+            let mask_s = mask_b.or(mask_owned.as_deref()).unwrap_or("");
             if mask_s.is_empty() {
                 None
             } else {
-                let key = (path_s.clone(), mask_s.clone());
-                let resolved = if let Some(cached) = st.mask_path_cache.get(&key) {
+                let resolved = if let Some(cached) =
+                    st.mask_path_cache.get(path_s).and_then(|inner| inner.get(mask_s))
+                {
                     cached.clone()
                 } else {
-                    let found = resolve_mask_override_path(&mask_s, Path::new(&path_s))
+                    let found = resolve_mask_override_path(mask_s, Path::new(path_s))
                         .map(|p| p.to_string_lossy().into_owned());
-                    st.mask_path_cache.insert(key, found.clone());
+                    let inner = match st.mask_path_cache.entry(path_s.to_string()) {
+                        Entry::Occupied(e) => e.into_mut(),
+                        Entry::Vacant(e) => e.insert(HashMap::new()),
+                    };
+                    inner.insert(mask_s.to_string(), found.clone());
                     found
                 };
                 if let Some(ref res_path) = resolved {
@@ -5179,39 +5994,40 @@ fn compose_snap(
         } else {
             None
         };
-        inst_paths.push((path_s, mask_resolved));
+        inst_owned_paths.push(owned);
+        inst_mask_paths.push(mask_resolved);
     }
 
-    // Gather draw lists and short-circuit before allocating targets or running GPU passes when nothing is drawable.
-    struct DrawCmd {
-        inst_idx: usize,
-        sub_idx: usize,
-        style: u32,
-        blend: ResolvedMeshBlend,
-        mat_flags: u32,
-        world: M4,
-        opacity: f32,
-        emissive_boost: f32,
-        tint: [f32; 3],
-        untex_glow: f32,
-        edge_rgb: [f32; 3],
-        uv_scale_pan: [f32; 4],
-        pbr_params: [f32; 4],
-        bloom_rim: [f32; 2],
-        anim_time_s: f32,
-        anim_loop: bool,
-        dist2: f32,
-        two_sided: bool,
-        world_det_sign: f32,
-    }
-    let mut opaque_draws = Vec::new();
-    let mut trans_draws = Vec::new();
+    // Gather slim draw commands into reusable scratch vectors.
+    st.inst_data.clear();
+    st.opaque_draws.clear();
+    st.trans_draws.clear();
     for (idx, inst) in snap.meshes.iter().enumerate() {
-        let mpath = &inst_paths[idx].0;
-        if mpath.is_empty() {
-            continue;
-        }
-        let Some(Some(gm)) = st.mesh_cache.get(mpath) else {
+        let mpath = inst_owned_paths[idx]
+            .as_deref()
+            .or_else(|| cstr_bytes_as_str(&inst.path))
+            .unwrap_or("");
+        let gm_opt = if mpath.is_empty() {
+            None
+        } else {
+            st.mesh_cache.get(mpath).and_then(Option::as_ref)
+        };
+        let Some(gm) = gm_opt else {
+            st.inst_data.push(InstDrawData {
+                world: m4_identity(),
+                opacity: 0.0,
+                tint: [1.0; 3],
+                untex_glow: 0.0,
+                edge_rgb: [1.0; 3],
+                uv_scale_pan: [0.0; 4],
+                pbr_params: [0.0, -1.0, 0.0, 0.0],
+                bloom_rim: [0.0; 2],
+                anim_time_s: 0.0,
+                anim_loop: false,
+                world_det_sign: 1.0,
+                winding_sign: 1.0,
+                use_skin: false,
+            });
             continue;
         };
         let scale_xyz = resolve_scale_xyz(inst.scale_xyz);
@@ -5240,6 +6056,24 @@ fn compose_snap(
             sanitize_finite(inst.bloom_rim[0], 0.0).clamp(0.0, 8.0),
             sanitize_finite(inst.bloom_rim[1], 0.0),
         ];
+        let use_skin = (gm.flags & VIMESH_FLAG_ANIM) != 0 && !gm.bones.is_empty() && !gm.anim_keys.is_empty();
+        let winding_sign = gm.winding_sign;
+        let cw_front = is_back_cull_cw(winding_sign, world_det_sign);
+        st.inst_data.push(InstDrawData {
+            world,
+            opacity,
+            tint,
+            untex_glow,
+            edge_rgb,
+            uv_scale_pan,
+            pbr_params,
+            bloom_rim,
+            anim_time_s: inst.anim_time_s,
+            anim_loop: inst.anim_loop != 0,
+            world_det_sign,
+            winding_sign,
+            use_skin,
+        });
         for (si, sm) in gm.submeshes.iter().enumerate() {
             if sm.index_count < 3 {
                 continue;
@@ -5259,46 +6093,46 @@ fn compose_snap(
                 opacity,
                 eff_emissive,
             );
+            let two_sided = sm.defaults.two_sided || (gm.flags & VIMESH_FLAG_DOUBLE_SIDED) != 0;
+            let pso_key = if two_sided { 0u8 } else if cw_front { 1u8 } else { 2u8 };
             let cmd = DrawCmd {
-                inst_idx: idx,
-                sub_idx: si,
-                style,
+                inst_idx: idx as u32,
+                sub_idx: si as u16,
+                style: style as u8,
+                pso_key,
                 blend,
                 mat_flags,
-                world,
-                opacity,
                 emissive_boost: eff_emissive,
-                tint,
-                untex_glow,
-                edge_rgb,
-                uv_scale_pan,
-                pbr_params,
-                bloom_rim,
-                anim_time_s: inst.anim_time_s,
-                anim_loop: inst.anim_loop != 0,
                 dist2,
-                two_sided: sm.defaults.two_sided || (gm.flags & VIMESH_FLAG_DOUBLE_SIDED) != 0,
-                world_det_sign,
             };
             if blend == ResolvedMeshBlend::OpaqueOrCutout {
-                opaque_draws.push(cmd);
+                st.opaque_draws.push(cmd);
             } else {
-                trans_draws.push(cmd);
+                st.trans_draws.push(cmd);
             }
         }
     }
-    let has_visible_particles = snap.particles.iter().any(|p| p.alpha > 0.002 && p.size > 0.001);
-    if opaque_draws.is_empty() && trans_draws.is_empty() && !has_visible_particles {
+    if st.opaque_draws.is_empty() && st.trans_draws.is_empty() && !has_visible_particles {
         return None;
     }
 
+    // Only load FX textures actually referenced by visible particles.
     if has_visible_particles {
-        for fx_p in &snap.fx_textures {
-            if !fx_p.is_empty() {
+        for pt in &snap.particles {
+            if pt.alpha <= 0.002 || pt.size <= 0.001 || pt.tex_id == 0 {
+                continue;
+            }
+            if let Some(fx_p) = snap.fx_textures.get((pt.tex_id - 1) as usize)
+                && !fx_p.is_empty()
+            {
                 ensure_fx_tex(st, list, fx_p);
             }
         }
     }
+
+    // Flush any remaining host enhanced barriers right before recording the pass.
+    list.note_gpu_work();
+    list.flush_pending_barriers();
 
     if !ensure_targets(st, rw, rh, color_fmt) {
         return None;
@@ -5308,6 +6142,7 @@ fn compose_snap(
     let (props, depth_rt) = (targets.props.clone(), targets.depth.clone());
     let (out_color, out_reactive) = (targets.out_color.clone(), targets.out_reactive.clone());
     let out_fmt = targets.color_fmt;
+    let bloom_fmt = targets.bloom_fmt;
     let exp_cur_idx = targets.exp_idx & 1;
     let exp_prev_idx = 1 - exp_cur_idx;
     let exp_cur = targets.exp[exp_cur_idx].clone();
@@ -5316,16 +6151,64 @@ fn compose_snap(
     let bloom_down = targets.bloom_down.clone();
     let bloom_up = targets.bloom_up.clone();
     let bloom_dims = targets.bloom_dims;
+    let scratch_primed = targets.scratch_primed;
+    let bloom_primed = targets.bloom_primed;
     let prev_exp_layout = if has_prev_exp { LAYOUT_SHADER_RESOURCE } else { LAYOUT_COMMON };
     let prev_exp_access = if has_prev_exp { ACCESS_SHADER_RESOURCE } else { ACCESS_COMMON };
+    let prev_exp_sync = if has_prev_exp { SYNC_COMPUTE_SHADING } else { SYNC_NONE };
     let prev_out_layout = if targets.out_valid { LAYOUT_SHADER_RESOURCE } else { LAYOUT_COMMON };
     let prev_out_access = if targets.out_valid { ACCESS_SHADER_RESOURCE } else { ACCESS_COMMON };
+    let prev_out_sync = if targets.out_valid { SYNC_ALL_SHADING } else { SYNC_NONE };
+    let cur_exp_layout = if scratch_primed { LAYOUT_SHADER_RESOURCE } else { LAYOUT_COMMON };
+    let cur_exp_access = if scratch_primed { ACCESS_SHADER_RESOURCE } else { ACCESS_COMMON };
+    let cur_exp_sync = if scratch_primed { SYNC_COMPUTE_SHADING } else { SYNC_NONE };
+    let prev_props_layout = if scratch_primed { LAYOUT_SHADER_RESOURCE } else { LAYOUT_COMMON };
+    let prev_props_access = if scratch_primed { ACCESS_SHADER_RESOURCE } else { ACCESS_COMMON };
+    let prev_props_sync = if scratch_primed { SYNC_COMPUTE_SHADING } else { SYNC_NONE };
+    let prev_bloom_layout = if bloom_primed { LAYOUT_SHADER_RESOURCE } else { LAYOUT_COMMON };
+    let prev_bloom_access = if bloom_primed { ACCESS_SHADER_RESOURCE } else { ACCESS_COMMON };
+    let prev_bloom_sync = if bloom_primed { SYNC_COMPUTE_SHADING } else { SYNC_NONE };
     let scene_time = sanitize_finite(snap.time_s, 0.0);
     let scene_ground_z = sanitize_finite(snap.ground_z, 0.0);
     let scene_sun_rgb = sanitize_rgb(snap.sun_rgb, [1.0, 1.0, 1.0]);
     let scene_amb_rgb = sanitize_rgb(snap.amb_rgb, [0.3, 0.35, 0.45]);
     let scene_ped_pos = sanitize_vec3(snap.ped_ground_pos, [0.0, 0.0, 0.0]);
     let bloom_active = snap.enable_bloom && snap.bloom_strength > 1e-4;
+    st.inst_bones_gpu.clear();
+    st.inst_bones_gpu.resize(snap.meshes.len(), None);
+    let mut used_identity_bones = false;
+
+    // Sort opaque draws by (pso_key, inst_idx, sub_idx) and transparent draws back-to-front.
+    st.opaque_draws.sort_unstable_by_key(|c| (c.pso_key, c.inst_idx, c.sub_idx));
+    st.trans_draws.sort_by(|a, b| b.dist2.total_cmp(&a.dist2));
+
+    // Write frame-constant `scene_depth` and `exp_cur` CPU SRVs once for fast `CopyDescriptorsSimple`.
+    let depth_cpu = st.static_srvs.slot(STATIC_SRV_DEPTH);
+    let exp_cpu = st.static_srvs.slot(STATIC_SRV_EXP);
+    write_srv(&st.device, depth_cpu, scene_depth, depth_srv_fmt, 1);
+    write_srv(&st.device, exp_cpu, &exp_cur, DXGI_FORMAT_R32G32B32A32_FLOAT, 1);
+
+    // Split struct borrows for zero-clone PSO/resource recording.
+    let device = &st.device;
+    let desc_cpu_start = st.desc_cpu_start;
+    let desc_gpu_start = st.desc_gpu_start;
+    let desc_stride = st.desc_stride;
+    let desc_cursor = &mut st.desc_cursor;
+    let cb_ring = &mut st.cb_ring;
+    let pt_vb_ring = &mut st.pt_vb_ring;
+    let anim_w = &mut *st.anim_w;
+    let inst_data = &st.inst_data;
+    let opaque_draws = &st.opaque_draws;
+    let trans_draws = &st.trans_draws;
+    let inst_bones_gpu = &mut st.inst_bones_gpu;
+    let pt_batch_verts = &mut st.pt_batch_verts;
+    let mesh_cache = &st.mesh_cache;
+    let mask_cache = &st.mask_cache;
+    let fx_cache = &st.fx_cache;
+    let white_tex = &st.white_tex;
+    let black_tex = &st.black_tex;
+    let identity_bones_gpu = st.identity_bones_gpu;
+    let dp = st.depth_psos[usize::from(depth_inverted)].as_ref()?;
 
     // SAFETY: `HostList` tracks our foreign D3D12 state via `after_foreign` below.
     unsafe {
@@ -5336,24 +6219,36 @@ fn compose_snap(
         let rtv_h = st.rtv_heap.GetCPUDescriptorHandleForHeapStart();
         let dsv_h = st.dsv_heap.GetCPUDescriptorHandleForHeapStart();
 
-        // 1. Exposure compute pass (sky-proof lower-center 8x4 trimmed median).
-        crate::barriers::record_textures(
-            cl,
-            &[
-                whole_texture(&exp_cur, [SYNC_ALL, SYNC_COMPUTE_SHADING], [ACCESS_COMMON, ACCESS_UNORDERED_ACCESS], [LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS]),
-                whole_texture(&exp_prev, [SYNC_ALL, SYNC_COMPUTE_SHADING], [prev_exp_access, ACCESS_SHADER_RESOURCE], [prev_exp_layout, LAYOUT_SHADER_RESOURCE]),
-            ],
-        );
-        let (Some((exp_s_cpu, exp_s_gpu)), Some((exp_u_cpu, exp_u_gpu))) =
-            (alloc_desc_block(st, 2), alloc_desc_block(st, 1))
-        else {
+        let (Some((exp_s_cpu, exp_s_gpu)), Some((exp_u_cpu, exp_u_gpu))) = (
+            alloc_desc_block_parts(desc_cursor, desc_cpu_start, desc_gpu_start, desc_stride, 2),
+            alloc_desc_block_parts(desc_cursor, desc_cpu_start, desc_gpu_start, desc_stride, 1),
+        ) else {
             tracing::warn!("worldprops: descriptor ring allocation failed in exposure pass");
             draw_state.after_foreign(list);
             return None;
         };
-        write_srv(&st.device, exp_s_cpu, scene_color, color_fmt, 1);
-        write_srv(&st.device, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: exp_s_cpu.ptr + st.desc_stride as usize }, &exp_prev, DXGI_FORMAT_R32G32B32A32_FLOAT, 1);
-        write_uav(&st.device, exp_u_cpu, &exp_cur, DXGI_FORMAT_R32G32B32A32_FLOAT);
+
+        // 1. Enter barriers: transition exposure + props + depth_rt together so exposure
+        //    compute dispatch can overlap with props/depth clears before graphics waits on `exp_cur`.
+        let mut enter_bars: [TexBarrier; 4] = [
+            whole_texture(&exp_cur, [cur_exp_sync, SYNC_COMPUTE_SHADING], [cur_exp_access, ACCESS_UNORDERED_ACCESS], [cur_exp_layout, LAYOUT_UNORDERED_ACCESS]),
+            whole_texture(&props, [prev_props_sync, SYNC_RENDER_TARGET], [prev_props_access, ACCESS_RENDER_TARGET], [prev_props_layout, LAYOUT_RENDER_TARGET]),
+            whole_texture(&exp_prev, [prev_exp_sync, SYNC_COMPUTE_SHADING], [prev_exp_access, ACCESS_SHADER_RESOURCE], [prev_exp_layout, LAYOUT_SHADER_RESOURCE]),
+            whole_texture(&depth_rt, [SYNC_NONE, SYNC_DEPTH_STENCIL], [ACCESS_COMMON, ACCESS_DEPTH_STENCIL_WRITE], [LAYOUT_COMMON, LAYOUT_DEPTH_STENCIL_WRITE]),
+        ];
+        let mut enter_n = 2usize;
+        if !has_prev_exp {
+            enter_bars[enter_n] = whole_texture(&exp_prev, [prev_exp_sync, SYNC_COMPUTE_SHADING], [prev_exp_access, ACCESS_SHADER_RESOURCE], [prev_exp_layout, LAYOUT_SHADER_RESOURCE]);
+            enter_n += 1;
+        }
+        if !scratch_primed {
+            enter_bars[enter_n] = whole_texture(&depth_rt, [SYNC_NONE, SYNC_DEPTH_STENCIL], [ACCESS_COMMON, ACCESS_DEPTH_STENCIL_WRITE], [LAYOUT_COMMON, LAYOUT_DEPTH_STENCIL_WRITE]);
+            enter_n += 1;
+        }
+        crate::barriers::record_textures(cl, &enter_bars[..enter_n]);
+        write_srv(device, exp_s_cpu, scene_color, color_fmt, 1);
+        write_srv(device, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: exp_s_cpu.ptr + desc_stride as usize }, &exp_prev, DXGI_FORMAT_R32G32B32A32_FLOAT, 1);
+        write_uav(device, exp_u_cpu, &exp_cur, DXGI_FORMAT_R32G32B32A32_FLOAT);
         let exp_cb = ExpCB {
             width: rw,
             height: rh,
@@ -5371,15 +6266,7 @@ fn compose_snap(
         cl.SetComputeRootDescriptorTable(2, exp_u_gpu);
         cl.Dispatch(1, 1, 1);
 
-        // 2. Prepare props RT + depth buffer + exposure SRV for graphics passes.
-        crate::barriers::record_textures(
-            cl,
-            &[
-                whole_texture(&exp_cur, [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING], [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE], [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE]),
-                whole_texture(&props, [SYNC_ALL, SYNC_RENDER_TARGET], [ACCESS_COMMON, ACCESS_RENDER_TARGET], [LAYOUT_COMMON, LAYOUT_RENDER_TARGET]),
-                whole_texture(&depth_rt, [SYNC_ALL, SYNC_DEPTH_STENCIL], [ACCESS_COMMON, ACCESS_DEPTH_STENCIL_WRITE], [LAYOUT_COMMON, LAYOUT_DEPTH_STENCIL_WRITE]),
-            ],
-        );
+        // 2. Overlap RT/DSV clears & viewport setup while exposure dispatch runs, then wait on `exp_cur`.
         cl.ClearRenderTargetView(rtv_h, &[0.0, 0.0, 0.0, 0.0], None);
         let clear_depth = if depth_inverted { 0.0 } else { 1.0 };
         cl.ClearDepthStencilView(dsv_h, D3D12_CLEAR_FLAG_DEPTH, clear_depth, 0, None);
@@ -5390,180 +6277,214 @@ fn compose_snap(
         crate::draw::reset_vrs_1x1(&list.list7);
         cl.OMSetRenderTargets(1, Some(&rtv_h), false, Some(&dsv_h));
         cl.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        crate::barriers::record_textures(
+            cl,
+            &[whole_texture(&exp_cur, [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING], [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE], [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE])],
+        );
 
-        // 3. Draw meshes sorted: opaque/cutout first, then transparent/shell/additive back-to-front.
-        trans_draws.sort_by(|a, b| b.dist2.total_cmp(&a.dist2));
-
-        cl.SetGraphicsRootSignature(&st.mesh_rs);
-        let sun_dir = v3_norm(snap.sun_dir, [0.35, -0.45, 0.82]);
-        let record_mesh = |st: &mut GpuState, cmd: &DrawCmd, pso: &ID3D12PipelineState, out_mode: u32| {
-            let (mpath, mask_resolved) = &inst_paths[cmd.inst_idx];
-            if !st.mesh_cache.get(mpath).is_some_and(Option::is_some) {
-                return;
+        // 3. Draw meshes sorted: opaque/cutout (by PSO/mesh/submesh), then transparent back-to-front.
+        let mut kept_white = false;
+        let mut kept_black = false;
+        let mut keep_tex = |tex: &GpuTex| {
+            if std::ptr::eq(tex, white_tex) {
+                if !kept_white {
+                    list.keep(&white_tex.res);
+                    kept_white = true;
+                }
+            } else if std::ptr::eq(tex, black_tex) {
+                if !kept_black {
+                    list.keep(&black_tex.res);
+                    kept_black = true;
+                }
+            } else {
+                list.keep(&tex.res);
             }
-            let (Some(cb_s), Some(bn_s)) = (
-                st.cb_ring.alloc(std::mem::size_of::<MeshCB>(), 256),
-                st.cb_ring.alloc(std::mem::size_of::<[M4; MAX_BONES]>(), 256),
-            ) else {
-                static SAID: AtomicBool = AtomicBool::new(false);
-                if !SAID.swap(true, Relaxed) {
-                    tracing::warn!("worldprops: cb_ring allocation failed; skipping mesh draw (said once)");
-                }
-                return;
-            };
-            let Some((d_cpu, d_gpu)) = alloc_desc_block(st, 7) else {
-                static SAID: AtomicBool = AtomicBool::new(false);
-                if !SAID.swap(true, Relaxed) {
-                    tracing::warn!("worldprops: descriptor ring allocation failed; skipping mesh draw (said once)");
-                }
-                return;
-            };
-            let Some(Some(gm)) = st.mesh_cache.get(mpath) else {
-                return;
-            };
-            let step = st.desc_stride as usize;
-            let sm = &gm.submeshes[cmd.sub_idx];
-            let mask_tex_opt = mask_resolved
-                .as_deref()
-                .and_then(|k| st.mask_cache.get(k))
-                .and_then(Option::as_ref)
-                .or(sm.tex_m.as_ref());
-            let has_d = sm.tex_d.is_some();
-            let has_e = sm.tex_e.is_some();
-            let has_s = sm.tex_s.is_some();
-            let has_n = sm.tex_n.is_some();
-            let has_m = mask_tex_opt.is_some();
-            let mask_has_alpha = mask_tex_opt.is_some_and(|t| t.has_alpha);
-            let s_swiz = resolve_spec_swizzle(gm.flags, cmd.mat_flags, sm.tex_s_packing);
-            let use_skin = (gm.flags & VIMESH_FLAG_ANIM) != 0 && !gm.bones.is_empty() && !gm.anim_keys.is_empty();
-            let bones = if use_skin { eval_skin(gm, cmd.anim_time_s, cmd.anim_loop) } else { [m4_identity(); MAX_BONES] };
-            let uv_sp = if cmd.uv_scale_pan[0] == 0.0 && cmd.uv_scale_pan[1] == 0.0 {
-                sm.defaults.uv_scale_pan
-            } else {
-                cmd.uv_scale_pan
-            };
-            let alpha_clip = if cmd.pbr_params[2] > 0.0 { cmd.pbr_params[2] } else { sm.defaults.mat_params[1] };
-            let soft_m = if cmd.pbr_params[3] > 0.0 { cmd.pbr_params[3] } else { sm.defaults.mat_params[3] };
-            let bloom_boost = if cmd.bloom_rim[0] > 0.0 { cmd.bloom_rim[0] } else { 1.0 };
-            let uv_rot = if cmd.bloom_rim[1].abs() > 1e-5 { cmd.bloom_rim[1] } else { sm.defaults.mat_params[2] };
-            let fresnel_pow = resolve_fresnel_pow(&sm.defaults);
-            let vcol_mode = if (cmd.mat_flags & MAT_FLAG_FORCE_VCOL_RED_MASK) != 0 { 2 } else { gm.vcol_mode };
-            let is_white = |c: [f32; 3]| (c[0] - 1.0).abs() < 1e-3 && (c[1] - 1.0).abs() < 1e-3 && (c[2] - 1.0).abs() < 1e-3;
-            let eff_tint = if sm.defaults.has_v2_defaults && is_white(cmd.tint) {
-                [sm.defaults.tint[0], sm.defaults.tint[1], sm.defaults.tint[2]]
-            } else {
-                cmd.tint
-            };
-            let eff_edge = if sm.defaults.has_v2_defaults && is_white(cmd.edge_rgb) {
-                [sm.defaults.edge_rgb[0], sm.defaults.edge_rgb[1], sm.defaults.edge_rgb[2]]
-            } else {
-                cmd.edge_rgb
-            };
-            let cb = MeshCB {
-                world: cmd.world,
-                vp: cam.view_proj,
-                cam_pos_opacity: [cam.pos[0], cam.pos[1], cam.pos[2], cmd.opacity],
-                sun_dir_spec: [sun_dir[0], sun_dir[1], sun_dir[2], gm.winding_sign * cmd.world_det_sign],
-                sun_rgb_emissive: [scene_sun_rgb[0], scene_sun_rgb[1], scene_sun_rgb[2], cmd.emissive_boost],
-                amb_rgb_skin: [scene_amb_rgb[0], scene_amb_rgb[1], scene_amb_rgb[2], if use_skin { 1.0 } else { 0.0 }],
-                tex_flags: [
-                    if has_d { 1.0 } else { 0.0 },
-                    if has_e { 1.0 } else { 0.0 },
-                    if has_s { 1.0 } else { 0.0 },
-                    if depth_inverted { 1.0 } else { 0.0 },
-                ],
-                tint_glow: [eff_tint[0], eff_tint[1], eff_tint[2], cmd.untex_glow],
-                edge_style: [eff_edge[0], eff_edge[1], eff_edge[2], cmd.style as f32],
-                depth_exposure: [rw as f32, rh as f32, scene_time, if has_n { 1.0 } else { 0.0 }],
-                scene_params: [scene_ground_z, if hdr { 1.0 } else { 0.0 }, bloom_boost, vcol_mode as f32],
-                depth_planes: [cam.proj_a, cam.proj_b, soft_m, alpha_clip],
-                uv_scale_pan: uv_sp,
-                pbr_extra: [cmd.pbr_params[0], cmd.pbr_params[1], uv_rot, fresnel_pow],
-                mat_flags: [cmd.mat_flags, u32::from(has_m), u32::from(mask_has_alpha), out_mode],
-                ped_contact: [scene_ped_pos[0], scene_ped_pos[1], scene_ped_pos[2], s_swiz],
-            };
-            std::ptr::copy_nonoverlapping(&cb, cb_s.cpu.cast::<MeshCB>(), 1);
-            std::ptr::copy_nonoverlapping(bones.as_ptr(), bn_s.cpu.cast::<M4>(), MAX_BONES);
-
-            let td = sm.tex_d.as_ref().unwrap_or(&st.white_tex);
-            let te = sm.tex_e.as_ref().unwrap_or(&st.black_tex);
-            let ts = sm.tex_s.as_ref().unwrap_or(&st.white_tex);
-            let tn = sm.tex_n.as_ref().unwrap_or(&st.white_tex);
-            let tm = mask_tex_opt.unwrap_or(&st.white_tex);
-            list.keep(&gm._vb);
-            list.keep(&gm._ib);
-            list.keep(&td.res);
-            list.keep(&te.res);
-            list.keep(&ts.res);
-            list.keep(&tn.res);
-            list.keep(&tm.res);
-            write_srv(&st.device, d_cpu, &td.res, td.srv_format, td.mip_levels);
-            write_srv(&st.device, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: d_cpu.ptr + step }, &te.res, te.srv_format, te.mip_levels);
-            write_srv(&st.device, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: d_cpu.ptr + step * 2 }, &ts.res, ts.srv_format, ts.mip_levels);
-            write_srv(&st.device, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: d_cpu.ptr + step * 3 }, scene_depth, depth_srv_fmt, 1);
-            write_srv(&st.device, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: d_cpu.ptr + step * 4 }, &tn.res, tn.srv_format, tn.mip_levels);
-            write_srv(&st.device, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: d_cpu.ptr + step * 5 }, &exp_cur, DXGI_FORMAT_R32G32B32A32_FLOAT, 1);
-            write_srv(&st.device, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: d_cpu.ptr + step * 6 }, &tm.res, tm.srv_format, tm.mip_levels);
-
-            cl.SetPipelineState(pso);
-            cl.SetGraphicsRootConstantBufferView(0, cb_s.gpu_addr);
-            cl.SetGraphicsRootConstantBufferView(1, bn_s.gpu_addr);
-            cl.SetGraphicsRootDescriptorTable(2, d_gpu);
-            cl.IASetVertexBuffers(0, Some(&[gm.vb_view]));
-            cl.IASetIndexBuffer(Some(&gm.ib_view));
-            cl.DrawIndexedInstanced(sm.index_count, 1, sm.first_index, 0, 0);
         };
 
-        for cmd in &opaque_draws {
-            let mpath = &inst_paths[cmd.inst_idx].0;
-            let cw_front = is_back_cull_cw(
-                st.mesh_cache.get(mpath).and_then(Option::as_ref).map_or(1.0, |g| g.winding_sign),
-                cmd.world_det_sign,
-            );
-            let pso = if cmd.two_sided {
-                if depth_inverted { st.pso_mesh_opaque_none_inv.clone() } else { st.pso_mesh_opaque_none.clone() }
-            } else if cw_front {
-                if depth_inverted { st.pso_mesh_opaque_back_inv.clone() } else { st.pso_mesh_opaque_back.clone() }
-            } else if depth_inverted {
-                st.pso_mesh_opaque_front_inv.clone()
-            } else {
-                st.pso_mesh_opaque_front.clone()
+        if !opaque_draws.is_empty() || !trans_draws.is_empty() {
+            cl.SetGraphicsRootSignature(&st.mesh_rs);
+            let sun_dir = v3_norm(snap.sun_dir, [0.35, -0.45, 0.82]);
+            let mut last_pso: *mut std::ffi::c_void = std::ptr::null_mut();
+            let mut last_vb: u64 = 0;
+            let mut last_ib: u64 = 0;
+            let step = desc_stride as usize;
+
+            let mut record_mesh = |cmd: &DrawCmd, pso: &ID3D12PipelineState, out_mode: u32| {
+                let ii = cmd.inst_idx as usize;
+                let idata = &inst_data[ii];
+                let mpath = inst_owned_paths[ii]
+                    .as_deref()
+                    .or_else(|| cstr_bytes_as_str(&snap.meshes[ii].path))
+                    .unwrap_or("");
+                let Some(Some(gm)) = mesh_cache.get(mpath) else {
+                    return;
+                };
+                let Some(cb_s) = cb_ring.alloc(std::mem::size_of::<MeshCB>(), 256) else {
+                    static SAID: AtomicBool = AtomicBool::new(false);
+                    if !SAID.swap(true, Relaxed) {
+                        tracing::warn!("worldprops: cb_ring allocation failed; skipping mesh draw (said once)");
+                    }
+                    return;
+                };
+                let bones_gpu = if idata.use_skin {
+                    if let Some(cached) = inst_bones_gpu[ii] {
+                        cached
+                    } else {
+                        let Some(bn_s) = cb_ring.alloc(std::mem::size_of::<[M4; MAX_BONES]>(), 256) else {
+                            static SAID: AtomicBool = AtomicBool::new(false);
+                            if !SAID.swap(true, Relaxed) {
+                                tracing::warn!("worldprops: cb_ring bone allocation failed; skipping mesh draw (said once)");
+                            }
+                            return;
+                        };
+                        eval_skin_into(gm, idata.anim_time_s, idata.anim_loop, anim_w, bn_s.cpu.cast::<M4>());
+                        inst_bones_gpu[ii] = Some(bn_s.gpu_addr);
+                        bn_s.gpu_addr
+                    }
+                } else {
+                    used_identity_bones = true;
+                    identity_bones_gpu
+                };
+                let Some((d_cpu, d_gpu)) =
+                    alloc_desc_block_parts(desc_cursor, desc_cpu_start, desc_gpu_start, desc_stride, 7)
+                else {
+                    static SAID: AtomicBool = AtomicBool::new(false);
+                    if !SAID.swap(true, Relaxed) {
+                        tracing::warn!("worldprops: descriptor ring allocation failed; skipping mesh draw (said once)");
+                    }
+                    return;
+                };
+                let sm = &gm.submeshes[cmd.sub_idx as usize];
+                let mask_tex_opt = inst_mask_paths[ii]
+                    .as_deref()
+                    .and_then(|k| mask_cache.get(k))
+                    .and_then(Option::as_ref)
+                    .or(sm.tex_m.as_ref());
+                let has_d = sm.tex_d.is_some();
+                let has_e = sm.tex_e.is_some();
+                let has_s = sm.tex_s.is_some();
+                let has_n = sm.tex_n.is_some();
+                let has_m = mask_tex_opt.is_some();
+                let mask_has_alpha = mask_tex_opt.is_some_and(|t| t.has_alpha);
+                let s_swiz = resolve_spec_swizzle(gm.flags, cmd.mat_flags, sm.tex_s_packing);
+                let uv_sp = if idata.uv_scale_pan[0] == 0.0 && idata.uv_scale_pan[1] == 0.0 {
+                    sm.defaults.uv_scale_pan
+                } else {
+                    idata.uv_scale_pan
+                };
+                let alpha_clip = if idata.pbr_params[2] > 0.0 { idata.pbr_params[2] } else { sm.defaults.mat_params[1] };
+                let soft_m = if idata.pbr_params[3] > 0.0 { idata.pbr_params[3] } else { sm.defaults.mat_params[3] };
+                let bloom_boost = if idata.bloom_rim[0] > 0.0 { idata.bloom_rim[0] } else { 1.0 };
+                let uv_rot = if idata.bloom_rim[1].abs() > 1e-5 { idata.bloom_rim[1] } else { sm.defaults.mat_params[2] };
+                let fresnel_pow = resolve_fresnel_pow(&sm.defaults);
+                let vcol_mode = if (cmd.mat_flags & MAT_FLAG_FORCE_VCOL_RED_MASK) != 0 { 2 } else { gm.vcol_mode };
+                let is_white = |c: [f32; 3]| (c[0] - 1.0).abs() < 1e-3 && (c[1] - 1.0).abs() < 1e-3 && (c[2] - 1.0).abs() < 1e-3;
+                let eff_tint = if sm.defaults.has_v2_defaults && is_white(idata.tint) {
+                    [sm.defaults.tint[0], sm.defaults.tint[1], sm.defaults.tint[2]]
+                } else {
+                    idata.tint
+                };
+                let eff_edge = if sm.defaults.has_v2_defaults && is_white(idata.edge_rgb) {
+                    [sm.defaults.edge_rgb[0], sm.defaults.edge_rgb[1], sm.defaults.edge_rgb[2]]
+                } else {
+                    idata.edge_rgb
+                };
+                let cb = MeshCB {
+                    world: idata.world,
+                    vp: cam.view_proj,
+                    cam_pos_opacity: [cam.pos[0], cam.pos[1], cam.pos[2], idata.opacity],
+                    sun_dir_spec: [sun_dir[0], sun_dir[1], sun_dir[2], idata.winding_sign * idata.world_det_sign],
+                    sun_rgb_emissive: [scene_sun_rgb[0], scene_sun_rgb[1], scene_sun_rgb[2], cmd.emissive_boost],
+                    amb_rgb_skin: [scene_amb_rgb[0], scene_amb_rgb[1], scene_amb_rgb[2], if idata.use_skin { 1.0 } else { 0.0 }],
+                    tex_flags: [
+                        if has_d { 1.0 } else { 0.0 },
+                        if has_e { 1.0 } else { 0.0 },
+                        if has_s { 1.0 } else { 0.0 },
+                        if depth_inverted { 1.0 } else { 0.0 },
+                    ],
+                    tint_glow: [eff_tint[0], eff_tint[1], eff_tint[2], idata.untex_glow],
+                    edge_style: [eff_edge[0], eff_edge[1], eff_edge[2], f32::from(cmd.style)],
+                    depth_exposure: [rw as f32, rh as f32, scene_time, if has_n { 1.0 } else { 0.0 }],
+                    scene_params: [scene_ground_z, if hdr { 1.0 } else { 0.0 }, bloom_boost, vcol_mode as f32],
+                    depth_planes: [cam.proj_a, cam.proj_b, soft_m, alpha_clip],
+                    uv_scale_pan: uv_sp,
+                    pbr_extra: [idata.pbr_params[0], idata.pbr_params[1], uv_rot, fresnel_pow],
+                    mat_flags: [cmd.mat_flags, u32::from(has_m), u32::from(mask_has_alpha), out_mode],
+                    ped_contact: [scene_ped_pos[0], scene_ped_pos[1], scene_ped_pos[2], s_swiz],
+                };
+                std::ptr::copy_nonoverlapping(&cb, cb_s.cpu.cast::<MeshCB>(), 1);
+
+                let td = sm.tex_d.as_ref().unwrap_or(white_tex);
+                let te = sm.tex_e.as_ref().unwrap_or(black_tex);
+                let ts = sm.tex_s.as_ref().unwrap_or(white_tex);
+                let tn = sm.tex_n.as_ref().unwrap_or(white_tex);
+                let tm = mask_tex_opt.unwrap_or(white_tex);
+                keep_tex(td);
+                keep_tex(te);
+                keep_tex(ts);
+                keep_tex(tn);
+                keep_tex(tm);
+                copy_or_write_tex_srv(device, d_cpu, td);
+                copy_or_write_tex_srv(device, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: d_cpu.ptr + step }, te);
+                copy_or_write_tex_srv(device, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: d_cpu.ptr + step * 2 }, ts);
+                copy_desc(device, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: d_cpu.ptr + step * 3 }, depth_cpu);
+                copy_or_write_tex_srv(device, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: d_cpu.ptr + step * 4 }, tn);
+                copy_desc(device, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: d_cpu.ptr + step * 5 }, exp_cpu);
+                copy_or_write_tex_srv(device, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: d_cpu.ptr + step * 6 }, tm);
+
+                let pso_raw = pso.as_raw();
+                if pso_raw != last_pso {
+                    cl.SetPipelineState(pso);
+                    last_pso = pso_raw;
+                }
+                cl.SetGraphicsRootConstantBufferView(0, cb_s.gpu_addr);
+                cl.SetGraphicsRootConstantBufferView(1, bones_gpu);
+                cl.SetGraphicsRootDescriptorTable(2, d_gpu);
+                if gm.vb_view.BufferLocation != last_vb {
+                    list.keep(&gm._vb);
+                    cl.IASetVertexBuffers(0, Some(&[gm.vb_view]));
+                    last_vb = gm.vb_view.BufferLocation;
+                }
+                if gm.ib_view.BufferLocation != last_ib {
+                    list.keep(&gm._ib);
+                    cl.IASetIndexBuffer(Some(&gm.ib_view));
+                    last_ib = gm.ib_view.BufferLocation;
+                }
+                cl.DrawIndexedInstanced(sm.index_count, 1, sm.first_index, 0, 0);
             };
-            let out_mode = if cmd.style == 3 { 2 } else { 1 };
-            record_mesh(st, cmd, &pso, out_mode);
-        }
-        for cmd in &trans_draws {
-            let mpath = &inst_paths[cmd.inst_idx].0;
-            let winding = st.mesh_cache.get(mpath).and_then(Option::as_ref).map_or(1.0, |g| g.winding_sign);
-            let cw_front = is_back_cull_cw(winding, cmd.world_det_sign);
-            match cmd.blend {
-                ResolvedMeshBlend::Additive => {
-                    let pso = if depth_inverted { st.pso_mesh_add_inv.clone() } else { st.pso_mesh_add.clone() };
-                    record_mesh(st, cmd, &pso, 4);
-                }
-                ResolvedMeshBlend::TwoPassShellPremul => {
-                    let (pf, pb) = if depth_inverted {
-                        (st.pso_mesh_premul_front_inv.clone(), st.pso_mesh_premul_back_inv.clone())
-                    } else {
-                        (st.pso_mesh_premul_front.clone(), st.pso_mesh_premul_back.clone())
-                    };
-                    let (inner, outer) = if cw_front { (pf, pb) } else { (pb, pf) };
-                    record_mesh(st, cmd, &inner, 3);
-                    record_mesh(st, cmd, &outer, 3);
-                }
-                ResolvedMeshBlend::PremulBack => {
-                    let pso = if cw_front {
-                        if depth_inverted { st.pso_mesh_premul_back_inv.clone() } else { st.pso_mesh_premul_back.clone() }
-                    } else if depth_inverted {
-                        st.pso_mesh_premul_front_inv.clone()
-                    } else {
-                        st.pso_mesh_premul_front.clone()
-                    };
-                    record_mesh(st, cmd, &pso, 3);
-                }
-                ResolvedMeshBlend::PremulNone | ResolvedMeshBlend::OpaqueOrCutout => {
-                    let pso = if depth_inverted { st.pso_mesh_premul_none_inv.clone() } else { st.pso_mesh_premul_none.clone() };
-                    record_mesh(st, cmd, &pso, 3);
+
+            for cmd in opaque_draws {
+                let pso = match cmd.pso_key {
+                    0 => &dp.mesh_opaque_none,
+                    1 => &dp.mesh_opaque_back,
+                    _ => &dp.mesh_opaque_front,
+                };
+                let out_mode = if cmd.style == 3 { 2 } else { 1 };
+                record_mesh(cmd, pso, out_mode);
+            }
+            for cmd in trans_draws {
+                let idata = &inst_data[cmd.inst_idx as usize];
+                let cw_front = is_back_cull_cw(idata.winding_sign, idata.world_det_sign);
+                match cmd.blend {
+                    ResolvedMeshBlend::Additive => {
+                        record_mesh(cmd, &dp.mesh_add, 4);
+                    }
+                    ResolvedMeshBlend::TwoPassShellPremul => {
+                        let (inner, outer) = if cw_front {
+                            (&dp.mesh_premul_front, &dp.mesh_premul_back)
+                        } else {
+                            (&dp.mesh_premul_back, &dp.mesh_premul_front)
+                        };
+                        record_mesh(cmd, inner, 3);
+                        record_mesh(cmd, outer, 3);
+                    }
+                    ResolvedMeshBlend::PremulBack => {
+                        let pso = if cw_front { &dp.mesh_premul_back } else { &dp.mesh_premul_front };
+                        record_mesh(cmd, pso, 3);
+                    }
+                    ResolvedMeshBlend::PremulNone | ResolvedMeshBlend::OpaqueOrCutout => {
+                        record_mesh(cmd, &dp.mesh_premul_none, 3);
+                    }
                 }
             }
         }
@@ -5571,14 +6492,28 @@ fn compose_snap(
         // 4. Particles & seamless mitered ribbons grouped into texture/blend batches.
         if has_visible_particles {
             cl.SetGraphicsRootSignature(&st.pt_rs);
-            let mut batch_verts: Vec<PtVert> = Vec::with_capacity(256);
+            let fx_resolved: Vec<Option<(&GpuTex, u32)>> = snap
+                .fx_textures
+                .iter()
+                .map(|p| {
+                    if p.is_empty() {
+                        None
+                    } else {
+                        fx_cache.get(p).and_then(Option::as_ref).map(|(t, m)| (t, *m))
+                    }
+                })
+                .collect();
+            pt_batch_verts.clear();
             let mut cur_key: Option<(u32, bool, bool, u32, bool)> = None; // (tex_id, is_premul, is_decal, sprite_mode, use_wrap)
-            let flush_batch = |st: &mut GpuState, key: (u32, bool, bool, u32, bool), verts: &mut Vec<PtVert>| {
+            let mut last_pt_premul: Option<bool> = None;
+            let step = desc_stride as usize;
+
+            let mut flush_batch = |key: (u32, bool, bool, u32, bool), verts: &mut Vec<PtVert>| {
                 if verts.is_empty() {
                     return;
                 }
                 let byte_len = verts.len() * std::mem::size_of::<PtVert>();
-                let Some(vb_s) = st.pt_vb_ring.alloc(byte_len, 16) else {
+                let Some(vb_s) = pt_vb_ring.alloc(byte_len, 16) else {
                     static SAID: AtomicBool = AtomicBool::new(false);
                     if !SAID.swap(true, Relaxed) {
                         tracing::warn!(byte_len, "worldprops: pt_vb_ring allocation failed; dropping particle batch (said once)");
@@ -5586,7 +6521,7 @@ fn compose_snap(
                     verts.clear();
                     return;
                 };
-                let Some(cb_s) = st.cb_ring.alloc(std::mem::size_of::<PtCB>(), 256) else {
+                let Some(cb_s) = cb_ring.alloc(std::mem::size_of::<PtCB>(), 256) else {
                     static SAID: AtomicBool = AtomicBool::new(false);
                     if !SAID.swap(true, Relaxed) {
                         tracing::warn!("worldprops: cb_ring allocation failed; dropping particle batch (said once)");
@@ -5594,7 +6529,9 @@ fn compose_snap(
                     verts.clear();
                     return;
                 };
-                let Some((d_cpu, d_gpu)) = alloc_desc_block(st, 3) else {
+                let Some((d_cpu, d_gpu)) =
+                    alloc_desc_block_parts(desc_cursor, desc_cpu_start, desc_gpu_start, desc_stride, 3)
+                else {
                     static SAID: AtomicBool = AtomicBool::new(false);
                     if !SAID.swap(true, Relaxed) {
                         tracing::warn!("worldprops: descriptor ring allocation failed; dropping particle batch (said once)");
@@ -5610,27 +6547,23 @@ fn compose_snap(
                     depth_params: [cam.proj_a, cam.proj_b, 0.14, if key.4 { 1.0 } else { 0.0 }],
                 };
                 std::ptr::copy_nonoverlapping(&cb, cb_s.cpu.cast::<PtCB>(), 1);
-                let step = st.desc_stride as usize;
                 let sprite_tex = if key.0 > 0 {
-                    snap.fx_textures
+                    fx_resolved
                         .get((key.0 - 1) as usize)
-                        .and_then(|p| st.fx_cache.get(p))
-                        .and_then(Option::as_ref)
-                        .map_or(&st.white_tex, |(t, _)| t)
+                        .and_then(|o| *o)
+                        .map_or(white_tex, |(t, _)| t)
                 } else {
-                    &st.white_tex
+                    white_tex
                 };
-                list.keep(&sprite_tex.res);
-                write_srv(&st.device, d_cpu, scene_depth, depth_srv_fmt, 1);
-                write_srv(&st.device, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: d_cpu.ptr + step }, &exp_cur, DXGI_FORMAT_R32G32B32A32_FLOAT, 1);
-                write_srv(&st.device, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: d_cpu.ptr + step * 2 }, &sprite_tex.res, sprite_tex.srv_format, sprite_tex.mip_levels);
-                let pso = match (key.1, depth_inverted) {
-                    (true, true) => &st.pso_pt_premul_inv,
-                    (true, false) => &st.pso_pt_premul,
-                    (false, true) => &st.pso_pt_add_inv,
-                    (false, false) => &st.pso_pt_add,
-                };
-                cl.SetPipelineState(pso);
+                keep_tex(sprite_tex);
+                copy_desc(device, d_cpu, depth_cpu);
+                copy_desc(device, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: d_cpu.ptr + step }, exp_cpu);
+                copy_or_write_tex_srv(device, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: d_cpu.ptr + step * 2 }, sprite_tex);
+                if last_pt_premul != Some(key.1) {
+                    let pso = if key.1 { &dp.pt_premul } else { &dp.pt_add };
+                    cl.SetPipelineState(pso);
+                    last_pt_premul = Some(key.1);
+                }
                 cl.SetGraphicsRootConstantBufferView(0, cb_s.gpu_addr);
                 cl.SetGraphicsRootDescriptorTable(1, d_gpu);
                 let vbv = D3D12_VERTEX_BUFFER_VIEW {
@@ -5643,7 +6576,10 @@ fn compose_snap(
                 verts.clear();
             };
 
+            // Build visible particle order, coalescing contiguous non-ribbon additive runs
+            // (additive blending is commutative; premultiplied and ribbon order stays exact).
             let pc = snap.particles.len();
+            let mut vis: Vec<(usize, (u32, bool, bool, u32, bool))> = Vec::with_capacity(pc);
             for i in 0..pc {
                 let pt = &snap.particles[i];
                 if pt.alpha <= 0.002 || pt.size <= 0.001 {
@@ -5659,22 +6595,41 @@ fn compose_snap(
                     } else if pt.blend_mode == 5 {
                         4
                     } else {
-                        snap.fx_textures
+                        fx_resolved
                             .get((pt.tex_id - 1) as usize)
-                            .and_then(|p| st.fx_cache.get(p))
-                            .and_then(Option::as_ref)
-                            .map_or(0, |(_, m)| *m)
+                            .and_then(|o| *o)
+                            .map_or(0, |(_, m)| m)
                     }
                 } else {
                     0
                 };
-                let key = (pt.tex_id, is_premul, is_decal, sprite_mode, is_ribbon);
+                vis.push((i, (pt.tex_id, is_premul, is_decal, sprite_mode, is_ribbon)));
+            }
+            let mut run_start = 0usize;
+            while run_start < vis.len() {
+                let k = vis[run_start].1;
+                if k.1 || k.4 {
+                    run_start += 1;
+                    continue;
+                }
+                let mut run_end = run_start + 1;
+                while run_end < vis.len() && !vis[run_end].1.1 && !vis[run_end].1.4 {
+                    run_end += 1;
+                }
+                if run_end - run_start > 2 {
+                    vis[run_start..run_end].sort_by_key(|&(_, key)| (key.0, key.2, key.3));
+                }
+                run_start = run_end;
+            }
+            for &(i, key) in &vis {
                 if cur_key != Some(key) {
                     if let Some(prev_k) = cur_key {
-                        flush_batch(st, prev_k, &mut batch_verts);
+                        flush_batch(prev_k, pt_batch_verts);
                     }
                     cur_key = Some(key);
                 }
+                let pt = &snap.particles[i];
+                let is_ribbon = key.4;
                 let rib_id = pt.ribbon_id_flags & 0xFFFF;
                 let is_vis_rib = |cand: &ShmParticleV4| {
                     cand.alpha > 0.002
@@ -5692,30 +6647,34 @@ fn compose_snap(
                 } else {
                     None
                 };
-                emit_particle_verts(&mut batch_verts, pt, prev_pt, next_pt, &cam);
+                emit_particle_verts(pt_batch_verts, pt, prev_pt, next_pt, &cam);
             }
             if let Some(last_k) = cur_key {
-                flush_batch(st, last_k, &mut batch_verts);
+                flush_batch(last_k, pt_batch_verts);
             }
         }
 
-        // 5. 4-mip Jimenez HDR emissive bloom pyramid.
-        crate::barriers::record_textures(
-            cl,
-            &[whole_texture(&props, [SYNC_RENDER_TARGET, SYNC_COMPUTE_SHADING], [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE], [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE])],
-        );
+        // 5. 4-mip Jimenez HDR emissive bloom pyramid (with coalesced enhanced barriers).
         if bloom_active {
+            crate::barriers::record_textures(
+                cl,
+                &[
+                    whole_texture(&props, [SYNC_RENDER_TARGET, SYNC_COMPUTE_SHADING], [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE], [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE]),
+                    whole_texture(&bloom_down[0], [prev_bloom_sync, SYNC_COMPUTE_SHADING], [prev_bloom_access, ACCESS_UNORDERED_ACCESS], [prev_bloom_layout, LAYOUT_UNORDERED_ACCESS]),
+                ],
+            );
             cl.SetComputeRootSignature(&st.bloom_rs);
-            let run_bloom = |st: &mut GpuState, pso: &ID3D12PipelineState, src0: &ID3D12Resource, src0_fmt: DXGI_FORMAT, src1: &ID3D12Resource, src1_fmt: DXGI_FORMAT, dst: &ID3D12Resource, dw: u32, dh: u32, sw: u32, sh: u32, p0: f32| {
-                let (Some((s_cpu, s_gpu)), Some((u_cpu, u_gpu))) =
-                    (alloc_desc_block(st, 2), alloc_desc_block(st, 1))
-                else {
+            let mut run_bloom = |pso: &ID3D12PipelineState, src0: &ID3D12Resource, src0_fmt: DXGI_FORMAT, src1: &ID3D12Resource, src1_fmt: DXGI_FORMAT, dst: &ID3D12Resource, dw: u32, dh: u32, sw: u32, sh: u32, p0: f32| {
+                let (Some((s_cpu, s_gpu)), Some((u_cpu, u_gpu))) = (
+                    alloc_desc_block_parts(desc_cursor, desc_cpu_start, desc_gpu_start, desc_stride, 2),
+                    alloc_desc_block_parts(desc_cursor, desc_cpu_start, desc_gpu_start, desc_stride, 1),
+                ) else {
                     tracing::warn!("worldprops: descriptor ring allocation failed in bloom pass");
                     return;
                 };
-                write_srv(&st.device, s_cpu, src0, src0_fmt, 1);
-                write_srv(&st.device, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: s_cpu.ptr + st.desc_stride as usize }, src1, src1_fmt, 1);
-                write_uav(&st.device, u_cpu, dst, DXGI_FORMAT_R16G16B16A16_FLOAT);
+                write_srv(device, s_cpu, src0, src0_fmt, 1);
+                write_srv(device, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: s_cpu.ptr + desc_stride as usize }, src1, src1_fmt, 1);
+                write_uav(device, u_cpu, dst, bloom_fmt);
                 let cb = BloomCB { dst_w: dw, dst_h: dh, src_w: sw, src_h: sh, param0: p0, param1: 0.0, pad0: 0.0, pad1: 0.0 };
                 cl.SetPipelineState(pso);
                 cl.SetComputeRoot32BitConstants(0, 8, (&cb as *const BloomCB).cast(), 0);
@@ -5724,69 +6683,85 @@ fn compose_snap(
                 cl.Dispatch(dw.div_ceil(8), dh.div_ceil(8), 1);
             };
             // Downsample 0 (prefilter + Karis)
-            crate::barriers::record_textures(
-                cl,
-                &[whole_texture(&bloom_down[0], [SYNC_ALL, SYNC_COMPUTE_SHADING], [ACCESS_COMMON, ACCESS_UNORDERED_ACCESS], [LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS])],
-            );
-            run_bloom(st, &st.pso_bloom_pre.clone(), &props, DXGI_FORMAT_R16G16B16A16_FLOAT, &exp_cur, DXGI_FORMAT_R32G32B32A32_FLOAT, &bloom_down[0], bloom_dims[0].0, bloom_dims[0].1, rw, rh, sanitize_bloom_threshold(snap.bloom_threshold));
+            run_bloom(&st.pso_bloom_pre, &props, DXGI_FORMAT_R16G16B16A16_FLOAT, &exp_cur, DXGI_FORMAT_R32G32B32A32_FLOAT, &bloom_down[0], bloom_dims[0].0, bloom_dims[0].1, rw, rh, sanitize_bloom_threshold(snap.bloom_threshold));
             // Downsample 1..3
             for m in 1..BLOOM_MIPS {
                 crate::barriers::record_textures(
                     cl,
                     &[
                         whole_texture(&bloom_down[m - 1], [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE], [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE]),
-                        whole_texture(&bloom_down[m], [SYNC_ALL, SYNC_COMPUTE_SHADING], [ACCESS_COMMON, ACCESS_UNORDERED_ACCESS], [LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS]),
+                        whole_texture(&bloom_down[m], [prev_bloom_sync, SYNC_COMPUTE_SHADING], [prev_bloom_access, ACCESS_UNORDERED_ACCESS], [prev_bloom_layout, LAYOUT_UNORDERED_ACCESS]),
                     ],
                 );
-                run_bloom(st, &st.pso_bloom_down.clone(), &bloom_down[m - 1], DXGI_FORMAT_R16G16B16A16_FLOAT, &bloom_down[m - 1], DXGI_FORMAT_R16G16B16A16_FLOAT, &bloom_down[m], bloom_dims[m].0, bloom_dims[m].1, bloom_dims[m - 1].0, bloom_dims[m - 1].1, 0.0);
+                run_bloom(&st.pso_bloom_down, &bloom_down[m - 1], bloom_fmt, &bloom_down[m - 1], bloom_fmt, &bloom_down[m], bloom_dims[m].0, bloom_dims[m].1, bloom_dims[m - 1].0, bloom_dims[m - 1].1, 0.0);
             }
-            // Transition bottom mip to SRV, then upsample 2 -> 1 -> 0 with 3x3 tent filter.
+            // Transition bottom mip to SRV + first upsample target to UAV, then upsample 2 -> 1 -> 0.
             crate::barriers::record_textures(
                 cl,
-                &[whole_texture(&bloom_down[BLOOM_MIPS - 1], [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE], [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE])],
+                &[
+                    whole_texture(&bloom_down[BLOOM_MIPS - 1], [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE], [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE]),
+                    whole_texture(&bloom_up[BLOOM_MIPS - 2], [prev_bloom_sync, SYNC_COMPUTE_SHADING], [prev_bloom_access, ACCESS_UNORDERED_ACCESS], [prev_bloom_layout, LAYOUT_UNORDERED_ACCESS]),
+                ],
             );
             for m in (0..BLOOM_MIPS - 1).rev() {
                 let low_res = if m == BLOOM_MIPS - 2 { &bloom_down[m + 1] } else { &bloom_up[m + 1] };
-                crate::barriers::record_textures(
-                    cl,
-                    &[whole_texture(&bloom_up[m], [SYNC_ALL, SYNC_COMPUTE_SHADING], [ACCESS_COMMON, ACCESS_UNORDERED_ACCESS], [LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS])],
-                );
-                run_bloom(st, &st.pso_bloom_up.clone(), low_res, DXGI_FORMAT_R16G16B16A16_FLOAT, &bloom_down[m], DXGI_FORMAT_R16G16B16A16_FLOAT, &bloom_up[m], bloom_dims[m].0, bloom_dims[m].1, bloom_dims[m + 1].0, bloom_dims[m + 1].1, 0.72);
-                crate::barriers::record_textures(
-                    cl,
-                    &[whole_texture(&bloom_up[m], [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE], [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE])],
-                );
+                run_bloom(&st.pso_bloom_up, low_res, bloom_fmt, &bloom_down[m], bloom_fmt, &bloom_up[m], bloom_dims[m].0, bloom_dims[m].1, bloom_dims[m + 1].0, bloom_dims[m + 1].1, 0.72);
+                if m > 0 {
+                    crate::barriers::record_textures(
+                        cl,
+                        &[
+                            whole_texture(&bloom_up[m], [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE], [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE]),
+                            whole_texture(&bloom_up[m - 1], [prev_bloom_sync, SYNC_COMPUTE_SHADING], [prev_bloom_access, ACCESS_UNORDERED_ACCESS], [prev_bloom_layout, LAYOUT_UNORDERED_ACCESS]),
+                        ],
+                    );
+                } else {
+                    crate::barriers::record_textures(
+                        cl,
+                        &[
+                            whole_texture(&bloom_up[0], [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE], [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE]),
+                            whole_texture(&out_color, [prev_out_sync, SYNC_COMPUTE_SHADING], [prev_out_access, ACCESS_UNORDERED_ACCESS], [prev_out_layout, LAYOUT_UNORDERED_ACCESS]),
+                            whole_texture(&out_reactive, [prev_out_sync, SYNC_COMPUTE_SHADING], [prev_out_access, ACCESS_UNORDERED_ACCESS], [prev_out_layout, LAYOUT_UNORDERED_ACCESS]),
+                        ],
+                    );
+                }
             }
+        } else {
+            crate::barriers::record_textures(
+                cl,
+                &[
+                    whole_texture(&props, [SYNC_RENDER_TARGET, SYNC_COMPUTE_SHADING], [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE], [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE]),
+                    whole_texture(&out_color, [prev_out_sync, SYNC_COMPUTE_SHADING], [prev_out_access, ACCESS_UNORDERED_ACCESS], [prev_out_layout, LAYOUT_UNORDERED_ACCESS]),
+                    whole_texture(&out_reactive, [prev_out_sync, SYNC_COMPUTE_SHADING], [prev_out_access, ACCESS_UNORDERED_ACCESS], [prev_out_layout, LAYOUT_UNORDERED_ACCESS]),
+                ],
+            );
         }
 
         // 6. Composite HDR/ACES + bloom + bloom-inclusive reactive mask.
-        let bloom_src = if bloom_active { &bloom_up[0] } else { &props };
-        crate::barriers::record_textures(
-            cl,
-            &[
-                whole_texture(&out_color, [SYNC_ALL, SYNC_COMPUTE_SHADING], [prev_out_access, ACCESS_UNORDERED_ACCESS], [prev_out_layout, LAYOUT_UNORDERED_ACCESS]),
-                whole_texture(&out_reactive, [SYNC_ALL, SYNC_COMPUTE_SHADING], [prev_out_access, ACCESS_UNORDERED_ACCESS], [prev_out_layout, LAYOUT_UNORDERED_ACCESS]),
-            ],
-        );
-        let (Some((c_s_cpu, c_s_gpu)), Some((c_u_cpu, c_u_gpu))) =
-            (alloc_desc_block(st, 5), alloc_desc_block(st, 2))
-        else {
+        let (bloom_src, bloom_src_fmt) = if bloom_active {
+            (&bloom_up[0], bloom_fmt)
+        } else {
+            (&props, DXGI_FORMAT_R16G16B16A16_FLOAT)
+        };
+        let (Some((c_s_cpu, c_s_gpu)), Some((c_u_cpu, c_u_gpu))) = (
+            alloc_desc_block_parts(desc_cursor, desc_cpu_start, desc_gpu_start, desc_stride, 5),
+            alloc_desc_block_parts(desc_cursor, desc_cpu_start, desc_gpu_start, desc_stride, 2),
+        ) else {
             tracing::warn!("worldprops: descriptor ring allocation failed in composite pass");
             draw_state.after_foreign(list);
             return None;
         };
-        let step = st.desc_stride as usize;
+        let step = desc_stride as usize;
         let (react_res, react_fmt, has_title_reactive) = match valid_reactive {
             Some((r, fmt)) => (r, fmt, 1u32),
             None => (&st.zero_r8, DXGI_FORMAT_R8_UNORM, 0u32),
         };
-        write_srv(&st.device, c_s_cpu, scene_color, color_fmt, 1);
-        write_srv(&st.device, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: c_s_cpu.ptr + step }, &props, DXGI_FORMAT_R16G16B16A16_FLOAT, 1);
-        write_srv(&st.device, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: c_s_cpu.ptr + step * 2 }, react_res, react_fmt, 1);
-        write_srv(&st.device, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: c_s_cpu.ptr + step * 3 }, bloom_src, DXGI_FORMAT_R16G16B16A16_FLOAT, 1);
-        write_srv(&st.device, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: c_s_cpu.ptr + step * 4 }, &exp_cur, DXGI_FORMAT_R32G32B32A32_FLOAT, 1);
-        write_uav(&st.device, c_u_cpu, &out_color, out_fmt);
-        write_uav(&st.device, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: c_u_cpu.ptr + step }, &out_reactive, DXGI_FORMAT_R8_UNORM);
+        write_srv(device, c_s_cpu, scene_color, color_fmt, 1);
+        write_srv(device, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: c_s_cpu.ptr + step }, &props, DXGI_FORMAT_R16G16B16A16_FLOAT, 1);
+        write_srv(device, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: c_s_cpu.ptr + step * 2 }, react_res, react_fmt, 1);
+        write_srv(device, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: c_s_cpu.ptr + step * 3 }, bloom_src, bloom_src_fmt, 1);
+        copy_desc(device, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: c_s_cpu.ptr + step * 4 }, exp_cpu);
+        write_uav(device, c_u_cpu, &out_color, out_fmt);
+        write_uav(device, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: c_u_cpu.ptr + step }, &out_reactive, DXGI_FORMAT_R8_UNORM);
         let comp_cb = CompCB {
             width: rw,
             height: rh,
@@ -5804,34 +6779,31 @@ fn compose_snap(
         cl.SetComputeRootDescriptorTable(2, c_u_gpu);
         cl.Dispatch(rw.div_ceil(8), rh.div_ceil(8), 1);
 
-        // Return all scratch/output textures to canonical COMMON/SRV state so upscalers & next frame see clean layouts.
-        let exit_bars: [TexBarrier; 12] = [
-            whole_texture(&out_color, [SYNC_COMPUTE_SHADING, SYNC_ALL], [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE], [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE]),
-            whole_texture(&out_reactive, [SYNC_COMPUTE_SHADING, SYNC_ALL], [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE], [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE]),
-            whole_texture(&props, [SYNC_COMPUTE_SHADING, SYNC_ALL], [ACCESS_SHADER_RESOURCE, ACCESS_COMMON], [LAYOUT_SHADER_RESOURCE, LAYOUT_COMMON]),
-            whole_texture(&depth_rt, [SYNC_DEPTH_STENCIL, SYNC_ALL], [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_COMMON], [LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_COMMON]),
-            whole_texture(&exp_prev, [SYNC_COMPUTE_SHADING, SYNC_ALL], [ACCESS_SHADER_RESOURCE, ACCESS_COMMON], [LAYOUT_SHADER_RESOURCE, LAYOUT_COMMON]),
-            whole_texture(&bloom_down[0], [SYNC_COMPUTE_SHADING, SYNC_ALL], [ACCESS_SHADER_RESOURCE, ACCESS_COMMON], [LAYOUT_SHADER_RESOURCE, LAYOUT_COMMON]),
-            whole_texture(&bloom_down[1], [SYNC_COMPUTE_SHADING, SYNC_ALL], [ACCESS_SHADER_RESOURCE, ACCESS_COMMON], [LAYOUT_SHADER_RESOURCE, LAYOUT_COMMON]),
-            whole_texture(&bloom_down[2], [SYNC_COMPUTE_SHADING, SYNC_ALL], [ACCESS_SHADER_RESOURCE, ACCESS_COMMON], [LAYOUT_SHADER_RESOURCE, LAYOUT_COMMON]),
-            whole_texture(&bloom_down[3], [SYNC_COMPUTE_SHADING, SYNC_ALL], [ACCESS_SHADER_RESOURCE, ACCESS_COMMON], [LAYOUT_SHADER_RESOURCE, LAYOUT_COMMON]),
-            whole_texture(&bloom_up[0], [SYNC_COMPUTE_SHADING, SYNC_ALL], [ACCESS_SHADER_RESOURCE, ACCESS_COMMON], [LAYOUT_SHADER_RESOURCE, LAYOUT_COMMON]),
-            whole_texture(&bloom_up[1], [SYNC_COMPUTE_SHADING, SYNC_ALL], [ACCESS_SHADER_RESOURCE, ACCESS_COMMON], [LAYOUT_SHADER_RESOURCE, LAYOUT_COMMON]),
-            whole_texture(&bloom_up[2], [SYNC_COMPUTE_SHADING, SYNC_ALL], [ACCESS_SHADER_RESOURCE, ACCESS_COMMON], [LAYOUT_SHADER_RESOURCE, LAYOUT_COMMON]),
+        // Only transition outputs needed by downstream upscalers; internal scratch targets rest in
+        // `LAYOUT_SHADER_RESOURCE` (`props`/`exp`/`bloom_*`) and `LAYOUT_DEPTH_STENCIL_WRITE` (`depth_rt`).
+        let exit_bars: [TexBarrier; 2] = [
+            whole_texture(&out_color, [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING], [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE], [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE]),
+            whole_texture(&out_reactive, [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING], [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE], [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE]),
         ];
-        let exit_len = if bloom_active { 12 } else { 5 };
-        crate::barriers::record_textures(cl, &exit_bars[..exit_len]);
+        crate::barriers::record_textures(cl, &exit_bars);
     }
 
     if let Some(t) = st.targets.as_mut() {
         t.exp_idx = exp_prev_idx;
         t.exp_valid = true;
         t.out_valid = true;
+        t.scratch_primed = true;
+        if bloom_active {
+            t.bloom_primed = true;
+        }
     }
     st.frame_seq += 1;
     draw_state.after_foreign(list);
     list.keep(&st.desc_heap);
     list.keep(&st.cb_ring.res);
+    if used_identity_bones {
+        list.keep(&st.identity_bones);
+    }
     list.keep(&st.pt_vb_ring.res);
     list.keep(&props);
     list.keep(&depth_rt);

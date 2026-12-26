@@ -135,8 +135,29 @@ void encode_pass(uint2 tid) {
     if (tid.x >= g_work_w || tid.y >= g_work_h) {
         return;
     }
+    // At the default 100% working resolution, all four sub-pixel taps land on
+    // the exact same texel — issue a single load and single decode/to_proxy.
+    [branch] if (g_same_size != 0) {
+        float3 src_rgb = g_src.Load(int3(tid, 0)).rgb;
+        [branch] if (g_hdr == 0) {
+            g_dst[tid] = float4((g_src_srgb != 0) ? linear_to_srgb(src_rgb) : saturate(src_rgb), 1.0);
+        } else {
+            g_dst[tid] = float4(linear_to_srgb(to_proxy(decode(src_rgb))), 1.0);
+        }
+        return;
+    }
+    // Exact 2x2 box fast path at 50% scale (no float floor/clamp overhead).
+    [branch] if (g_src_w == g_work_w * 2u && g_src_h == g_work_h * 2u) {
+        int2 base = int2(tid * 2u);
+        float3 sum = to_proxy(decode(g_src.Load(int3(base, 0)).rgb))
+                   + to_proxy(decode(g_src.Load(int3(base + int2(1, 0), 0)).rgb))
+                   + to_proxy(decode(g_src.Load(int3(base + int2(0, 1), 0)).rgb))
+                   + to_proxy(decode(g_src.Load(int3(base + int2(1, 1), 0)).rgb));
+        g_dst[tid] = float4(linear_to_srgb(sum * 0.25), 1.0);
+        return;
+    }
     // Four taps across the pixel's footprint in the picture, averaged in
-    // the proxy's linear light; at the same size all four are the pixel.
+    // the proxy's linear light.
     float2 span = float2((float)g_src_w / (float)g_work_w, (float)g_src_h / (float)g_work_h);
     float2 centre = (float2(tid) + 0.5) * span;
     float3 sum = float3(0.0, 0.0, 0.0);
@@ -155,20 +176,22 @@ void resolve_pass(uint2 tid) {
     float4 source = g_src.Load(int3(tid, 0));
     float3 shown;
     float3 given;
+    uint3 input8 = uint3(0, 0, 0);
+    uint3 output8 = uint3(0, 0, 0);
     if (g_same_size != 0) {
         shown = g_proxy.Load(int3(tid, 0)).rgb;
         given = g_model.Load(int3(tid, 0)).rgb;
         // Exact 8-bit no-op early exit: where the neural model left the proxy
         // untouched, preserve the original 10-bit/HDR pixel bit-for-bit without
         // PQ/BT.2020 round-trip quantisation error.
-        uint3 input8 = (uint3)round(saturate(shown) * 255.0);
-        uint3 output8 = (uint3)round(saturate(given) * 255.0);
+        input8 = (uint3)round(saturate(shown) * 255.0);
+        output8 = (uint3)round(saturate(given) * 255.0);
         if (all(input8 == output8)) {
             g_dst[tid] = (g_src_srgb != 0) ? float4(linear_to_srgb(source.rgb), source.a) : source;
             return;
         }
     } else {
-        float2 uv = (float2(tid) + 0.5) / float2(g_src_w, g_src_h);
+        float2 uv = (float2(tid) + 0.5) * rcp(float2(g_src_w, g_src_h));
         shown = g_proxy.SampleLevel(g_linear, uv, 0).rgb;
         given = g_model.SampleLevel(g_linear, uv, 0).rgb;
         if (all(abs(given - shown) < 1e-6)) {
@@ -179,22 +202,17 @@ void resolve_pass(uint2 tid) {
     float3 original = decode(source.rgb);
     float3 before = max(original, 0.0);
     if (g_hdr != 0 && g_same_size != 0 && g_hdr_delta != 0) {
-        // Reconstruct the exact quantized 8-bit model input under `rgb / (1 + peak)`
-        // and carry the neural correction back as a hue-preserving linear delta.
+        // Carry the neural model's 8-bit proxy correction back as a hue-preserving
+        // linear delta, reusing `input8` / `output8` already quantized above.
         float scale = 1.0 + max(before.r, max(before.g, before.b));
-        float3 input8 = round(linear_to_srgb(before / scale) * 255.0);
-        float3 output8 = round(saturate(given) * 255.0);
-        if (all(input8 == output8)) {
-            g_dst[tid] = source;
-            return;
-        }
-        float3 delta = srgb_to_linear(output8 / 255.0) - srgb_to_linear(input8 / 255.0);
+        float3 delta = srgb_to_linear(float3(output8) * (1.0 / 255.0))
+                     - srgb_to_linear(float3(input8) * (1.0 / 255.0));
         float3 corrected = original + delta * scale;
         g_dst[tid] = float4(encode(finite_or_zero(corrected)), source.a);
         return;
     }
     float3 result =
-        (before + K) * (srgb_to_linear(given) + K) / (srgb_to_linear(shown) + K) - K;
+        (before + K) * (srgb_to_linear(given) + K) * rcp(srgb_to_linear(shown) + K) - K;
     if (g_hdr != 0) {
         // Brightening is held to `g_max_ratio` of the pixel's light (plus
         // a floor): a highlight in a part the model brightened as a whole.

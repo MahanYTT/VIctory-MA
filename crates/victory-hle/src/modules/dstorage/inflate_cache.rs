@@ -5,11 +5,12 @@
 use super::{BCPACK, HRESULT, MEMORY_SOURCE, Request, Scratch, SourceBytes, ZLIB};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, OnceLock, RwLock};
 use victory_formats::bcpack::Tables;
 
 const SHARDS: usize = 16;
+const _: () = assert!(SHARDS.is_power_of_two());
 const MIB: usize = 1 << 20;
 const MAX_ENTRIES: usize = 4096;
 const MAX_RECORD_BYTES: usize = 4 * MIB;
@@ -35,59 +36,221 @@ struct Key {
 }
 
 #[derive(Default)]
+struct KeyHasher(u64);
+
+impl std::hash::Hasher for KeyHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut h = self.0;
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        h ^ (h >> 33)
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.0 = (self.0.rotate_left(7) ^ u64::from(i)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(7) ^ u64::from(i)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(7) ^ i).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut buf = [0u8; 8];
+            buf[..chunk.len()].copy_from_slice(chunk);
+            self.0 = (self.0.rotate_left(7) ^ u64::from_le_bytes(buf))
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+    }
+}
+
+struct Slot {
+    key: Key,
+    value: Arc<Vec<u8>>,
+    referenced: AtomicBool,
+}
+
+#[derive(Default)]
 struct Shard {
     used: usize,
-    order: VecDeque<Key>,
-    data: HashMap<Key, (Arc<Vec<u8>>, bool)>,
+    slots: Vec<Option<Slot>>,
+    free: Vec<u32>,
+    order: VecDeque<u32>,
+    data: HashMap<Key, u32, std::hash::BuildHasherDefault<KeyHasher>>,
 }
 
 impl Shard {
-    fn get(&mut self, key: &Key) -> Option<Arc<Vec<u8>>> {
-        let (value, used) = self.data.get_mut(key)?;
-        *used = true;
-        Some(value.clone())
+    fn get(&self, key: &Key) -> Option<Arc<Vec<u8>>> {
+        let &idx = self.data.get(key)?;
+        let slot = self.slots[idx as usize].as_ref()?;
+        if !slot.referenced.load(Relaxed) {
+            slot.referenced.store(true, Relaxed);
+        }
+        Some(slot.value.clone())
     }
 
     // Second chance for frequently zoomed assets. A scan of unrelated world
-    // data should evict cold entries first. One order entry per live key.
+    // data should evict cold entries first. Indexed clock sweep performs zero
+    // HashMap lookups during eviction.
     fn insert(&mut self, key: Key, value: Arc<Vec<u8>>, budget: usize, retired: &mut Vec<Arc<Vec<u8>>>) {
         let cost = value.capacity();
         if cost > budget || self.data.contains_key(&key) {
             return;
         }
         while self.used + cost > budget || self.order.len() >= MAX_ENTRIES {
-            let Some(old) = self.order.pop_front() else {
+            let Some(idx) = self.order.pop_front() else {
                 return;
             };
-            if let Some((_, referenced)) = self.data.get_mut(&old)
-                && std::mem::take(referenced)
-            {
-                self.order.push_back(old);
+            let Some(slot) = self.slots[idx as usize].as_mut() else {
+                continue;
+            };
+            let referenced = slot.referenced.get_mut();
+            if *referenced {
+                *referenced = false;
+                self.order.push_back(idx);
                 continue;
             }
-            if let Some((old, _)) = self.data.remove(&old) {
-                self.used -= old.capacity();
-                // If reserving the retirement list failed, fall back to the
-                // original eviction without growing the list under the lock.
-                if retired.len() < retired.capacity() {
-                    retired.push(old);
-                }
+            let evicted = self.slots[idx as usize].take().expect("checked Some");
+            self.data.remove(&evicted.key);
+            self.free.push(idx);
+            self.used -= evicted.value.capacity();
+            // If reserving the retirement list failed, fall back to the
+            // original eviction without growing the list under the lock.
+            if retired.len() < retired.capacity() {
+                retired.push(evicted.value);
             }
         }
-        self.order.push_back(key);
+        let idx = if let Some(idx) = self.free.pop() {
+            self.slots[idx as usize] = Some(Slot {
+                key,
+                value,
+                referenced: AtomicBool::new(false),
+            });
+            idx
+        } else {
+            let idx = self.slots.len() as u32;
+            self.slots.push(Some(Slot {
+                key,
+                value,
+                referenced: AtomicBool::new(false),
+            }));
+            idx
+        };
+        self.order.push_back(idx);
         self.used += cost;
-        self.data.insert(key, (value, false));
+        self.data.insert(key, idx);
+    }
+}
+
+/// Monotonic epoch bumped whenever memory pressure drops cached blocks so
+/// worker-local free pools release recycled buffers promptly too.
+static POOL_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+const FREE_POOL_MAX_BYTES: usize = 8 * MIB;
+const FREE_POOL_MAX_BUFS: usize = 8;
+
+#[derive(Default)]
+struct FreePool {
+    epoch: u64,
+    bytes: usize,
+    bufs: Vec<Vec<u8>>,
+}
+
+impl FreePool {
+    fn sync_epoch(&mut self) {
+        let cur = POOL_EPOCH.load(Relaxed);
+        if self.epoch != cur {
+            self.bufs.clear();
+            self.bytes = 0;
+            self.epoch = cur;
+        }
+    }
+
+    /// Prefer exact capacity match, else accept the smallest buffer within
+    /// `compact_tail`'s waste threshold so compacted odd-sized buffers remain
+    /// reusable without inflating shard budget accounting.
+    fn take(&mut self, size: usize) -> Option<Vec<u8>> {
+        self.sync_epoch();
+        let pos = self
+            .bufs
+            .iter()
+            .position(|b| b.capacity() == size)
+            .or_else(|| {
+                self.bufs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, b)| {
+                        let cap = b.capacity();
+                        let waste = cap.saturating_sub(size);
+                        cap >= size && waste < 64 * 1024 && waste < cap / 4
+                    })
+                    .min_by_key(|(_, b)| b.capacity())
+                    .map(|(i, _)| i)
+            })?;
+        let mut buf = self.bufs.swap_remove(pos);
+        self.bytes -= buf.capacity();
+        buf.clear();
+        Some(buf)
+    }
+
+    fn put(&mut self, mut buf: Vec<u8>) {
+        self.sync_epoch();
+        let cap = buf.capacity();
+        if !(4096..=MAX_RECORD_BYTES).contains(&cap)
+            || self.bufs.len() >= FREE_POOL_MAX_BUFS
+            || self.bytes + cap > FREE_POOL_MAX_BYTES
+        {
+            return;
+        }
+        buf.clear();
+        self.bytes += cap;
+        self.bufs.push(buf);
     }
 }
 
 thread_local! {
     static RETIRED: RefCell<Vec<Arc<Vec<u8>>>> = const { RefCell::new(Vec::new()) };
+    static FREE_POOL: RefCell<FreePool> = const { RefCell::new(FreePool { epoch: 0, bytes: 0, bufs: Vec::new() }) };
+}
+
+fn take_pooled_exact(size: usize) -> Option<Vec<u8>> {
+    FREE_POOL
+        .try_with(|p| p.borrow_mut().take(size))
+        .ok()
+        .flatten()
+}
+
+fn return_pooled(buf: Vec<u8>) {
+    let _ = FREE_POOL.try_with(|pool| pool.borrow_mut().put(buf));
+}
+
+fn recycle_retired(retired: &mut Vec<Arc<Vec<u8>>>) {
+    let _ = FREE_POOL.try_with(|pool| {
+        let mut pool = pool.borrow_mut();
+        for arc in retired.drain(..) {
+            if let Some(buf) = Arc::into_inner(arc) {
+                pool.put(buf);
+            }
+        }
+    });
+    retired.clear();
 }
 
 // Reserve before locking. At most one full shard can be retired per insert.
 // The caller retains the new value even if a concurrent miss won the race.
 fn insert_and_collect(
-    bucket: &Mutex<Shard>,
+    bucket: &RwLock<Shard>,
     key: Key,
     decoded: &Arc<Vec<u8>>,
     limit: usize,
@@ -95,7 +258,25 @@ fn insert_and_collect(
 ) {
     debug_assert!(retired.is_empty());
     let _ = retired.try_reserve_exact(MAX_ENTRIES);
-    bucket.lock().unwrap_or_else(|e| e.into_inner()).insert(key, decoded.clone(), limit, retired);
+    bucket.write().unwrap_or_else(|e| e.into_inner()).insert(key, decoded.clone(), limit, retired);
+}
+
+/// Reclaim large unused tails on short zlib streams before publishing into the
+/// cache so budget accounting matches actual decoded bytes without penalizing
+/// exact-fit blocks.
+fn compact_tail(data: Vec<u8>) -> Vec<u8> {
+    let len = data.len();
+    let cap = data.capacity();
+    let wasted = cap.saturating_sub(len);
+    if wasted >= 64 * 1024 && wasted >= cap / 4 {
+        let mut tight = Vec::new();
+        if tight.try_reserve_exact(len).is_ok() {
+            tight.extend_from_slice(&data);
+            return_pooled(data);
+            return tight;
+        }
+    }
+    data
 }
 
 fn allocate_output(
@@ -166,15 +347,17 @@ fn budget() -> usize {
     })
 }
 
-static CACHE: OnceLock<[Mutex<Shard>; SHARDS]> = OnceLock::new();
+static CACHE: OnceLock<[RwLock<Shard>; SHARDS]> = OnceLock::new();
 
 /// Give back disposable decoded blocks under resource pressure. In-flight
 /// copies own their Arcs. Drop each shard outside its lock, before the next.
 #[cold]
 pub(super) fn release_decoded() {
+    POOL_EPOCH.fetch_add(1, Relaxed);
+    let _ = FREE_POOL.try_with(|p| p.borrow_mut().sync_epoch());
     if let Some(shards) = CACHE.get() {
         for shard in shards {
-            let mut guard = shard.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = shard.write().unwrap_or_else(|e| e.into_inner());
             let old = std::mem::take(&mut *guard);
             drop(guard);
             drop(old);
@@ -182,8 +365,60 @@ pub(super) fn release_decoded() {
     }
 }
 
-fn shard(key: &Key) -> &'static Mutex<Shard> {
-    let shards = CACHE.get_or_init(|| std::array::from_fn(|_| Mutex::default()));
+/// Evicts at least `target` bytes from cached decoded blocks using a rotating
+/// shard cursor and second-chance `referenced` pass before force-evicting hot
+/// blocks, avoiding repeated wipes of shard 0 or the entire 192–768 MiB cache.
+#[cold]
+pub(super) fn release_decoded_partial(target: usize) {
+    POOL_EPOCH.fetch_add(1, Relaxed);
+    let _ = FREE_POOL.try_with(|p| p.borrow_mut().sync_epoch());
+    static EVICT_CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let Some(shards) = CACHE.get() else { return };
+    let start = EVICT_CURSOR.fetch_add(1, Relaxed) % SHARDS;
+    let mut freed = 0usize;
+    let mut retired = Vec::new();
+    let _ = retired.try_reserve_exact(MAX_ENTRIES);
+    for force in [false, true] {
+        for step in 0..SHARDS {
+            if freed >= target {
+                return;
+            }
+            let shard = &shards[(start + step) % SHARDS];
+            let mut guard = shard.write().unwrap_or_else(|e| e.into_inner());
+            let mut checked = 0usize;
+            let max_checks = guard.order.len();
+            while freed < target && checked < max_checks {
+                let Some(idx) = guard.order.pop_front() else {
+                    break;
+                };
+                checked += 1;
+                let Some(slot) = guard.slots[idx as usize].as_mut() else {
+                    continue;
+                };
+                let referenced = slot.referenced.get_mut();
+                if !force && *referenced {
+                    *referenced = false;
+                    guard.order.push_back(idx);
+                    continue;
+                }
+                let evicted = guard.slots[idx as usize].take().expect("checked Some");
+                guard.data.remove(&evicted.key);
+                guard.free.push(idx);
+                let cap = evicted.value.capacity();
+                guard.used -= cap;
+                freed += cap;
+                if retired.len() < retired.capacity() {
+                    retired.push(evicted.value);
+                }
+            }
+            drop(guard);
+            retired.clear();
+        }
+    }
+}
+
+fn shard(key: &Key) -> &'static RwLock<Shard> {
+    let shards = CACHE.get_or_init(|| std::array::from_fn(|_| RwLock::default()));
     let seed = match key.source {
         Source::File {
             generation, offset, ..
@@ -191,7 +426,7 @@ fn shard(key: &Key) -> &'static Mutex<Shard> {
         Source::Memory(bytes) => u64::from_le_bytes(bytes[..8].try_into().unwrap()),
     } ^ u64::from(key.format).wrapping_mul(0x517cc1b727220a95)
         ^ u64::from(key.intermediate).wrapping_mul(0x2545f4914f6cdd1d);
-    &shards[(seed.wrapping_mul(0x9e3779b97f4a7c15) >> 60) as usize]
+    &shards[(seed.wrapping_mul(0x9e3779b97f4a7c15) >> (64 - SHARDS.trailing_zeros())) as usize]
 }
 
 fn count(hit: bool, size: usize, memory: bool) {
@@ -265,6 +500,35 @@ pub(super) fn lookup(request: &Request) -> Lookup {
     lookup_with_limit(request, budget())
 }
 
+/// Fast sampled 64-bit fingerprint gate for large `MEMORY_SOURCE` payloads:
+/// never decides equality (cache keys remain full 256-bit BLAKE3), only avoids
+/// hashing up to 4 MiB of one-shot runtime streams on first sight.
+fn memory_source_seen(bytes: &[u8], format: u8, dest_size: u32, intermediate: u32) -> bool {
+    const SLOTS: usize = 4096;
+    static SEEN: [std::sync::atomic::AtomicU64; SLOTS] =
+        [const { std::sync::atomic::AtomicU64::new(0) }; SLOTS];
+    let take = |off: usize| -> u64 {
+        let end = (off + 8).min(bytes.len());
+        let mut buf = [0u8; 8];
+        buf[..end - off].copy_from_slice(&bytes[off..end]);
+        u64::from_le_bytes(buf)
+    };
+    let mut h = (bytes.len() as u64)
+        ^ (u64::from(dest_size) << 24)
+        ^ (u64::from(format) << 56)
+        ^ u64::from(intermediate).wrapping_mul(0x2545_f491_4f6c_dd1d);
+    h = (h.rotate_left(7) ^ take(0)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    h = (h.rotate_left(7) ^ take(bytes.len() / 2)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    h = (h.rotate_left(7) ^ take(bytes.len().saturating_sub(8))).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let fp = h | 1;
+    let slot = &SEEN[((fp >> 16) as usize) & (SLOTS - 1)];
+    if slot.load(Relaxed) == fp {
+        return true;
+    }
+    slot.store(fp, Relaxed);
+    false
+}
+
 fn lookup_with_limit(request: &Request, limit: usize) -> Lookup {
     let format_bits = request.options & (ZLIB | BCPACK);
     if format_bits == 0 || (request.options & !(ZLIB | BCPACK | MEMORY_SOURCE)) != 0 {
@@ -283,11 +547,24 @@ fn lookup_with_limit(request: &Request, limit: usize) -> Lookup {
         return Lookup::Miss(Miss(None));
     }
     let memory = request.options & MEMORY_SOURCE != 0;
+    if memory && request.source_size as usize > MAX_RECORD_BYTES {
+        return Lookup::Direct;
+    }
+    let intermediate = if format_bits & ZLIB != 0 && format_bits & BCPACK != 0 {
+        request.intermediate_size
+    } else {
+        0
+    };
     let source = if memory {
         // SAFETY: request validation and lifetime are the same as read_source.
         let bytes = unsafe {
             std::slice::from_raw_parts(request.source.cast::<u8>(), request.source_size as usize)
         };
+        // Skip full multi-MB BLAKE3 on one-shot large MEMORY_SOURCE chunks until
+        // the same sampled fingerprint is observed a second time.
+        if bytes.len() > 16 * 1024 && !memory_source_seen(bytes, format_bits as u8, size, intermediate) {
+            return Lookup::Miss(Miss(None));
+        }
         Source::Memory(*blake3::hash(bytes).as_bytes())
     } else {
         // SAFETY: file reference is held by this worker until completion.
@@ -298,11 +575,6 @@ fn lookup_with_limit(request: &Request, limit: usize) -> Lookup {
             bytes: request.source_size,
         }
     };
-    let intermediate = if format_bits & ZLIB != 0 && format_bits & BCPACK != 0 {
-        request.intermediate_size
-    } else {
-        0
-    };
     let key = Key {
         source,
         format: format_bits as u8,
@@ -310,7 +582,7 @@ fn lookup_with_limit(request: &Request, limit: usize) -> Lookup {
         intermediate,
     };
     let bucket = shard(&key);
-    let hit = bucket.lock().unwrap_or_else(|e| e.into_inner()).get(&key);
+    let hit = bucket.read().unwrap_or_else(|e| e.into_inner()).get(&key);
     count(hit.is_some(), size as usize, memory);
     match hit {
         Some(data) => Lookup::Hit(data),
@@ -325,7 +597,7 @@ impl Miss {
         let Some((key, limit)) = self.0 else { return };
         let size = key.size as usize;
         let mut data = Vec::new();
-        if bytes.len() > size || data.try_reserve_exact(size).is_err() {
+        if bytes.len() > size || data.try_reserve_exact(bytes.len()).is_err() {
             return;
         }
         data.extend_from_slice(bytes);
@@ -353,12 +625,19 @@ impl Miss {
                 .map_err(|e| super::fail(request, super::INVALID_DATA, &e.to_string()))?;
                 return Ok(Entry::Uncached(data));
             };
-            let mut data = allocate_output(request, Vec::try_reserve_exact, release_decoded)?;
+            let mut data = match take_pooled_exact(size) {
+                Some(buf) => buf,
+                None => allocate_output(request, Vec::try_reserve_exact, || {
+                    release_decoded_partial(size.max(32 * MIB));
+                })?,
+            };
             data.resize(size, 0);
-            super::stats::timed(super::Phase::Unpack, || {
+            if let Err(e) = super::stats::timed(super::Phase::Unpack, || {
                 victory_formats::bcpack::decode(bc, &compressed, &mut data, tables)
-            })
-            .map_err(|e| super::fail(request, super::INVALID_DATA, &e.to_string()))?;
+            }) {
+                return_pooled(data);
+                return Err(super::fail(request, super::INVALID_DATA, &e.to_string()));
+            }
             return Ok(Entry::Decoded(Self::remember(key, limit, data)));
         }
         let Some((key, limit)) = self.0 else {
@@ -373,22 +652,28 @@ impl Miss {
             data.truncate(n);
             return Ok(Entry::Uncached(data));
         };
-        let mut data = allocate_output(request, Vec::try_reserve_exact, release_decoded)?;
+        let mut data = match take_pooled_exact(size) {
+            Some(buf) => buf,
+            None => allocate_output(request, Vec::try_reserve_exact, || {
+                release_decoded_partial(size.max(32 * MIB));
+            })?,
+        };
         // #820/#827: a decoder may have written part of a block when it
         // fails, with no reliable byte count. Keep the same source alive
         // through recovery and any final replay inside into_destination.
         if inflate_uninit(&compressed, &mut data, size).is_err() {
+            return_pooled(data);
             return Ok(Entry::Replay(compressed));
         }
 
-        Ok(Entry::Decoded(Self::remember(key, limit, data)))
+        Ok(Entry::Decoded(Self::remember(key, limit, compact_tail(data))))
     }
 
     fn remember(key: Key, limit: usize, data: Vec<u8>) -> Arc<Vec<u8>> {
         let decoded = Arc::new(data);
         RETIRED.with_borrow_mut(|retired| {
             insert_and_collect(shard(&key), key, &decoded, limit, retired);
-            retired.clear();
+            recycle_retired(retired);
         });
         decoded
     }
@@ -628,7 +913,7 @@ pub(super) mod tests {
             } else {
                 assert!(out == baseline, "cached output differed from direct output");
                 assert_eq!(
-                    shard(&key).lock().unwrap().data.contains_key(&key),
+                    shard(&key).read().unwrap().data.contains_key(&key),
                     cacheable
                 );
             }
@@ -815,7 +1100,7 @@ pub(super) mod tests {
     #[test]
     fn stored_result_respects_ram_admission_and_keeps_only_the_verified_prefix() {
         let key = Key { size: 16384, ..key(u64::MAX) };
-        let cached = || shard(&key).lock().unwrap().get(&key);
+        let cached = || shard(&key).read().unwrap().get(&key);
         let payload = vec![0x31; key.size as usize - 7];
         Miss(None).remember_stored(&payload);
         assert!(cached().is_none());
@@ -824,7 +1109,7 @@ pub(super) mod tests {
         Miss(Some((key, MIB))).remember_stored(&payload);
         let hit = cached().expect("disk hit retained for the next read");
         assert_eq!(hit.as_slice(), payload);
-        assert_eq!(hit.capacity(), key.size as usize);
+        assert_eq!(hit.capacity(), payload.len());
     }
 
     #[test]
@@ -865,7 +1150,7 @@ pub(super) mod tests {
 
     #[test]
     fn full_referenced_sweep_releases_last_arcs_after_unlock_and_charges_capacity() {
-        let bucket = Mutex::new(Shard::default());
+        let bucket = RwLock::new(Shard::default());
         let mut retired = Vec::new();
         let mut weak = Vec::new();
         let budget = MAX_ENTRIES * 8;
@@ -873,7 +1158,7 @@ pub(super) mod tests {
             let value = Arc::new(vec![3; 8]);
             weak.push(Arc::downgrade(&value));
             insert_and_collect(&bucket, key(i), &value, budget, &mut retired);
-            bucket.lock().unwrap().get(&key(i)).unwrap();
+            bucket.read().unwrap().get(&key(i)).unwrap();
         }
         let active = weak[1].upgrade().unwrap();
         let mut bytes = Vec::with_capacity(budget);
@@ -884,7 +1169,7 @@ pub(super) mod tests {
         assert_eq!(Arc::strong_count(&retired[0]), 1);
         assert!(weak.iter().all(|w| w.upgrade().is_some()));
         {
-            let shard = bucket.try_lock().expect("shard unlocked before releasing evictions");
+            let shard = bucket.try_write().expect("shard unlocked before releasing evictions");
             assert_eq!((shard.used, shard.order.len(), shard.data.len()), (budget, 1, 1));
         }
         retired.clear();
@@ -896,12 +1181,12 @@ pub(super) mod tests {
         // A duplicate cannot evict the winner, even with a full budget.
         insert_and_collect(&bucket, key(9000), &Arc::new(vec![9; 8]), budget, &mut retired);
         assert!(retired.is_empty());
-        assert!(Arc::ptr_eq(&bucket.lock().unwrap().get(&key(9000)).unwrap(), &decoded));
+        assert!(Arc::ptr_eq(&bucket.read().unwrap().get(&key(9000)).unwrap(), &decoded));
     }
 
     #[test]
     fn racing_decodes_publish_only_one_value() {
-        let bucket = Mutex::new(Shard::default());
+        let bucket = RwLock::new(Shard::default());
         let start = std::sync::Barrier::new(4);
         std::thread::scope(|scope| {
             for i in 0..4 {
@@ -914,7 +1199,7 @@ pub(super) mod tests {
                 });
             }
         });
-        let shard = bucket.lock().unwrap();
+        let shard = bucket.read().unwrap();
         assert_eq!((shard.used, shard.order.len(), shard.data.len()), (8, 1, 1));
     }
 
@@ -938,7 +1223,7 @@ pub(super) mod tests {
         }
 
         let bucket = shard(&key(0));
-        let mut cache = bucket.lock().unwrap();
+        let mut cache = bucket.write().unwrap();
         cache.insert(key(0), Arc::new(vec![7; 8]), 16, &mut Vec::new());
         cache.insert(key(1), Arc::new(vec![9; 8]), 16, &mut Vec::new());
         let active = cache.get(&key(0)).unwrap();
@@ -949,7 +1234,7 @@ pub(super) mod tests {
         assert!(idle.upgrade().is_none());
         assert_eq!(Arc::strong_count(&active), 1);
         assert_eq!(active.as_slice(), &[7; 8]);
-        let mut cache = bucket.lock().unwrap();
+        let mut cache = bucket.write().unwrap();
         assert_eq!((cache.used, cache.order.len(), cache.data.len()), (0, 0, 0));
         cache.insert(key(0), Arc::new(vec![3; 8]), 8, &mut Vec::new());
         assert_eq!(cache.get(&key(0)).unwrap().as_slice(), &[3; 8]);

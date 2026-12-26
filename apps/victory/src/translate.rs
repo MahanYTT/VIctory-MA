@@ -246,7 +246,8 @@ pub fn run(
     let threads = worker_threads(
         jobs, logical, pipelines, emit::host_is_amd(), victory_gpu::pipeline::compile_slots,
     );
-    let seen = Mutex::new(HashSet::new());
+    let seen: Mutex<HashSet<blake3::Hash, Blake3BuildHasher>> =
+        Mutex::new(HashSet::with_hasher(Blake3BuildHasher));
     let total = Mutex::new(Tally::default());
     for root in &paths {
         for entry in walkdir::WalkDir::new(root)
@@ -365,10 +366,36 @@ pub fn run(
     Ok(())
 }
 
+#[derive(Default)]
+struct Blake3BuildHasher;
+struct Blake3IdHasher(u64);
+
+impl std::hash::BuildHasher for Blake3BuildHasher {
+    type Hasher = Blake3IdHasher;
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        Blake3IdHasher(0)
+    }
+}
+
+impl std::hash::Hasher for Blake3IdHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut buf = [0u8; 8];
+        let n = bytes.len().min(8);
+        buf[..n].copy_from_slice(&bytes[..n]);
+        self.0 = u64::from_ne_bytes(buf);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
 fn translate(
     source: &Source,
     path: &Path,
-    seen: &Mutex<HashSet<blake3::Hash>>,
+    seen: &Mutex<HashSet<blake3::Hash, Blake3BuildHasher>>,
     t: &mut Tally,
     checks: &mut Checks,
 ) {
@@ -376,35 +403,51 @@ fn translate(
     let Some(bytes) = source.bytes() else {
         return t.fail("corrupt record".into(), example);
     };
-    // The hash a run's log names the shader by (`hash=` in "first bind",
-    // "shader does not translate", "host pipeline refused").
-    let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
-    let _zone = victory_tracy::zone!("translate (offline)", "{hash}");
-    let example = || format!("{}{} #{hash}", path.display(), source.label());
     t.containers += 1;
     let Ok(container) = Container::parse(&bytes) else {
-        return t.fail("no DXIL part (SM5 or older)".into(), example);
+        return t.fail("no DXIL part (SM5 or older)".into(), || {
+            let h = blake3::hash(&bytes).to_hex();
+            format!("{}{} #{}", path.display(), source.label(), &h[..16])
+        });
     };
     let Some(dxil) = container.part(FourCC::DXIL).map(|p| p.data) else {
-        return t.fail("no DXIL part (SM5 or older)".into(), example);
+        return t.fail("no DXIL part (SM5 or older)".into(), || {
+            let h = blake3::hash(&bytes).to_hex();
+            format!("{}{} #{}", path.display(), source.label(), &h[..16])
+        });
     };
     // `~`: the hash of the code alone; containers that differ only around
     // it are translated once, the others listed as duplicates of it.
     let code = blake3::hash(dxil);
-    let code8 = code.to_hex()[..8].to_owned();
-    let example = || format!("{} ~{code8}", example());
     if !lock(seen).insert(code) {
         t.duplicates += 1;
         if t.list {
-            t.lines.push(format!("{}  duplicate", example()));
+            let h = blake3::hash(&bytes).to_hex();
+            let c = code.to_hex();
+            t.lines.push(format!(
+                "{}{} #{} ~{}  duplicate",
+                path.display(),
+                source.label(),
+                &h[..16],
+                &c[..8],
+            ));
         }
         return;
     }
+    // The hash a run's log names the shader by (`hash=` in "first bind",
+    // "shader does not translate", "host pipeline refused").
+    let hash_hex = blake3::hash(&bytes).to_hex();
+    let hash = &hash_hex[..16];
+    let _zone = victory_tracy::zone!("translate (offline)", "{hash}");
+    let example = || {
+        let c = code.to_hex();
+        format!("{}{} #{hash} ~{}", path.display(), source.label(), &c[..8])
+    };
     let programs = match native_programs(dxil) {
         Ok(p) => p,
         Err(e) => return t.fail(e.to_string(), example),
     };
-    translate_programs(&container, &hash, programs, &example, t, checks);
+    translate_programs(&container, hash, programs, &example, t, checks);
 }
 
 fn translate_programs(

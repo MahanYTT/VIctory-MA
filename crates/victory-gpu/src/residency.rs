@@ -1,7 +1,7 @@
 //! Asynchronous paging for committed, read-only textures.
 //! Adapted from iPixzl/victory, a0267cf.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -31,6 +31,8 @@ struct Paging {
     /// enqueue in flight: the paging queue need not signal them in order).
     free: Vec<PagingFence>,
     pending: Vec<Pending>,
+    /// O(1) pointer index from `resource.as_raw() as usize` -> index in `pending`.
+    by_resource: Option<crate::host::FastMap<usize, usize>>,
 }
 
 // VIctory-MA owns one device for the lifetime of the process.
@@ -38,11 +40,58 @@ static DEVICE: OnceLock<Option<ID3D12Device3>> = OnceLock::new();
 static PAGING: Mutex<Paging> = Mutex::new(Paging {
     free: Vec::new(),
     pending: Vec::new(),
+    by_resource: None,
 });
 
 /// Entries in [`Paging::pending`]: 0 lets [`gate`] and [`settle`] go by
 /// without the lock.
 static PENDING: AtomicU64 = AtomicU64::new(0);
+
+/// Per-pointer-bucket reference counts for pending resources so [`settle`]
+/// skips `PAGING.lock()` on the ~99.9% of view writes whose resource is
+/// already resident even during active streaming bursts. 4096 buckets keeps
+/// burst collision rate low (11.5% at N=500 vs 85.9% at 256 buckets).
+const PENDING_BUCKETS: usize = 4096;
+
+#[repr(align(64))]
+struct PaddedRef(AtomicU32);
+
+/// Cache-line padded bucket counts (256 KiB total) so concurrent streaming
+/// `enqueue`/`remove_pending` updates do not false-share lines with `settle`.
+static PENDING_REFS: [PaddedRef; PENDING_BUCKETS] =
+    [const { PaddedRef(AtomicU32::new(0)) }; PENDING_BUCKETS];
+
+/// Per-queue gate locks serialize concurrent `queue.Wait()` submissions for
+/// the same command queue outside `PAGING`, preventing duplicate WDDM sync
+/// packets during burst streaming. Lock order: `GATE_LOCKS[shard] -> PAGING`.
+const GATE_SHARDS: usize = 8;
+static GATE_LOCKS: [Mutex<()>; GATE_SHARDS] = [const { Mutex::new(()) }; GATE_SHARDS];
+
+#[inline]
+fn gate_shard(queue_key: usize) -> usize {
+    (queue_key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 61) & (GATE_SHARDS - 1)
+}
+
+#[inline]
+fn pending_bucket(raw: usize) -> usize {
+    (raw.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 52) & (PENDING_BUCKETS - 1)
+}
+
+fn remove_pending(p: &mut Paging, idx: usize) -> Pending {
+    let done = p.pending.swap_remove(idx);
+    let done_key = done.resource.as_raw() as usize;
+    if let Some(map) = p.by_resource.as_mut() {
+        if map.get(&done_key).copied() == Some(idx) {
+            map.remove(&done_key);
+        }
+        if idx < p.pending.len() {
+            let moved_key = p.pending[idx].resource.as_raw() as usize;
+            map.insert(moved_key, idx);
+        }
+    }
+    PENDING_REFS[pending_bucket(done_key)].0.fetch_sub(1, Ordering::Release);
+    done
+}
 
 /// Textures made resident asynchronously, enqueues refused, CPU waits in
 /// [`settle`], queue waits put by [`gate`].
@@ -85,7 +134,7 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
     };
     // Creation and enqueue can enter the driver. Keep them out of the lock
     // used by queue submission. Reclaim completed fences before allocating a new one.
-    let mut retired = Vec::new();
+    let mut retired: smallvec::SmallVec<[ID3D12Resource; 8]> = smallvec::SmallVec::new();
     let free = {
         let mut p = paging();
         if p.free.is_empty() && !p.pending.is_empty() {
@@ -120,6 +169,10 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
         return false;
     }
     f.value = value;
+    let res_key = resource.as_raw() as usize;
+    PENDING_REFS[pending_bucket(res_key)].0.fetch_add(1, Ordering::Release);
+    let idx = p.pending.len();
+    p.by_resource.get_or_insert_with(Default::default).insert(res_key, idx);
     p.pending.push(Pending {
         resource: resource.clone(),
         fence: f.fence,
@@ -133,12 +186,12 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
 
 /// Takes the entries whose fence came out of the table, their fences back
 /// for the next enqueues.
-fn prune(p: &mut Paging, retired: &mut Vec<ID3D12Resource>) {
+fn prune(p: &mut Paging, retired: &mut smallvec::SmallVec<[ID3D12Resource; 8]>) {
     let mut i = 0;
     while i < p.pending.len() {
         // SAFETY: a plain query (`u64::MAX` once the device is removed).
         if unsafe { p.pending[i].fence.GetCompletedValue() } >= p.pending[i].value {
-            let done = p.pending.swap_remove(i);
+            let done = remove_pending(p, i);
             retired.push(done.resource);
             p.free.push(PagingFence {
                 fence: done.fence,
@@ -166,32 +219,93 @@ fn gate(queue: &ID3D12CommandQueue) {
     if PENDING.load(Ordering::Acquire) == 0 {
         return;
     }
-    let mut retired = Vec::new(); // Release COM references outside the paging lock.
     let key = queue.as_raw() as usize;
-    let mut p = paging();
-    prune(&mut p, &mut retired);
-    let mut fallback = Vec::new();
-    for e in &mut p.pending {
-        if e.waited.contains(&key) {
-            continue;
+    let mut fallback: smallvec::SmallVec<[(ID3D12Fence, u64); 4]> = smallvec::SmallVec::new();
+    {
+        let _queue_gate = GATE_LOCKS[gate_shard(key)].lock().unwrap_or_else(|e| e.into_inner());
+        if PENDING.load(Ordering::Acquire) == 0 {
+            return;
         }
-        // SAFETY: our queue and a fence of ours.
-        match unsafe { queue.Wait(&e.fence, e.value) } {
-            Ok(()) => {
-                e.waited.push(key);
-                ASYNC_COUNTS[3].fetch_add(1, Ordering::Relaxed);
-            }
-            Err(err) => {
-                // Never submit a reference to memory that is still being paged in.
-                fallback.push((e.fence.clone(), e.value));
-                static SAID: AtomicBool = AtomicBool::new(false);
-                if !SAID.swap(true, Ordering::Relaxed) {
-                    tracing::warn!(error = %err, "residency: a queue could not be told to wait for a texture's residency (said once)");
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<(
+                Vec<(usize, usize, ID3D12Fence, u64)>,
+                Vec<(usize, usize, u64)>,
+            )> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+        }
+        let mut retired: smallvec::SmallVec<[ID3D12Resource; 8]> = smallvec::SmallVec::new();
+        SCRATCH.with(|cell| {
+            let (to_wait, waited_ok) = &mut *cell.borrow_mut();
+            to_wait.clear();
+            waited_ok.clear();
+            {
+                let mut p = paging();
+                prune(&mut p, &mut retired);
+                to_wait.reserve(p.pending.len());
+                for e in &p.pending {
+                    if !e.waited.contains(&key) {
+                        to_wait.push((
+                            e.resource.as_raw() as usize,
+                            e.fence.as_raw() as usize,
+                            e.fence.clone(),
+                            e.value,
+                        ));
+                    }
                 }
             }
-        }
+            if to_wait.is_empty() {
+                return;
+            }
+            // Issue `queue.Wait` driver calls strictly outside `PAGING.lock()` so
+            // concurrent `enqueue()` and `settle()` calls never stall behind submission.
+            waited_ok.reserve(to_wait.len());
+            for (res_key, fence_raw, fence, value) in to_wait.drain(..) {
+                // SAFETY: our queue and a live cloned fence of ours.
+                match unsafe { queue.Wait(&fence, value) } {
+                    Ok(()) => {
+                        waited_ok.push((res_key, fence_raw, value));
+                        ASYNC_COUNTS[3].fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(err) => {
+                        // Never submit a reference to memory that is still being paged in.
+                        fallback.push((fence, value));
+                        static SAID: AtomicBool = AtomicBool::new(false);
+                        if !SAID.swap(true, Ordering::Relaxed) {
+                            tracing::warn!(error = %err, "residency: a queue could not be told to wait for a texture's residency (said once)");
+                        }
+                    }
+                }
+            }
+            if !waited_ok.is_empty() {
+                let mut p = paging();
+                for (res_key, fence_raw, value) in waited_ok.drain(..) {
+                    let idx = p
+                        .by_resource
+                        .as_ref()
+                        .and_then(|m| m.get(&res_key).copied())
+                        .filter(|&i| {
+                            i < p.pending.len()
+                                && p.pending[i].resource.as_raw() as usize == res_key
+                                && p.pending[i].fence.as_raw() as usize == fence_raw
+                                && p.pending[i].value == value
+                        })
+                        .or_else(|| {
+                            p.pending.iter().position(|e| {
+                                e.resource.as_raw() as usize == res_key
+                                    && e.fence.as_raw() as usize == fence_raw
+                                    && e.value == value
+                            })
+                        });
+                    if let Some(i) = idx {
+                        let e = &mut p.pending[i];
+                        if !e.waited.contains(&key) {
+                            e.waited.push(key);
+                        }
+                    }
+                }
+            }
+        });
+        drop(retired);
     }
-    drop(p);
     for (fence, value) in fallback {
         wait_for(&fence, value);
     }
@@ -205,13 +319,22 @@ pub(crate) fn settle(resource: &ID3D12Resource) {
         return;
     }
     let key = resource.as_raw() as usize;
+    if PENDING_REFS[pending_bucket(key)].0.load(Ordering::Acquire) == 0 {
+        return;
+    }
     let mut retired = None;
     let wait = {
         let mut p = paging();
-        if let Some(i) = p.pending.iter().position(|e| e.resource.as_raw() as usize == key) {
+        let found = p
+            .by_resource
+            .as_ref()
+            .and_then(|m| m.get(&key).copied())
+            .filter(|&i| i < p.pending.len() && p.pending[i].resource.as_raw() as usize == key)
+            .or_else(|| p.pending.iter().position(|e| e.resource.as_raw() as usize == key));
+        if let Some(i) = found {
             // SAFETY: a plain query (`u64::MAX` once the device is removed).
             if unsafe { p.pending[i].fence.GetCompletedValue() } >= p.pending[i].value {
-                let done = p.pending.swap_remove(i);
+                let done = remove_pending(&mut p, i);
                 p.free.push(PagingFence {
                     fence: done.fence,
                     value: done.value,
@@ -231,6 +354,46 @@ pub(crate) fn settle(resource: &ID3D12Resource) {
         ASYNC_COUNTS[2].fetch_add(1, Ordering::Relaxed);
         let _zone = victory_tracy::zone!("residency: a view waits for its texture");
         wait_for(&fence, value);
+        // Prune the completed entry now so subsequent settle()/gate() calls do
+        // not keep scanning it or holding the texture/fence until the next gate.
+        let fence_raw = fence.as_raw();
+        let retired = {
+            let mut p = paging();
+            let found = p
+                .by_resource
+                .as_ref()
+                .and_then(|m| m.get(&key).copied())
+                .filter(|&i| {
+                    i < p.pending.len()
+                        && p.pending[i].resource.as_raw() as usize == key
+                        && p.pending[i].fence.as_raw() == fence_raw
+                        && p.pending[i].value == value
+                })
+                .or_else(|| {
+                    p.pending.iter().position(|e| {
+                        e.resource.as_raw() as usize == key
+                            && e.fence.as_raw() == fence_raw
+                            && e.value == value
+                    })
+                });
+            if let Some(i) = found {
+                // SAFETY: `wait_for` just returned; plain fence progress query.
+                if unsafe { p.pending[i].fence.GetCompletedValue() } >= p.pending[i].value {
+                    let done = remove_pending(&mut p, i);
+                    p.free.push(PagingFence {
+                        fence: done.fence,
+                        value: done.value,
+                    });
+                    PENDING.store(p.pending.len() as u64, Ordering::Release);
+                    Some(done.resource)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        drop(retired);
     }
 }
 

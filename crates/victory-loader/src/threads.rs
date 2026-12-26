@@ -203,12 +203,16 @@ fn end_other_threads(keep: &[u32]) {
         if new.is_empty() {
             break;
         }
+        // SAFETY: fetch `ntdll.dll` handle once per exit snapshot instead of per thread.
+        let ntdll = unsafe {
+            windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(c"ntdll.dll".as_ptr().cast())
+        };
         for id in new {
             // SAFETY: a thread of this process, which is exiting.
             unsafe {
                 let thread = OpenThread(THREAD_TERMINATE | THREAD_QUERY_INFORMATION, 0, id);
                 if !thread.is_null() {
-                    if !starts_in(thread, c"ntdll.dll") {
+                    if !starts_in_handle(thread, ntdll) {
                         TerminateThread(thread, 0);
                     }
                     CloseHandle(thread);
@@ -241,6 +245,8 @@ pub fn disable_thread_calls(base: usize) -> Option<bool> {
 #[unsafe(link_section = ".CRT$XLAV")]
 static ON_THREAD: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) = on_thread;
 
+const STACK_NOTIFY_MAX: usize = 8;
+
 unsafe extern "system" fn on_thread(_: *mut c_void, reason: u32, _: *mut c_void) {
     if reason != DLL_THREAD_ATTACH && reason != DLL_THREAD_DETACH {
         return;
@@ -250,14 +256,41 @@ unsafe extern "system" fn on_thread(_: *mut c_void, reason: u32, _: *mut c_void)
     }
     // A snapshot: title code may map and attach another DLL from here.
     // Skip images that called `DisableThreadLibraryCalls` and have no TLS
-    // callbacks, avoiding no-op notifications and `Arc` refcount churn under
-    // `LdrpLoaderLock`.
-    let notify: Vec<_> = images()
-        .iter()
-        .filter(|m| m.attached && (!m.quiet || m.image.info().tls.is_some()))
-        .map(|m| (m.image.clone(), !m.quiet))
-        .collect();
-    if notify.is_empty() {
+    // callbacks, and stage up to 8 images on the stack to avoid touching the
+    // global heap allocator inside `LdrpLoaderLock`.
+    let mut stack_buf: [Option<(Arc<LoadedImage>, bool)>; STACK_NOTIFY_MAX] =
+        [const { None }; STACK_NOTIFY_MAX];
+    let mut stack_len = 0usize;
+    let mut overflow: Option<Vec<(Arc<LoadedImage>, bool)>> = None;
+    {
+        let imgs = images();
+        for m in imgs
+            .iter()
+            .filter(|m| m.attached && (!m.quiet || m.image.info().tls.is_some()))
+        {
+            let entry = (m.image.clone(), !m.quiet);
+            if let Some(vec) = overflow.as_mut() {
+                vec.push(entry);
+            } else if stack_len < STACK_NOTIFY_MAX {
+                stack_buf[stack_len] = Some(entry);
+                stack_len += 1;
+            } else {
+                let mut vec = Vec::with_capacity(imgs.len());
+                for slot in &mut stack_buf {
+                    if let Some(item) = slot.take() {
+                        vec.push(item);
+                    }
+                }
+                vec.push(entry);
+                overflow = Some(vec);
+            }
+        }
+    }
+    let empty = match &overflow {
+        Some(v) => v.is_empty(),
+        None => stack_len == 0,
+    };
+    if empty {
         return;
     }
     // Rust's std sets its threads up after this callback and aborts the
@@ -275,10 +308,19 @@ unsafe extern "system" fn on_thread(_: *mut c_void, reason: u32, _: *mut c_void)
         // SAFETY: attached images have their imports bound.
         unsafe { image.notify(reason, *dll_main, std::ptr::null_mut()) };
     };
-    if reason == DLL_THREAD_ATTACH {
-        notify.iter().for_each(notify_one);
-    } else {
-        notify.iter().rev().for_each(notify_one);
+    match &overflow {
+        Some(vec) if reason == DLL_THREAD_ATTACH => vec.iter().for_each(notify_one),
+        Some(vec) => vec.iter().rev().for_each(notify_one),
+        None if reason == DLL_THREAD_ATTACH => {
+            stack_buf[..stack_len].iter().flatten().for_each(notify_one);
+        }
+        None => {
+            stack_buf[..stack_len]
+                .iter()
+                .rev()
+                .flatten()
+                .for_each(notify_one);
+        }
     }
     if let Some(saved) = saved {
         saved.restore();
@@ -350,23 +392,39 @@ impl OwnTls {
     }
 }
 
+/// Cached base handle of our own process executable (`GetModuleHandleA(NULL)`).
+fn exe_module() -> *mut c_void {
+    static EXE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *EXE.get_or_init(|| {
+        // SAFETY: our own exe handle; takes no reference and lives for the process.
+        unsafe {
+            windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(std::ptr::null()) as usize
+        }
+    }) as *mut c_void
+}
+
 /// Whether Rust's std started this thread (its start routine is in our
 /// exe): the title's main thread and our runtime's workers, which run
 /// title callbacks.
 fn started_by_rust() -> bool {
     // SAFETY: the calling thread's pseudo handle.
-    starts_in(unsafe { windows_sys::Win32::System::Threading::GetCurrentThread() }, c"")
+    starts_in_handle(
+        unsafe { windows_sys::Win32::System::Threading::GetCurrentThread() },
+        exe_module(),
+    )
 }
 
-/// Whether `thread`'s start routine lies in the module named `module`
-/// (empty: our exe).
-fn starts_in(thread: windows_sys::Win32::Foundation::HANDLE, module: &std::ffi::CStr) -> bool {
+/// Whether `thread`'s start routine lies in `target_module`.
+fn starts_in_handle(
+    thread: windows_sys::Win32::Foundation::HANDLE,
+    target_module: *mut c_void,
+) -> bool {
     use windows_sys::Wdk::System::Threading::{
         NtQueryInformationThread, ThreadQuerySetWin32StartAddress,
     };
     use windows_sys::Win32::System::LibraryLoader::{
         GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-        GetModuleHandleA, GetModuleHandleExW,
+        GetModuleHandleExW,
     };
 
     let mut start = 0usize;
@@ -381,11 +439,6 @@ fn starts_in(thread: windows_sys::Win32::Foundation::HANDLE, module: &std::ffi::
         )
     };
     let mut found = std::ptr::null_mut();
-    let name = if module.is_empty() {
-        std::ptr::null()
-    } else {
-        module.as_ptr().cast()
-    };
     // SAFETY: looks up the module containing an address, taking no reference.
     status == 0
         && unsafe {
@@ -395,6 +448,5 @@ fn starts_in(thread: windows_sys::Win32::Foundation::HANDLE, module: &std::ffi::
                 &mut found,
             )
         } != 0
-        // SAFETY: a module handle by name (or our exe's); no reference taken.
-        && found == unsafe { GetModuleHandleA(name) }
+        && found == target_module
 }

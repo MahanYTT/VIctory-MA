@@ -69,7 +69,6 @@ Texture2D<float4> heap_Texture2D_float4(uint i) { Texture2D<float4> r = Resource
 
 // The host top level of structure view 0 (table at root parameter 1, dword 8: console table +0x20; site 1).
 RaytracingAccelerationStructure _scene0 : register(t248, space1);
-static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _q1;
 // The committed hit's fields the code after site 1 reads (set on a hit only; read only then).
 static uint _geometry1;
 static uint _instance1;
@@ -83,13 +82,12 @@ bool ray_valid(RayDesc r)
 }
 
 static uint3 gl_WorkGroupID;
+static uint gl_LocalInvocationIndex;
 struct SPIRV_Cross_Input
 {
     uint3 gl_WorkGroupID : SV_GroupID;
+    uint gl_LocalInvocationIndex : SV_GroupIndex;
 };
-
-// The host waves' counter (two host waves of 32 per console wave take their first console lane from it).
-groupshared uint _50[1];
 
 uint spvPackHalf2x16(float2 value)
 {
@@ -104,15 +102,10 @@ float2 spvUnpackHalf2x16(uint value)
 
 void comp_main()
 {
-    _50[0u] = 0u;
-    GroupMemoryBarrierWithGroupSync();
-    uint _73;
-    InterlockedAdd(_50[0u], (WaveGetLaneIndex() == 0u) ? 32u : 0u, _73);
-    uint _74 = WaveReadLaneFirst(_73);
     uint4 _86 = asuint(_46_m0[1u]);
     uint _87 = _86.y;
-    uint _89 = (gl_WorkGroupID.x << 3u) + ((_74 + WaveGetLaneIndex()) % 8u);
-    uint _91 = (gl_WorkGroupID.y << 3u) + (((_74 + WaveGetLaneIndex()) / 8u) % 8u);
+    uint _89 = (gl_WorkGroupID.x << 3u) + (gl_LocalInvocationIndex & 7u);
+    uint _91 = (gl_WorkGroupID.y << 3u) + ((gl_LocalInvocationIndex >> 3u) & 7u);
     float _92 = float(_89);
     float _93 = float(_91);
     uint _100 = min((((_87 + 256u) >> 5u) << 2u), 2147483584u);
@@ -120,7 +113,7 @@ void comp_main()
     bool _110 = (_107 >> 31u) != 0u;
     uint _116 = min((_110 ? 606783u : _107), 999999u);
     uint _121 = min((_110 ? (_107 << 4u) : 0u), 2147483584u) >> 2u;
-    float4 _134 = asfloat(uint4(heap_ByteAddressBuffer(_116).Load<uint>(_121 * 4 + 0), heap_ByteAddressBuffer(_116).Load<uint>((_121 + 1u) * 4 + 0), heap_ByteAddressBuffer(_116).Load<uint>((_121 + 2u) * 4 + 0), heap_ByteAddressBuffer(_116).Load<uint>((_121 + 3u) * 4 + 0)));
+    float4 _134 = asfloat(heap_ByteAddressBuffer(_116).Load4(_121 * 4u));
     float _135 = _134.x;
     // (the meeting before the walk's region goes with the walk's stack)
 
@@ -129,7 +122,7 @@ void comp_main()
     uint _146 = _145.x;
     uint _147 = _145.y;
     uint _148 = _145.z;
-    uint _151 = (_74 + WaveGetLaneIndex()) & 63u;
+    uint _151 = gl_LocalInvocationIndex & 63u;
     if (!((_135 <= _92) || (_134.y <= _93)))
     {
         uint _157 = min((((_87 + 64u) >> 5u) << 2u), 2147483584u);
@@ -591,10 +584,9 @@ void comp_main()
                                 bool _5158 = false;
                                 if (ray_valid(_ray1))
                                 {
-                                    _q1.TraceRayInline(_scene0, 17u, 192u, _ray1);
-                                    while (_q1.Proceed())
-                                    {
-                                    }
+                                    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _q1;
+                                    _q1.TraceRayInline(_scene0, 0u, 192u, _ray1);
+                                    _q1.Proceed();
                                     if (_q1.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                     {
                                         float2 _bary1 = _q1.CommittedTriangleBarycentrics();
@@ -1932,5 +1924,6 @@ void comp_main()
 void main(SPIRV_Cross_Input stage_input)
 {
     gl_WorkGroupID = stage_input.gl_WorkGroupID;
+    gl_LocalInvocationIndex = stage_input.gl_LocalInvocationIndex;
     comp_main();
 }

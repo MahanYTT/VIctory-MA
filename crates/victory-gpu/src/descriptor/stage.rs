@@ -287,7 +287,9 @@ unsafe impl Sync for Staged {}
 
 impl Drop for Staged {
     fn drop(&mut self) {
-        if let Some(heap) = heap() {
+        if self.slot != u32::MAX
+            && let Some(heap) = heap()
+        {
             heap.free.lock().unwrap_or_else(|e| e.into_inner()).push(self.slot);
         }
         // A running submission may still read it.
@@ -301,14 +303,18 @@ impl Drop for Staged {
 /// before a view is pushed into [`SetInner`]. Allows [`changed`] to skip
 /// locking `set.inner` whenever `[start, end)` cannot overlap any view in the
 /// set, avoiding O(T × N) pointer-chasing scans while `shadow.rs` holds
-/// `BUFFERS.write()`.
+/// `BUFFERS.write()`. Wide views (>= 512 KiB) track their own `(wide_min,
+/// wide_max)` bounds so a single large buffer never disables the 2048-bit
+/// bloom filter for thousands of small per-frame views.
 struct RangeFilter {
     min: AtomicU64,
     max: AtomicU64,
-    /// 256-bit bloom filter over 64 KiB aligned blocks (`addr >> 16`).
-    bloom: [AtomicU64; 4],
-    /// Set if any recorded view spans more than `BLOOM_MAX_BLOCKS` blocks,
-    /// falling back to `(min, max)` bounds.
+    wide_min: AtomicU64,
+    wide_max: AtomicU64,
+    /// 2048-bit bloom filter over 64 KiB aligned blocks (`addr >> 16`) for
+    /// small views (< `BLOOM_MAX_BLOCKS` blocks).
+    bloom: [AtomicU64; 32],
+    /// Set if any recorded view spans more than `BLOOM_MAX_BLOCKS` blocks.
     wide: AtomicBool,
 }
 
@@ -321,65 +327,96 @@ impl RangeFilter {
         Self {
             min: AtomicU64::new(u64::MAX),
             max: AtomicU64::new(0),
-            bloom: [const { AtomicU64::new(0) }; 4],
+            wide_min: AtomicU64::new(u64::MAX),
+            wide_max: AtomicU64::new(0),
+            bloom: [const { AtomicU64::new(0) }; 32],
             wide: AtomicBool::new(false),
         }
     }
 
     #[inline]
     fn block_bit(block: u64) -> (usize, u64) {
-        let h = block.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56;
+        let h = block.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 53;
         ((h >> 6) as usize, 1u64 << (h & 63))
     }
 
-    fn record(&self, start: u64, end: u64) {
+    /// Records `[start, end)` into either the small bloom-filtered partition or
+    /// the separate wide-range partition. Returns `true` when the view is wide.
+    ///
+    /// Caller contract: each `FrameSet` is single-producer (`FrameSet::add`).
+    /// When no bound or bloom bit changes, this thread already executed
+    /// `fence(SeqCst)` after publishing those exact monotonic bits earlier.
+    fn record(&self, start: u64, end: u64) -> bool {
         if end <= start {
-            return;
-        }
-        if start < self.min.load(SeqCst) {
-            self.min.fetch_min(start, SeqCst);
-        }
-        if end > self.max.load(SeqCst) {
-            self.max.fetch_max(end, SeqCst);
+            return false;
         }
         let first = start >> Self::BLOCK_SHIFT;
         let last = (end - 1) >> Self::BLOCK_SHIFT;
-        if last - first >= Self::BLOOM_MAX_BLOCKS {
-            if !self.wide.load(SeqCst) {
-                self.wide.store(true, SeqCst);
+        let is_wide = last - first >= Self::BLOOM_MAX_BLOCKS;
+        let mut dirty = false;
+        if is_wide {
+            if start < self.wide_min.load(Relaxed) {
+                self.wide_min.fetch_min(start, Relaxed);
+                dirty = true;
             }
-            return;
-        }
-        if self.wide.load(Relaxed) {
-            return;
-        }
-        for b in first..=last {
-            let (word, bit) = Self::block_bit(b);
-            if self.bloom[word].load(SeqCst) & bit == 0 {
-                self.bloom[word].fetch_or(bit, SeqCst);
+            if end > self.wide_max.load(Relaxed) {
+                self.wide_max.fetch_max(end, Relaxed);
+                dirty = true;
+            }
+            if !self.wide.load(Relaxed) {
+                self.wide.store(true, Relaxed);
+                dirty = true;
+            }
+        } else {
+            if start < self.min.load(Relaxed) {
+                self.min.fetch_min(start, Relaxed);
+                dirty = true;
+            }
+            if end > self.max.load(Relaxed) {
+                self.max.fetch_max(end, Relaxed);
+                dirty = true;
+            }
+            for b in first..=last {
+                let (word, bit) = Self::block_bit(b);
+                if self.bloom[word].load(Relaxed) & bit == 0 {
+                    self.bloom[word].fetch_or(bit, Relaxed);
+                    dirty = true;
+                }
             }
         }
+        if dirty {
+            std::sync::atomic::fence(SeqCst);
+        }
+        is_wide
     }
 
-    fn may_meet(&self, start: u64, end: u64) -> bool {
+    /// Returns `(check_small, check_wide)` indicating which partition(s) in
+    /// `SetInner` may overlap `[start, end)`.
+    fn may_meet_split(&self, start: u64, end: u64) -> (bool, bool) {
+        let check_wide = self.wide.load(SeqCst)
+            && self.wide_min.load(SeqCst) < end
+            && self.wide_max.load(SeqCst) > start;
         if self.min.load(SeqCst) >= end || self.max.load(SeqCst) <= start {
-            return false;
-        }
-        if self.wide.load(SeqCst) {
-            return true;
+            return (false, check_wide);
         }
         let first = start >> Self::BLOCK_SHIFT;
         let last = (end - 1) >> Self::BLOCK_SHIFT;
         if last - first >= Self::QUERY_MAX_BLOCKS {
-            return true;
+            return (true, check_wide);
         }
         for b in first..=last {
             let (word, bit) = Self::block_bit(b);
             if self.bloom[word].load(SeqCst) & bit != 0 {
-                return true;
+                return (true, check_wide);
             }
         }
-        false
+        (false, check_wide)
+    }
+
+    #[cfg(test)]
+    fn may_meet(&self, start: u64, end: u64) -> bool {
+        let (small, wide) = self.may_meet_split(start, end);
+        small || wide
     }
 }
 
@@ -410,9 +447,14 @@ struct SetInner {
     /// avoids an O(K) linear scan across thousands of per-frame buffer views.
     last_resource: usize,
     resource_ptrs: std::collections::HashSet<usize, BuildHasherDefault<KeyHasher>>,
-    /// Contiguous `(start, end, slot)` entries for cache-friendly scanning in
-    /// [`changed`] without chasing `Arc<Framed>` pointers.
+    /// Single-64 KiB-block views keyed by `start >> RangeFilter::BLOCK_SHIFT`
+    /// so `changed` only touches overlapping 64 KiB buckets under `BUFFERS.write()`.
+    block_ranges: HashMap<u64, Vec<(u64, u64, u32)>, BuildHasherDefault<KeyHasher>>,
+    /// Multi-block small views (`first < last`, `< BLOOM_MAX_BLOCKS` span).
     ranges: Vec<(u64, u64, u32)>,
+    /// Separate `(start, end, slot)` entries for views spanning >= 512 KiB so
+    /// one wide buffer never forces scanning all small views.
+    wide_ranges: Vec<(u64, u64, u32)>,
     /// Its views, by their place in the set (what a record carries).
     framed: Vec<Arc<Framed>>,
 }
@@ -463,7 +505,7 @@ impl FrameSet {
         if range.1 > FRAMED_TO.load(SeqCst) {
             FRAMED_TO.fetch_max(range.1, SeqCst);
         }
-        self.filter.record(range.0, range.1);
+        let is_wide = self.filter.record(range.0, range.1);
         let framed = Arc::new(framed);
         heap.framed[slot as usize].store(Arc::as_ptr(&framed).cast_mut(), Release);
         heap.owner[slot as usize].store(self.serial, Release);
@@ -476,7 +518,19 @@ impl FrameSet {
                 inner.resources.push(resource);
             }
         }
-        inner.ranges.push((range.0, range.1, slot));
+        if is_wide {
+            inner.wide_ranges.push((range.0, range.1, slot));
+        } else if range.1 > range.0
+            && (range.0 >> RangeFilter::BLOCK_SHIFT) == ((range.1 - 1) >> RangeFilter::BLOCK_SHIFT)
+        {
+            inner
+                .block_ranges
+                .entry(range.0 >> RangeFilter::BLOCK_SHIFT)
+                .or_default()
+                .push((range.0, range.1, slot));
+        } else {
+            inner.ranges.push((range.0, range.1, slot));
+        }
         inner.framed.push(framed.clone());
         (framed, inner.framed.len() as u32 - 1)
     }
@@ -582,7 +636,9 @@ impl Drop for Ended {
             slots,
             resources,
             framed,
+            block_ranges: _,
             ranges: _,
+            wide_ranges: _,
             last_resource: _,
             resource_ptrs: _,
         } = std::mem::take(inner);
@@ -607,6 +663,40 @@ impl Drop for Ended {
     }
 }
 
+/// Releases retired staged views and frame sets outside `ORDER`, batching
+/// uniquely-owned `Ended::Kept` slot returns under a single `heap.free` lock
+/// while preserving the invariant that every slot is nulled before it is
+/// returned to `heap.free` and before its resource is retired.
+fn finish_ready(ready: Vec<Ended>) {
+    if ready.is_empty() {
+        return;
+    }
+    let Some(heap) = heap() else {
+        drop(ready);
+        return;
+    };
+    let mut freed_slots = Vec::new();
+    for mut ended in ready {
+        if let Ended::Kept(kept) = &mut ended
+            && let Some(kept) = Arc::get_mut(kept)
+        {
+            if let Some(resource) = &kept.staged.resource {
+                super::host::null_for_retired(&kept.view, target(heap, kept.staged.slot), resource);
+                super::host::write_shift(heap.shifts.as_deref(), kept.staged.index, 0);
+            }
+            freed_slots.push(kept.staged.slot);
+            kept.staged.slot = u32::MAX;
+            // `kept` drops below: `Kept::drop` and `Staged::drop` skip
+            // re-nulling and per-slot `heap.free.lock()`, while
+            // `Staged::drop` still retires `kept.staged.resource`.
+        }
+        drop(ended);
+    }
+    if !freed_slots.is_empty() {
+        heap.free.lock().unwrap_or_else(|e| e.into_inner()).extend(freed_slots);
+    }
+}
+
 /// `ended`, which answers no more to any look begun from now on (the
 /// caller made it so before this call: the module notes, "The order of
 /// lists"), waits from now on: stamped with the last serial given, it is
@@ -617,12 +707,36 @@ fn retire(ended: Ended) {
     retire_all(std::iter::once(ended));
 }
 
+thread_local! {
+    /// True while [`changed`] runs (under `shadow.rs`'s `BUFFERS.write()`).
+    /// If dropping a temporary upgraded `Arc<FrameSet>` inside [`changed`]
+    /// turns out to be the last strong owner, `retire_all` enqueues it onto
+    /// `ORDER.ended` without running `Ended::drop` (which can issue up to
+    /// 32,768 D3D12 null-descriptor writes) while `BUFFERS.write()` is held.
+    static IN_CHANGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct ChangedGuard(bool);
+
+impl ChangedGuard {
+    fn enter() -> Self {
+        Self(IN_CHANGED.replace(true))
+    }
+}
+
+impl Drop for ChangedGuard {
+    fn drop(&mut self) {
+        IN_CHANGED.set(self.0);
+    }
+}
+
 /// [`retire`] of each of `ended`, under one lock.
 fn retire_all(ended: impl IntoIterator<Item = Ended>) {
     let mut iter = ended.into_iter().peekable();
     if iter.peek().is_none() {
         return;
     }
+    let defer_drop = IN_CHANGED.get();
     let ready = {
         let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
         let stamp = order.serial;
@@ -632,6 +746,9 @@ fn retire_all(ended: impl IntoIterator<Item = Ended>) {
                 Ended::Set(_) => N::EndedSets,
             });
             order.ended.push_back((stamp, ended));
+        }
+        if defer_drop {
+            return;
         }
         let ready = order.ready();
         // (A list that stays live holds back everything that ends after
@@ -650,7 +767,7 @@ fn retire_all(ended: impl IntoIterator<Item = Ended>) {
         }
         ready
     };
-    drop(ready);
+    finish_ready(ready);
 }
 
 /// Ended views and sets waiting past which [`retire`] says so once.
@@ -696,7 +813,7 @@ impl Live {
             order.ready()
         };
         self.0 = 0;
-        drop(ready);
+        finish_ready(ready);
     }
 }
 
@@ -845,6 +962,9 @@ pub(crate) fn changed(start: u64, end: u64) {
         return;
     }
     let Some(heap) = heap() else { return };
+    // Prevent a concurrently finishing `FrameSet` dropped via `stack_sets` /
+    // `spill` from executing `Ended::drop` while `BUFFERS.write()` is held.
+    let _in_changed = ChangedGuard::enter();
     let mut stack_sets: [Option<Arc<FrameSet>>; 16] = [const { None }; 16];
     let mut stack_len = 0usize;
     let mut spill: Vec<Arc<FrameSet>> = Vec::new();
@@ -861,21 +981,60 @@ pub(crate) fn changed(start: u64, end: u64) {
             }
         }
     }
+    let drain_overlapping = |list: &mut Vec<(u64, u64, u32)>, serial: u64, any_moved: &mut bool| {
+        count_n(N::LookedFramed, list.len() as u64);
+        let mut i = 0;
+        while i < list.len() {
+            let (from, to, slot) = list[i];
+            if from < end && start < to {
+                if heap.owner[slot as usize]
+                    .compare_exchange(serial, 0, AcqRel, Relaxed)
+                    .is_ok()
+                {
+                    *any_moved = true;
+                    count(N::Cleared);
+                }
+                list.swap_remove(i);
+                continue;
+            }
+            i += 1;
+        }
+    };
+    let mut any_moved = false;
+    let first_block = start >> RangeFilter::BLOCK_SHIFT;
+    let last_block = (end - 1) >> RangeFilter::BLOCK_SHIFT;
+    let few_blocks = last_block - first_block < RangeFilter::QUERY_MAX_BLOCKS;
     for set in stack_sets[..stack_len].iter().flatten().chain(&spill) {
-        if !set.filter.may_meet(start, end) {
+        let (check_small, check_wide) = set.filter.may_meet_split(start, end);
+        if !check_small && !check_wide {
             continue;
         }
-        let inner = set.inner.lock().unwrap_or_else(|e| e.into_inner());
-        count_n(N::LookedFramed, inner.ranges.len() as u64);
-        for &(from, to, slot) in &inner.ranges {
-            if from < end
-                && start < to
-                && heap.owner[slot as usize].compare_exchange(set.serial, 0, AcqRel, Relaxed).is_ok()
-            {
-                moved_now();
-                count(N::Cleared);
-            }
+        let mut inner = set.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let SetInner { block_ranges, ranges, wide_ranges, .. } = &mut *inner;
+        if check_wide {
+            drain_overlapping(wide_ranges, set.serial, &mut any_moved);
         }
+        if check_small {
+            if few_blocks {
+                for b in first_block..=last_block {
+                    if let Some(list) = block_ranges.get_mut(&b) {
+                        drain_overlapping(list, set.serial, &mut any_moved);
+                        if list.is_empty() {
+                            block_ranges.remove(&b);
+                        }
+                    }
+                }
+            } else {
+                block_ranges.retain(|_, list| {
+                    drain_overlapping(list, set.serial, &mut any_moved);
+                    !list.is_empty()
+                });
+            }
+            drain_overlapping(ranges, set.serial, &mut any_moved);
+        }
+    }
+    if any_moved {
+        moved_now();
     }
 }
 
@@ -1038,7 +1197,8 @@ impl Drop for Kept {
     /// resource, so a returned staging slot never retains a dangling
     /// descriptor to a destroyed host resource.
     fn drop(&mut self) {
-        if let Some(resource) = &self.staged.resource
+        if self.staged.slot != u32::MAX
+            && let Some(resource) = &self.staged.resource
             && let Some(heap) = heap()
         {
             // Staged::drop publishes the slot to other threads and retires the resource.
@@ -1136,7 +1296,11 @@ fn answers(key: u64, generation: u32) -> bool {
 /// can reach it.
 struct Ranged<K, T> {
     by_id: HashMap<K, (T, u64, u64), BuildHasherDefault<KeyHasher>>,
-    by_start: Vec<BTreeSet<(u64, K)>>,
+    /// Per size class: `(start, id) -> end` so non-overlapping candidates are
+    /// filtered inline without a random `by_id` hash lookup.
+    by_start: Vec<std::collections::BTreeMap<(u64, K), u64>>,
+    /// Bit `c` is 1 iff `by_start[c]` is non-empty (`class` is in `0..=64`).
+    active_classes: u128,
     /// Per class, the blocks of 2^class bytes a range of the class touches
     /// (two at most: it is shorter than a block), each with the number of
     /// ranges that touch it. A change that touches none of them meets no
@@ -1148,7 +1312,12 @@ struct Ranged<K, T> {
 
 impl<K, T> Default for Ranged<K, T> {
     fn default() -> Self {
-        Ranged { by_id: HashMap::default(), by_start: Vec::new(), near: HashMap::default() }
+        Ranged {
+            by_id: HashMap::default(),
+            by_start: Vec::new(),
+            active_classes: 0,
+            near: HashMap::default(),
+        }
     }
 }
 
@@ -1169,9 +1338,10 @@ impl<K: Copy + Ord + std::hash::Hash + Default, T> Ranged<K, T> {
         let was = self.remove(id);
         let class = Self::class(from, to);
         if self.by_start.len() <= class {
-            self.by_start.resize_with(class + 1, BTreeSet::new);
+            self.by_start.resize_with(class + 1, std::collections::BTreeMap::new);
         }
-        self.by_start[class].insert((from, id));
+        self.by_start[class].insert((from, id), to);
+        self.active_classes |= 1u128 << class;
         let (first, last) = Self::blocks(class, from, to);
         for block in first..=last {
             *self.near.entry((class, block)).or_default() += 1;
@@ -1185,6 +1355,9 @@ impl<K: Copy + Ord + std::hash::Hash + Default, T> Ranged<K, T> {
         let (with, from, to) = self.by_id.remove(&id)?;
         let class = Self::class(from, to);
         self.by_start[class].remove(&(from, id));
+        if self.by_start[class].is_empty() {
+            self.active_classes &= !(1u128 << class);
+        }
         let (first, last) = Self::blocks(class, from, to);
         for block in first..=last {
             if let Some(n) = self.near.get_mut(&(class, block)) {
@@ -1208,7 +1381,7 @@ impl<K: Copy + Ord + std::hash::Hash + Default, T> Ranged<K, T> {
                 continue;
             }
             searched += 1;
-            for &(start, id) in starts.range((handle, K::default())..) {
+            for (&(start, id), _) in starts.range((handle, K::default())..) {
                 if start != handle {
                     break;
                 }
@@ -1228,10 +1401,11 @@ impl<K: Copy + Ord + std::hash::Hash + Default, T> Ranged<K, T> {
         /// block by block: the class's starts are searched.
         const FEW: u64 = 4;
         let (mut looked, mut searched) = (0, 0);
-        for (class, starts) in self.by_start.iter().enumerate() {
-            if starts.is_empty() {
-                continue;
-            }
+        let mut active = self.active_classes;
+        while active != 0 {
+            let class = active.trailing_zeros() as usize;
+            active &= active - 1;
+            let starts = &self.by_start[class];
             // (A range that meets the change shares an address with it, so
             // a block of the class: one counted in `near`.)
             let (first, last) = Self::blocks(class, start, end);
@@ -1240,10 +1414,10 @@ impl<K: Copy + Ord + std::hash::Hash + Default, T> Ranged<K, T> {
             }
             searched += 1;
             let reach = 1u64.checked_shl(class as u32).map_or(u64::MAX, |b| b - 1);
-            for &(_, id) in starts.range((start.saturating_sub(reach), K::default())..(end, K::default())) {
+            for (&(_, id), &to) in starts.range((start.saturating_sub(reach), K::default())..(end, K::default())) {
                 looked += 1;
-                if let Some((with, _, to)) = self.by_id.get(&id)
-                    && start < *to
+                if start < to
+                    && let Some((with, _, _)) = self.by_id.get(&id)
                 {
                     f(id, with);
                 }
@@ -3944,7 +4118,7 @@ mod tests {
         }
         let token = Box::new(1u8);
         let resource = std::ptr::from_ref(token.as_ref()) as usize;
-        let [idx, generation] = super::super::VIEWS.lock().unwrap().entry(View::Shader(resource, None));
+        let [idx, generation] = super::super::VIEWS.write().unwrap().entry(View::Shader(resource, None));
         // The alias pool needs these keys before resource release calls forget.
         let key = u64::from(generation) << 32 | u64::from(idx);
         assert_eq!(super::super::pool_view_keys(resource), [key]);
@@ -3967,7 +4141,7 @@ mod tests {
             // while release retires the staged entry.
             let table_unlocked = loop {
                 if super::super::ended_count() != old_count
-                    && let Ok(views) = super::super::VIEWS.try_lock()
+                    && let Ok(views) = super::super::VIEWS.try_read()
                 {
                     break views.list[idx as usize].1 != generation;
                 }

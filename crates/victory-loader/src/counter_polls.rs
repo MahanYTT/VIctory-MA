@@ -88,31 +88,42 @@ fn qpc_pace_enabled() -> bool {
 /// indirect `call` targets one of the IAT slot addresses in `slots`.
 fn find_polls(code: &[u8], at: usize, slots: &[usize]) -> Vec<PollSite> {
     let mut out = Vec::new();
+    let limit = code.len().saturating_sub(CALL_LEN);
+    #[cfg(windows)]
+    let use_avx2 = crate::console_insn::host_has_avx2();
     let mut i = 0;
-    while i + CALL_LEN < code.len() {
-        if let Some(site) = poll_at(code, at, i, slots) {
-            out.push(site);
-            i += CALL_LEN;
-        } else {
-            i += 1;
+    while i < limit {
+        #[cfg(windows)]
+        let Some(pos) = crate::console_insn::find_byte_from(&code[..limit], i, 0xFF, use_avx2)
+        else {
+            break;
+        };
+        #[cfg(not(windows))]
+        let Some(pos) = code[i..limit].iter().position(|&b| b == 0xFF).map(|o| i + o) else {
+            break;
+        };
+        if code[pos + 1] == 0x15 {
+            let disp = i32::from_le_bytes([
+                code[pos + 2],
+                code[pos + 3],
+                code[pos + 4],
+                code[pos + 5],
+            ]);
+            let slot = (at + pos + CALL_LEN).wrapping_add(disp as isize as usize);
+            if slots.contains(&slot)
+                && let Some(site) = poll_at_matched(code, at, pos)
+            {
+                out.push(site);
+                i = pos + CALL_LEN;
+                continue;
+            }
         }
+        i = pos + 1;
     }
     out
 }
 
-fn poll_at(code: &[u8], at: usize, i: usize, slots: &[usize]) -> Option<PollSite> {
-    if code.get(i..i + 2)? != [0xFF, 0x15] {
-        return None;
-    }
-    let mut decoder = Decoder::with_ip(64, &code[i..], (at + i) as u64, DecoderOptions::NONE);
-    let call = decoder.decode();
-    if call.is_invalid() || call.len() != CALL_LEN {
-        return None;
-    }
-    let slot = call.ip_rel_memory_address() as usize;
-    if !slots.contains(&slot) {
-        return None;
-    }
+fn poll_at_matched(code: &[u8], at: usize, i: usize) -> Option<PollSite> {
     let c = i + CALL_LEN;
     let &[rex, op, modrm] = code.get(c..c + 3)? else {
         return None;
@@ -126,6 +137,7 @@ fn poll_at(code: &[u8], at: usize, i: usize, slots: &[usize]) -> Option<PollSite
     if rex & 0xF8 != 0x48 || !KEPT_ACROSS_CALLS.contains(&until) {
         return None;
     }
+    let mut decoder = Decoder::with_ip(64, &code[c..], (at + c) as u64, DecoderOptions::NONE);
     let compare = decoder.decode();
     if compare.is_invalid()
         || compare.mnemonic() != Mnemonic::Cmp
@@ -134,14 +146,18 @@ fn poll_at(code: &[u8], at: usize, i: usize, slots: &[usize]) -> Option<PollSite
     {
         return None;
     }
-    // Reconstruct the exact `lea rcx, [mem]` that precedes `call [rip+slot]`.
-    let mut lea = Vec::with_capacity(compare.len());
-    lea.push(0x48 | (rex & 3));
-    lea.push(0x8D);
-    lea.push((modrm & 0xC7) | 0x08);
-    lea.extend_from_slice(code.get(c + 3..c + compare.len())?);
-    let start = i.checked_sub(lea.len())?;
-    if code[start..i] != lea[..] {
+    // Reconstruct the exact `lea rcx, [mem]` that precedes `call [rip+slot]` on the stack.
+    let cmp_len = compare.len();
+    if !(3..=15).contains(&cmp_len) {
+        return None;
+    }
+    let mut lea = [0u8; 15];
+    lea[0] = 0x48 | (rex & 3);
+    lea[1] = 0x8D;
+    lea[2] = (modrm & 0xC7) | 0x08;
+    lea[3..cmp_len].copy_from_slice(code.get(c + 3..c + cmp_len)?);
+    let start = i.checked_sub(cmp_len)?;
+    if code[start..i] != lea[..cmp_len] {
         return None;
     }
     let branch = decoder.decode();
@@ -220,10 +236,11 @@ mod timer {
         static TRIED: Cell<bool> = const { Cell::new(false) };
     }
 
-    /// Sleeps for `ns` nanoseconds using a thread-local high-resolution
-    /// waitable timer (Win10 1803+), falling back to yielding the timeslice.
-    pub(super) fn sleep_ns(ns: i64) {
-        if ns <= 0 {
+    /// Sleeps for `ticks_100ns` 100-nanosecond intervals using a thread-local
+    /// high-resolution waitable timer (Win10 1803+), falling back to yielding
+    /// the timeslice.
+    pub(super) fn sleep_100ns(ticks_100ns: i64) {
+        if ticks_100ns <= 0 {
             return;
         }
         let waited = HIRES.with(|cell| {
@@ -244,7 +261,7 @@ mod timer {
             }
             let ok = if let Some(ref h) = handle {
                 // Relative negative due time in 100-nanosecond intervals.
-                let due_100ns = -((ns / 100).max(1));
+                let due_100ns = -(ticks_100ns.max(1));
                 // SAFETY: `h.0` is a valid timer handle; `due_100ns` is live on stack.
                 let armed = unsafe {
                     SetWaitableTimer(h.0, &due_100ns, 0, core::ptr::null(), core::ptr::null(), 0)
@@ -272,14 +289,36 @@ mod timer {
 }
 
 #[cfg(windows)]
-fn qpc_frequency() -> i64 {
-    static FREQ: OnceLock<i64> = OnceLock::new();
-    *FREQ.get_or_init(|| {
+struct QpcScale {
+    freq: i64,
+    spin_margin_ticks: i64,
+    max_sleep_ticks: i64,
+    is_10mhz: bool,
+}
+
+#[cfg(windows)]
+fn qpc_scale() -> &'static QpcScale {
+    static SCALE: OnceLock<QpcScale> = OnceLock::new();
+    SCALE.get_or_init(|| {
         let mut f = 0i64;
         // SAFETY: `f` is a valid aligned `i64` out-pointer.
         unsafe { QueryPerformanceFrequency(&mut f) };
-        f.max(1)
+        let freq = f.max(1);
+        let to_ticks = |ns: i64| -> i64 {
+            ((ns as i128 * freq as i128) / 1_000_000_000).min(i64::MAX as i128) as i64
+        };
+        QpcScale {
+            freq,
+            spin_margin_ticks: to_ticks(SPIN_MARGIN_NS),
+            max_sleep_ticks: to_ticks(MAX_SLEEP_NS),
+            is_10mhz: freq == 10_000_000,
+        }
     })
+}
+
+#[cfg(all(windows, test))]
+fn qpc_frequency() -> i64 {
+    qpc_scale().freq
 }
 
 /// Drop-in replacement for `QueryPerformanceCounter(out)` inside a detected
@@ -300,12 +339,16 @@ unsafe extern "system" fn paced_qpc(out: *mut i64, until: i64) -> i32 {
     if remaining <= 0 {
         return ok;
     }
-    let freq = qpc_frequency();
-    let remaining_ns = ((remaining as i128).saturating_mul(1_000_000_000) / (freq as i128))
-        .min(i64::MAX as i128) as i64;
-    if remaining_ns > SPIN_MARGIN_NS {
-        let sleep_for = (remaining_ns - SPIN_MARGIN_NS).min(MAX_SLEEP_NS);
-        timer::sleep_ns(sleep_for);
+    let scale = qpc_scale();
+    if remaining > scale.spin_margin_ticks {
+        let sleep_ticks = (remaining - scale.spin_margin_ticks).min(scale.max_sleep_ticks);
+        let sleep_100ns = if scale.is_10mhz {
+            sleep_ticks
+        } else {
+            ((sleep_ticks as i128).saturating_mul(10_000_000) / (scale.freq as i128))
+                .min(i64::MAX as i128) as i64
+        };
+        timer::sleep_100ns(sleep_100ns);
         PACED_SLEEPS.fetch_add(1, Relaxed);
         // SAFETY: re-read current QPC into the caller's out-pointer after waking.
         return unsafe { QueryPerformanceCounter(out) };

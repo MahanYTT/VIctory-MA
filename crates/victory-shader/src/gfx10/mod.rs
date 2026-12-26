@@ -138,6 +138,11 @@ pub(crate) enum Flow {
     Branch(usize),
 }
 
+/// VOP2 opcodes that always carry a trailing 32-bit literal (`v_madmk_f32`,
+/// `v_madak_f32`, `v_fmamk_f32`, `v_fmaak_f32`, `v_fmamk_f16`, `v_fmaak_f16`).
+const VOP2_LITERAL_MASK: u64 =
+    (1 << 0x20) | (1 << 0x21) | (1 << 0x2c) | (1 << 0x2d) | (1 << 0x37) | (1 << 0x38);
+
 /// Control flow after `inst`, resolving far jumps. `before(at)` returns the
 /// decoded instruction with the highest offset below `at`, if any.
 pub(crate) fn control<'a>(
@@ -146,7 +151,8 @@ pub(crate) fn control<'a>(
     before: impl Fn(usize) -> Option<&'a Instruction>,
 ) -> Result<Flow, ShaderError> {
     Ok(match flow(inst, inst.offset + 4 * inst.words.len(), len)? {
-        Flow::Stop if inst.name() == Some("s_setpc_b64") => {
+        // SOP1 0x20 = `s_setpc_b64`.
+        Flow::Stop if inst.encoding == Encoding::Sop1 && inst.opcode == 0x20 => {
             far_jump(before, inst, len)?.map_or(Flow::Stop, Flow::Jump)
         }
         flow => flow,
@@ -161,16 +167,17 @@ fn flow(inst: &Instruction, next: usize, len: usize) -> Result<Flow, ShaderError
             .filter(|&t| t < len)
             .ok_or(isa(inst.offset, "branch target outside the code"))
     };
-    Ok(match (inst.encoding, inst.name().unwrap_or("")) {
-        (
-            Encoding::Sopp,
-            "s_endpgm" | "s_endpgm_saved" | "s_endpgm_ordered_ps_done" | "s_code_end",
-        ) => Flow::Stop,
-        (Encoding::Sopp, "s_branch") => Flow::Jump(target()?),
-        (Encoding::Sopp, name) if name.starts_with("s_cbranch_") => Flow::Branch(target()?),
-        (Encoding::Sopk, "s_call_b64") => Flow::Branch(target()?),
-        // Indirect jump; `decode` resolves the compiler's far-jump form.
-        (Encoding::Sop1, "s_setpc_b64") => Flow::Stop,
+    Ok(match (inst.encoding, inst.opcode) {
+        // `s_endpgm`, `s_endpgm_saved`, `s_endpgm_ordered_ps_done`, `s_code_end`.
+        (Encoding::Sopp, 0x01 | 0x1b | 0x1e | 0x1f) => Flow::Stop,
+        // `s_branch`.
+        (Encoding::Sopp, 0x02) => Flow::Jump(target()?),
+        // `s_cbranch_*`.
+        (Encoding::Sopp, 0x04..=0x09 | 0x17..=0x1a) => Flow::Branch(target()?),
+        // `s_call_b64`.
+        (Encoding::Sopk, 0x16) => Flow::Branch(target()?),
+        // Indirect jump (`s_setpc_b64`); `decode` resolves the compiler's far-jump form.
+        (Encoding::Sop1, 0x20) => Flow::Stop,
         _ => Flow::Next,
     })
 }
@@ -197,16 +204,18 @@ fn far_jump<'a>(
         }
         let w = prev.words[0];
         let (sdst, ssrc0, ssrc1) = ((w >> 16) & 0x7F, w & 0xFF, (w >> 8) & 0xFF);
-        match (prev.encoding, prev.name()) {
-            (Encoding::Sop2, Some(op @ ("s_add_u32" | "s_sub_u32")))
+        match (prev.encoding, prev.opcode) {
+            // SOP2 0x00 = `s_add_u32`, 0x01 = `s_sub_u32`.
+            (Encoding::Sop2, op @ (0x00 | 0x01))
                 if sdst == n && ssrc0 == n && ssrc1 == 0xFF && delta.is_none() =>
             {
                 // The low dword of a signed 64-bit offset: a backward jump
                 // adds a negative one (its high dword is -1).
                 let literal = i64::from(prev.words[1] as i32);
-                delta = Some(if op == "s_add_u32" { literal } else { -literal });
+                delta = Some(if op == 0x00 { literal } else { -literal });
             }
-            (Encoding::Sop1, Some("s_getpc_b64")) if sdst == n => {
+            // SOP1 0x1f = `s_getpc_b64`.
+            (Encoding::Sop1, 0x1f) if sdst == n => {
                 let Some(delta) = delta else { break };
                 // s_getpc_b64 yields the address of the instruction after it.
                 return usize::try_from(prev.offset as i64 + 4 + delta)
@@ -242,19 +251,7 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
             }
             0x3E => (Encoding::Vopc, (w >> 17) & 0xFF, 1 + extra),
             op => {
-                let mk_ak = name(Encoding::Vop2, op as u16).is_some_and(|n| {
-                    matches!(
-                        n,
-                        "v_madmk_f32"
-                            | "v_madak_f32"
-                            | "v_fmamk_f32"
-                            | "v_fmaak_f32"
-                            | "v_madmk_f16"
-                            | "v_madak_f16"
-                            | "v_fmamk_f16"
-                            | "v_fmaak_f16"
-                    )
-                });
+                let mk_ak = op < 64 && (VOP2_LITERAL_MASK >> op) & 1 != 0;
                 (Encoding::Vop2, op, 1 + extra.max(usize::from(mk_ak)))
             }
         }
@@ -270,7 +267,8 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
             0x17F => (Encoding::Sopp, (w >> 16) & 0x7F, 1),
             _ if w >> 28 == 0b1011 => {
                 let op = (w >> 23) & 0x1F;
-                let imm32 = name(Encoding::Sopk, op as u16) == Some("s_setreg_imm32_b32");
+                // SOPK 0x15 = `s_setreg_imm32_b32`.
+                let imm32 = op == 0x15;
                 (Encoding::Sopk, op, 1 + usize::from(imm32))
             }
             _ => (
@@ -313,11 +311,18 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
             _ => return Err(isa(offset, "unknown encoding")),
         }
     };
+    let bytes = code
+        .get(offset..offset + 4 * len)
+        .ok_or(isa(offset, "instruction runs past the end of the code"))?;
+    let mut words = Vec::with_capacity(len);
+    for chunk in bytes.as_chunks::<4>().0 {
+        words.push(u32::from_le_bytes(*chunk));
+    }
     Ok(Instruction {
         offset,
         encoding,
         opcode: opcode as u16,
-        words: (0..len).map(word).collect::<Result<_, _>>()?,
+        words,
     })
 }
 

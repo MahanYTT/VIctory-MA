@@ -39,17 +39,17 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 
 /// A natural loop: its blocks, and its blocks that end in a branch with a way out.
 struct Loop {
-    header: usize,
     blocks: Vec<bool>,
+    block_ids: Vec<usize>,
     exits: Vec<usize>,
 }
 
 pub(super) struct Alike {
     /// Values (scalars, SCC, VGPR dwords) alike in every lane of the console wave where they
-    /// are written.
-    same: HashSet<Value>,
-    /// Block writing each value (none: a program input).
-    def: HashMap<Value, usize>,
+    /// are written, indexed densely by `Value.0`.
+    same: Vec<bool>,
+    /// Block writing each value (`usize::MAX`: a program input), indexed densely by `Value.0`.
+    def: Vec<usize>,
     loops: Vec<Loop>,
     /// Per block: the loops it lies in.
     inside: Vec<Vec<usize>>,
@@ -61,22 +61,38 @@ pub(super) struct Alike {
     regions: Vec<(usize, Vec<bool>)>,
     /// Per block: every lane of the console wave that has not ended runs it together.
     pub all: Vec<bool>,
-    /// The `v_readfirstlane` results that are the lane's own value (`find`'s `own_reads`).
-    own: Vec<Value>,
+    /// Dense set of `v_readfirstlane` results that are the lane's own value (`find`'s `own_reads`).
+    own: Vec<bool>,
 }
 
 impl Alike {
+    #[inline]
+    fn is_same(&self, v: Value) -> bool {
+        self.same.get(v.0 as usize).copied().unwrap_or(false)
+    }
+
+    #[inline]
+    fn def_block(&self, v: Value) -> Option<usize> {
+        let d = self.def.get(v.0 as usize).copied().unwrap_or(usize::MAX);
+        (d != usize::MAX).then_some(d)
+    }
+
+    #[inline]
+    fn is_own(&self, v: Value) -> bool {
+        self.own.get(v.0 as usize).copied().unwrap_or(false)
+    }
+
     /// Whether `v` is the same in every lane of the console wave that reads it in block `at`.
     pub(super) fn holds(&self, v: Value, at: usize) -> bool {
-        self.same.contains(&v) && self.one_round(v, at)
+        self.is_same(v) && self.one_round(v, at)
     }
 
     /// Whether the lanes in block `at` all hold `v` from the same round of every loop around
     /// its writer: `at` is in the loop, or the wave leaves the loop together.
     fn one_round(&self, v: Value, at: usize) -> bool {
-        match self.def.get(&v) {
+        match self.def_block(v) {
             None => true,
-            Some(&d) => self.inside[d].iter().all(|&l| self.loops[l].blocks[at] || self.left_together[l]),
+            Some(d) => self.inside[d].iter().all(|&l| self.loops[l].blocks[at] || self.left_together[l]),
         }
     }
 
@@ -163,7 +179,7 @@ impl Alike {
             if !seen.insert(v) {
                 continue;
             }
-            let Some(&d) = self.def.get(&v) else { continue };
+            let Some(d) = self.def_block(v) else { continue };
             let block = &p.blocks[d];
             if let Some(phi) = block.phis.iter().find(|ph| ph.value == v) {
                 for (&q, &arg) in block.preds.iter().zip(&phi.args) {
@@ -202,7 +218,7 @@ impl Alike {
             }
             match (&inst.fields, inst.name()) {
                 (Fields::Valu(_), "v_readfirstlane_b32") => {
-                    if !self.own.contains(&v) {
+                    if !self.is_own(v) {
                         mark(d);
                     }
                     continue;
@@ -224,7 +240,7 @@ impl Alike {
                     for &(r, x) in &inst.reads {
                         if exec(r) || is_mask(x) {
                             let lo = st.highs.get(&x).copied().unwrap_or(x);
-                            if let Some(&w) = self.def.get(&lo) {
+                            if let Some(w) = self.def_block(lo) {
                                 mark(w);
                             }
                         } else {
@@ -276,97 +292,220 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
         }
         b = d;
     };
-    let succ = |b: usize| -> Vec<usize> {
-        match st.exits[b] {
-            LaneExit::Jump(t) => vec![t],
-            LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
-            LaneExit::End | LaneExit::Indirect => Vec::new(),
-        }
-    };
     let reached = |b: usize| index[b] != usize::MAX;
     // ---- loops ----
     let mut loops: Vec<Loop> = Vec::new();
+    let mut loop_of_header = vec![usize::MAX; n];
     for &h in &order {
-        let mut work: Vec<usize> = p.blocks[h].preds.iter().copied().filter(|&q| reached(q) && dominates(h, q)).collect();
+        let mut work: Vec<usize> = p.blocks[h]
+            .preds
+            .iter()
+            .copied()
+            .filter(|&q| reached(q) && dominates(h, q))
+            .collect();
         if work.is_empty() {
             continue;
         }
         let mut blocks = vec![false; n];
+        let mut block_ids = Vec::new();
         blocks[h] = true;
+        block_ids.push(h);
         while let Some(b) = work.pop() {
             if !blocks[b] {
                 blocks[b] = true;
+                block_ids.push(b);
                 work.extend(p.blocks[b].preds.iter().copied().filter(|&q| reached(q)));
             }
         }
-        let exits = (0..n)
-            .filter(|&b| blocks[b] && matches!(st.exits[b], LaneExit::Branch { .. }) && succ(b).iter().any(|&t| !blocks[t]))
+        let exits = block_ids
+            .iter()
+            .copied()
+            .filter(|&b| match st.exits[b] {
+                LaneExit::Branch {
+                    taken, not_taken, ..
+                } => !blocks[taken] || !blocks[not_taken],
+                _ => false,
+            })
             .collect();
-        loops.push(Loop { header: h, blocks, exits });
+        loop_of_header[h] = loops.len();
+        loops.push(Loop {
+            blocks,
+            block_ids,
+            exits,
+        });
     }
-    let inside: Vec<Vec<usize>> = (0..n).map(|b| (0..loops.len()).filter(|&l| loops[l].blocks[b]).collect()).collect();
+    let mut inside: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (l, lp) in loops.iter().enumerate() {
+        for &b in &lp.block_ids {
+            inside[b].push(l);
+        }
+    }
     // ---- the blocks between a join and its dominator ----
     // (from the dominator on without passing the join, and from which the join is reached
     // without passing the dominator: where the lanes arriving at the join may have parted)
-    let between = |b: usize| -> Vec<usize> {
-        let d = idom[b];
-        if d == usize::MAX || d == b {
-            return Vec::new();
-        }
-        let mut fwd = vec![false; n];
-        let mut work = vec![d];
-        while let Some(x) = work.pop() {
-            if fwd[x] || x == b {
+    let mut joins: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut phi_meta: Vec<(usize, usize, usize)> = vec![(usize::MAX, 0, 0); n];
+    {
+        let mut fwd = vec![0u32; n];
+        let mut back = vec![0u32; n];
+        let mut work = Vec::new();
+        let mut touched = Vec::new();
+        let mut stamp = 0u32;
+        for b in 0..n {
+            if !reached(b) || p.blocks[b].phis.is_empty() {
                 continue;
             }
-            fwd[x] = true;
-            work.extend(succ(x));
-        }
-        let mut back = vec![false; n];
-        let mut work: Vec<usize> = p.blocks[b].preds.clone();
-        while let Some(x) = work.pop() {
-            if back[x] || !reached(x) {
+            let block = &p.blocks[b];
+            let latches = block
+                .preds
+                .iter()
+                .filter(|&&q| reached(q) && dominates(b, q))
+                .count();
+            let entries = block.preds.iter().filter(|&&q| reached(q)).count() - latches;
+            phi_meta[b] = (loop_of_header[b], latches, entries);
+            let d = idom[b];
+            if d == usize::MAX || d == b {
                 continue;
             }
-            back[x] = true;
-            if x != d {
-                work.extend(p.blocks[x].preds.iter().copied());
+            stamp += 1;
+            touched.clear();
+            work.clear();
+            work.push(d);
+            while let Some(x) = work.pop() {
+                if fwd[x] == stamp || x == b {
+                    continue;
+                }
+                fwd[x] = stamp;
+                touched.push(x);
+                match st.exits[x] {
+                    LaneExit::Jump(t) => work.push(t),
+                    LaneExit::Branch {
+                        taken, not_taken, ..
+                    } => {
+                        work.push(taken);
+                        work.push(not_taken);
+                    }
+                    LaneExit::End | LaneExit::Indirect => {}
+                }
             }
+            work.clear();
+            work.extend(block.preds.iter().copied());
+            while let Some(x) = work.pop() {
+                if back[x] == stamp || !reached(x) {
+                    continue;
+                }
+                back[x] = stamp;
+                if x != d {
+                    work.extend(p.blocks[x].preds.iter().copied());
+                }
+            }
+            joins[b] = touched
+                .iter()
+                .copied()
+                .filter(|&x| back[x] == stamp)
+                .collect();
         }
-        (0..n).filter(|&x| fwd[x] && back[x]).collect()
-    };
-    let joins: HashMap<usize, Vec<usize>> =
-        (0..n).filter(|&b| reached(b) && !p.blocks[b].phis.is_empty()).map(|b| (b, between(b))).collect();
+    }
     // ---- everything alike until a rule says otherwise ----
-    let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
-    let mut def: HashMap<Value, usize> = HashMap::new();
-    let mut same: HashSet<Value> = HashSet::new();
+    let mut num_values = 0usize;
+    for &(_, v) in &p.inputs {
+        num_values = num_values.max(v.0 as usize + 1);
+    }
+    for block in &p.blocks {
+        for phi in &block.phis {
+            num_values = num_values.max(phi.value.0 as usize + 1);
+        }
+        for inst in &block.insts {
+            for &(_, w) in &inst.writes {
+                num_values = num_values.max(w.0 as usize + 1);
+            }
+        }
+    }
+    let mut is_mask_vec = vec![false; num_values];
+    for &v in st.masks.keys().chain(st.highs.keys()) {
+        if (v.0 as usize) < num_values {
+            is_mask_vec[v.0 as usize] = true;
+        }
+    }
+    let is_mask = |v: Value| match is_mask_vec.get(v.0 as usize) {
+        Some(&m) => m,
+        None => st.masks.contains_key(&v) || st.highs.contains_key(&v),
+    };
+    let mut def: Vec<usize> = vec![usize::MAX; num_values];
+    let mut same: Vec<bool> = vec![false; num_values];
     for &(reg, v) in &p.inputs {
         // (the wave's scalars on entry; not the lanes' thread ids)
         if matches!(reg, Reg::S(c) if c != EXEC && c != EXEC + 1) {
-            same.insert(v);
+            same[v.0 as usize] = true;
         }
     }
-    let sections: Vec<HashMap<usize, wave::Section>> = (0..n).map(|b| wave::sections(p, b)).collect();
+    let sections: Vec<Vec<(usize, usize, wave::Section)>> = (0..n)
+        .map(|b| {
+            let mut v: Vec<(usize, wave::Section)> = wave::sections(p, b).into_iter().collect();
+            v.sort_unstable_by_key(|&(s, _)| s);
+            let mut max_end = 0usize;
+            v.into_iter()
+                .map(|(s, sec)| {
+                    max_end = max_end.max(sec.end);
+                    (s, max_end, sec)
+                })
+                .collect()
+        })
+        .collect();
     for (b, block) in p.blocks.iter().enumerate() {
         for phi in &block.phis {
-            def.insert(phi.value, b);
-            if reached(b) && !matches!(phi.reg, Reg::S(c) if c == EXEC || c == EXEC + 1) && !is_mask(phi.value) {
-                same.insert(phi.value);
+            def[phi.value.0 as usize] = b;
+            if reached(b)
+                && !matches!(phi.reg, Reg::S(c) if c == EXEC || c == EXEC + 1)
+                && !is_mask(phi.value)
+            {
+                same[phi.value.0 as usize] = true;
             }
         }
         for inst in &block.insts {
             for &(reg, w) in &inst.writes {
-                def.insert(w, b);
+                def[w.0 as usize] = b;
                 // A lane mask is no number. One a compare wrote stands for the lanes' own bits
                 // of the compare (`Atom::Lane`), alike when what it compares is.
-                let compare = matches!(inst.fields, Fields::Valu(_)) && matches!(reg, Reg::S(_)) && is_mask(w);
-                if reached(b) && (compare || !is_mask(w)) && !matches!(reg, Reg::S(c) if c == EXEC || c == EXEC + 1) {
-                    same.insert(w);
+                let compare = matches!(inst.fields, Fields::Valu(_))
+                    && matches!(reg, Reg::S(_))
+                    && is_mask(w);
+                if reached(b)
+                    && (compare || !is_mask(w))
+                    && !matches!(reg, Reg::S(c) if c == EXEC || c == EXEC + 1)
+                {
+                    same[w.0 as usize] = true;
                 }
             }
         }
     }
+    let own = if own_reads.is_empty() {
+        Vec::new()
+    } else {
+        let cap = own_reads
+            .iter()
+            .map(|v| v.0 as usize + 1)
+            .max()
+            .unwrap_or(0)
+            .max(num_values);
+        let mut own = vec![false; cap];
+        for &r in own_reads {
+            own[r.0 as usize] = true;
+        }
+        own
+    };
+    let region_members: Vec<(usize, Vec<usize>)> = regions
+        .iter()
+        .map(|(d, reg)| {
+            (
+                *d,
+                reg.iter()
+                    .enumerate()
+                    .filter_map(|(b, &m)| m.then_some(b))
+                    .collect(),
+            )
+        })
+        .collect();
     let mut a = Alike {
         same,
         def,
@@ -376,68 +515,83 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
         together: vec![true; n],
         regions,
         all: vec![true; n],
-        own: own_reads.to_vec(),
+        own,
     };
+    let mut struck: Vec<Value> = Vec::new();
+    let bool_alike = |a: &Alike, b: Bool, at: usize| {
+        st.bools.support(b).iter().all(|atom| match *atom {
+            Atom::Uniform(v) | Atom::Lane(v) => a.holds(v, at),
+            _ => false,
+        })
+    };
+    fn find_section(secs: &[(usize, usize, wave::Section)], i: usize) -> Option<&wave::Section> {
+        if secs.is_empty() {
+            return None;
+        }
+        let mut k = secs.partition_point(|&(s, _, _)| s < i);
+        while k > 0 && secs[k - 1].1 > i {
+            k -= 1;
+            if i < secs[k].2.end {
+                return Some(&secs[k].2);
+            }
+        }
+        None
+    }
     loop {
         // the branches the whole wave takes one way, and where it stands together
-        let bool_alike = |a: &Alike, b: Bool, at: usize| {
-            st.bools.support(b).iter().all(|atom| match *atom {
-                Atom::Uniform(v) | Atom::Lane(v) => a.holds(v, at),
-                _ => false,
-            })
-        };
-        let together: Vec<bool> = (0..n)
-            .map(|b| match st.exits[b] {
+        for b in 0..n {
+            a.together[b] = match st.exits[b] {
                 LaneExit::Branch { when, .. } => st.wide.contains(&b) || bool_alike(&a, when, b),
                 _ => true,
-            })
-            .collect();
-        a.together = together;
-        a.left_together = a.loops.iter().map(|l| l.exits.iter().all(|&e| a.together[e])).collect();
-        let mut all = vec![true; n];
-        for (d, region) in &a.regions {
+            };
+        }
+        for (l, lp) in a.loops.iter().enumerate() {
+            a.left_together[l] = lp.exits.iter().all(|&e| a.together[e]);
+        }
+        a.all.fill(true);
+        for (d, members) in &region_members {
             if !a.together[*d] {
-                for b in (0..n).filter(|&b| region[b]) {
-                    all[b] = false;
+                for &b in members {
+                    a.all[b] = false;
                 }
             }
         }
-        a.all = all;
-        let mut struck: Vec<Value> = Vec::new();
+        struck.clear();
         for &b in &order {
             let block = &p.blocks[b];
             // joins: every lane arrives by the same edge, with a value alike on it
             if !block.phis.is_empty() {
-                let lp = a.loops.iter().position(|l| l.header == b);
-                let latches = block.preds.iter().filter(|&&q| reached(q) && dominates(b, q)).count();
-                let arrive = match lp {
-                    Some(l) => {
-                        let lo = &a.loops[l];
-                        let entries = block.preds.iter().filter(|&&q| reached(q)).count() - latches;
-                        let inner = latches <= 1
-                            || (0..n).all(|x| !lo.blocks[x] || a.together[x]);
-                        let outer = entries <= 1 || joins[&b].iter().all(|&x| lo.blocks[x] || a.together[x]);
-                        inner && outer
-                    }
-                    None => joins[&b].iter().all(|&x| a.together[x]),
+                let (lp, latches, entries) = phi_meta[b];
+                let arrive = if lp != usize::MAX {
+                    let lo = &a.loops[lp];
+                    let inner = latches <= 1 || lo.block_ids.iter().all(|&x| a.together[x]);
+                    let outer = entries <= 1 || joins[b].iter().all(|&x| lo.blocks[x] || a.together[x]);
+                    inner && outer
+                } else {
+                    joins[b].iter().all(|&x| a.together[x])
                 };
                 for phi in &block.phis {
-                    if !a.same.contains(&phi.value) {
+                    if !a.is_same(phi.value) {
                         continue;
                     }
                     let ok = arrive
-                        && block.preds.iter().zip(&phi.args).all(|(&q, &arg)| !reached(q) || a.holds(arg, q));
+                        && block
+                            .preds
+                            .iter()
+                            .zip(&phi.args)
+                            .all(|(&q, &arg)| !reached(q) || a.holds(arg, q));
                     if !ok {
                         struck.push(phi.value);
                     }
                 }
             }
+            let block_secs = &sections[b];
             for (i, inst) in block.insts.iter().enumerate() {
-                if !inst.writes.iter().any(|w| a.same.contains(&w.1)) {
+                if !inst.writes.iter().any(|w| a.is_same(w.1)) {
                     continue;
                 }
                 // inside a whole-wave section: by what the simulation found the value to be
-                if let Some((_, sec)) = sections[b].iter().find(|(s, sec)| i > **s && i < sec.end) {
+                if let Some(sec) = find_section(block_secs, i) {
                     for &(_, w) in &inst.writes {
                         let ok = match sec.shapes.get(&w) {
                             Some(&Shape::K(_)) => true,
@@ -446,17 +600,19 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
                             Some(&Shape::Active(..) | &Shape::ActiveF64(..)) => a.all[b],
                             _ => false,
                         };
-                        if !ok && a.same.contains(&w) {
+                        if !ok && a.is_same(w) {
                             struck.push(w);
                         }
                     }
                     continue;
                 }
-                let (numbers, bits) = rule(p, st, &a, b, i, inst, own_reads, &bool_alike);
+                let (numbers, bits) = rule(p, st, &a, b, i, inst, &is_mask, &bool_alike);
                 for &(reg, w) in &inst.writes {
-                    let compare = matches!(inst.fields, Fields::Valu(_)) && matches!(reg, Reg::S(_)) && is_mask(w);
+                    let compare = matches!(inst.fields, Fields::Valu(_))
+                        && matches!(reg, Reg::S(_))
+                        && is_mask(w);
                     let ok = if compare { bits } else { numbers };
-                    if !ok && a.same.contains(&w) {
+                    if !ok && a.is_same(w) {
                         struck.push(w);
                     }
                 }
@@ -465,8 +621,8 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
         if struck.is_empty() {
             return Some(a);
         }
-        for v in struck {
-            a.same.remove(&v);
+        for v in struck.drain(..) {
+            a.same[v.0 as usize] = false;
         }
     }
 }
@@ -481,11 +637,10 @@ fn rule(
     b: usize,
     i: usize,
     inst: &Inst,
-    own_reads: &[Value],
+    is_mask: &dyn Fn(Value) -> bool,
     bool_alike: &dyn Fn(&Alike, Bool, usize) -> bool,
 ) -> (bool, bool) {
     let name = inst.name();
-    let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
     let exec = |r: Reg| matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1);
     // a lane mask as an operand: every lane's bit of it alike
     let mask_alike = |v: Value| {
@@ -523,7 +678,7 @@ fn rule(
                 let ok = inst.reads.iter().all(|&(reg, x)| {
                     if exec(reg) || is_mask(x) {
                         let lo = st.highs.get(&x).copied().unwrap_or(x);
-                        a.def.get(&lo).is_none_or(|&d| a.all[d])
+                        a.def_block(lo).is_none_or(|d| a.all[d])
                     } else {
                         a.holds(x, b)
                     }
@@ -537,7 +692,7 @@ fn rule(
         Fields::Valu(v) => {
             match name {
                 "v_readfirstlane_b32" if v.dpp.is_none() && v.sdwa.is_none() => {
-                    if inst.writes.iter().any(|w| own_reads.contains(&w.1)) {
+                    if inst.writes.iter().any(|w| a.is_own(w.1)) {
                         return (false, false);
                     }
                     // of a value alike in every lane, the lane's own; else the halves

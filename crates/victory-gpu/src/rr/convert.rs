@@ -29,6 +29,7 @@ const GROUP: u32 = 8;
 pub(super) struct Kinds {
     pub oct24: bool,
     pub rough_channel: u32,
+    pub rough_in_normals: bool,
     pub gloss: bool,
     pub specular: u32,
 }
@@ -38,6 +39,7 @@ impl Kinds {
         Kinds {
             oct24: map.normals_kind == Normals::Oct24,
             rough_channel: if map.roughness == Roughness::Packed { 3 } else { 0 },
+            rough_in_normals: map.roughness_slot() == map.normals,
             gloss: matches!(map.roughness, Roughness::Gloss(_)),
             specular: match map.specular_kind {
                 Specular::Albedo => 0,
@@ -49,9 +51,10 @@ impl Kinds {
 
     fn defines(&self) -> String {
         format!(
-            "#define OCT24 {}\n#define ROUGH_CHANNEL {}\n#define GLOSS {}\n#define SPECULAR {}\n#define UNWRITTEN {:?}\n",
+            "#define OCT24 {}\n#define ROUGH_CHANNEL {}\n#define ROUGH_IN_NORMALS {}\n#define GLOSS {}\n#define SPECULAR {}\n#define UNWRITTEN {:?}\n",
             u32::from(self.oct24),
             self.rough_channel,
+            u32::from(self.rough_in_normals),
             u32::from(self.gloss),
             self.specular,
             UNWRITTEN
@@ -65,11 +68,11 @@ cbuffer Constants : register(b0) {
     uint height;
     float nov;
     uint camera;
-    float3 right;
-    float scale_x;
-    float3 up;
-    float scale_y;
-    float3 back;
+    float3 ray_dx;
+    uint hit_w;
+    float3 ray_dy;
+    uint hit_h;
+    float3 ray_origin;
     uint flags;
 };
 Texture2D<float4> albedo_in : register(t0);
@@ -134,63 +137,23 @@ float3 EnvBRDFApprox2(float3 SpecularColor, float alpha, float NoV) {
     return mad(SpecularColor, max(0, scale), max(0, bias));
 }
 
+groupshared float2 gs_hit_depth[36];
+
 float3 view_ray(uint2 pixel) {
-    float2 ndc = float2(((float)pixel.x + 0.5) / width * 2.0 - 1.0, 1.0 - ((float)pixel.y + 0.5) / height * 2.0);
-    return normalize(ndc.x / scale_x * right + ndc.y / scale_y * up - back);
+    return normalize(mad((float)pixel.x, ray_dx, mad((float)pixel.y, ray_dy, ray_origin)));
 }
 
-void scene(uint3 id, bool has_depth, float center_depth) {
-    float4 normal_texel = normals_in[id.xy];
-    float3 albedo = albedo_in[id.xy].rgb;
-    float3 specular = specular_in[id.xy].rgb;
-    bool unwritten = !any(normal_texel.rgb) && !any(albedo) && !any(specular);
-    if ((flags & 1u) != 0u) {
-        // Sky / unwritten G-buffer pixels (and depth == 0 when scene depth is bound) have infinite hit distance.
-        float hit_val = 65504.0;
-        bool sky = unwritten || (has_depth && center_depth == 0.0);
-        if (!sky) {
-            uint2 hit_size;
-            hit_in.GetDimensions(hit_size.x, hit_size.y);
-            uint2 nearest_hp = min(id.xy * hit_size / uint2(width, height), hit_size - 1);
-            hit_val = hit_in[nearest_hp];
-            if (has_depth && (hit_size.x < width || hit_size.y < height)) {
-                // 4-neighbour depth-weighted upsample from half-res hit distance to full render res.
-                float center_d = center_depth;
-                float2 fsize = float2(width, height);
-                float2 inv_fsize = rcp(fsize);
-                float2 fhit = float2(hit_size);
-                float2 inv_fhit = rcp(fhit);
-                float2 fpos = (float2(id.xy) + 0.5) * fhit * inv_fsize - 0.5;
-                int2 base = int2(floor(fpos));
-                float2 frac_p = saturate(fpos - float2(base));
-                int2 max_hit = int2(hit_size) - 1;
-                int2 max_full = int2(width, height) - 1;
-                float inv_center_d = rcp(max(center_d, 1e-5));
-                float sum_h = 0.0;
-                float sum_w = 0.0;
-                [unroll] for (int oy = 0; oy <= 1; ++oy) {
-                    [unroll] for (int ox = 0; ox <= 1; ++ox) {
-                        int2 hp = clamp(base + int2(ox, oy), int2(0, 0), max_hit);
-                        float h = hit_in[hp];
-                        if (isfinite(h) && h > 0.0) {
-                            int2 fp = clamp(int2((float2(hp) + 0.5) * fsize * inv_fhit), int2(0, 0), max_full);
-                            float nd = depth_in[fp];
-                            float rel = abs(nd - center_d) * inv_center_d;
-                            float bw = (ox == 0 ? (1.0 - frac_p.x) : frac_p.x) * (oy == 0 ? (1.0 - frac_p.y) : frac_p.y);
-                            float dw = rcp(1.0 + rel * 128.0);
-                            float w = bw * dw;
-                            sum_h += h * w;
-                            sum_w += w;
-                        }
-                    }
-                }
-                if (sum_w > 1e-6) {
-                    hit_val = sum_h * rcp(sum_w);
-                }
-            }
-        }
-        hit_out[id.xy] = hit_val;
+uint2 hit_coord_nearest(uint2 pixel, uint2 hit_size) {
+    if (hit_size.x == width && hit_size.y == height) {
+        return pixel;
     }
+    if ((hit_size.x << 1u) == width && (hit_size.y << 1u) == height) {
+        return pixel >> 1u;
+    }
+    return min(pixel * hit_size / uint2(width, height), hit_size - 1u);
+}
+
+void write_reactive(uint3 id) {
     if ((flags & 2u) != 0u) {
         float bias;
         if ((flags & 4u) != 0u) {
@@ -206,6 +169,100 @@ void scene(uint3 id, bool has_depth, float center_depth) {
         }
         reactive_out[id.xy] = bias;
     }
+}
+
+void scene(uint3 id, uint3 gid, bool has_depth, float center_depth, bool use_hit_tile) {
+    float4 normal_texel = normals_in[id.xy];
+    float3 albedo = albedo_in[id.xy].rgb;
+    float3 specular = specular_in[id.xy].rgb;
+    bool unwritten = !any(normal_texel.rgb) && !any(albedo) && !any(specular);
+    if ((flags & 1u) != 0u) {
+        // Sky / unwritten G-buffer pixels (and depth == 0 when scene depth is bound) have infinite hit distance.
+        float hit_val = 65504.0;
+        bool sky = unwritten || (has_depth && center_depth == 0.0);
+        if (!sky) {
+            uint2 hit_size = uint2(hit_w, hit_h);
+            bool upsampled = false;
+            if (use_hit_tile) {
+                // Fast branchless shared-memory 4-tap depth-weighted upsample from the 6x6 half-res
+                // tile cached in gs_hit_depth (7.1x fewer global hit_in + depth_in reads per 8x8 tile).
+                // For exact 2x half-res, bilinear weights are exact dyadic constants {0.25, 0.75}.
+                uint2 lxy = id.xy & 7u;
+                uint2 base_local = (lxy >> 1u) + (lxy & 1u);
+                float2 wx = ((lxy.x & 1u) != 0u) ? float2(0.75, 0.25) : float2(0.25, 0.75);
+                float2 wy = ((lxy.y & 1u) != 0u) ? float2(0.75, 0.25) : float2(0.25, 0.75);
+                float inv_center_d_scaled = rcp(max(center_depth, 1e-5)) * 128.0;
+                uint row0 = base_local.y * 6u + base_local.x;
+                float2 hd00 = gs_hit_depth[row0];
+                float2 hd10 = gs_hit_depth[row0 + 1u];
+                float2 hd01 = gs_hit_depth[row0 + 6u];
+                float2 hd11 = gs_hit_depth[row0 + 7u];
+                float v00 = (isfinite(hd00.x) && hd00.x > 0.0) ? 1.0 : 0.0;
+                float v10 = (isfinite(hd10.x) && hd10.x > 0.0) ? 1.0 : 0.0;
+                float v01 = (isfinite(hd01.x) && hd01.x > 0.0) ? 1.0 : 0.0;
+                float v11 = (isfinite(hd11.x) && hd11.x > 0.0) ? 1.0 : 0.0;
+                float w00 = (v00 != 0.0) ? ((wx.x * wy.x) * rcp(1.0 + abs(hd00.y - center_depth) * inv_center_d_scaled)) : 0.0;
+                float w10 = (v10 != 0.0) ? ((wx.y * wy.x) * rcp(1.0 + abs(hd10.y - center_depth) * inv_center_d_scaled)) : 0.0;
+                float w01 = (v01 != 0.0) ? ((wx.x * wy.y) * rcp(1.0 + abs(hd01.y - center_depth) * inv_center_d_scaled)) : 0.0;
+                float w11 = (v11 != 0.0) ? ((wx.y * wy.y) * rcp(1.0 + abs(hd11.y - center_depth) * inv_center_d_scaled)) : 0.0;
+                float sum_w = (w00 + w10) + (w01 + w11);
+                if (sum_w > 1e-6) {
+                    float sum_h = ((v00 != 0.0 ? hd00.x * w00 : 0.0) + (v10 != 0.0 ? hd10.x * w10 : 0.0))
+                        + ((v01 != 0.0 ? hd01.x * w01 : 0.0) + (v11 != 0.0 ? hd11.x * w11 : 0.0));
+                    hit_val = sum_h * rcp(sum_w);
+                    upsampled = true;
+                } else {
+                    uint2 nlocal = (lxy >> 1u) + 1u;
+                    hit_val = gs_hit_depth[nlocal.y * 6u + nlocal.x].x;
+                    upsampled = true;
+                }
+            } else if (has_depth && (hit_size.x < width || hit_size.y < height)) {
+                // General 4-neighbour depth-weighted upsample for non-half-res hit buffers.
+                float center_d = center_depth;
+                bool half_res = (hit_size.x << 1u) == width && (hit_size.y << 1u) == height;
+                float2 fsize = float2(width, height);
+                float2 inv_fsize = rcp(fsize);
+                float2 fhit = float2(hit_size);
+                float2 inv_fhit = rcp(fhit);
+                float2 fpos = half_res
+                    ? (float2(id.xy) * 0.5 - 0.25)
+                    : ((float2(id.xy) + 0.5) * fhit * inv_fsize - 0.5);
+                int2 base = int2(floor(fpos));
+                float2 frac_p = saturate(fpos - float2(base));
+                int2 max_hit = int2(hit_size) - 1;
+                int2 max_full = int2(width, height) - 1;
+                float inv_center_d = rcp(max(center_d, 1e-5));
+                float sum_h = 0.0;
+                float sum_w = 0.0;
+                [unroll] for (int oy = 0; oy <= 1; ++oy) {
+                    [unroll] for (int ox = 0; ox <= 1; ++ox) {
+                        int2 hp = clamp(base + int2(ox, oy), int2(0, 0), max_hit);
+                        float h = hit_in[hp];
+                        if (isfinite(h) && h > 0.0) {
+                            int2 fp = half_res
+                                ? min((hp << 1) + 1, max_full)
+                                : clamp(int2((float2(hp) + 0.5) * fsize * inv_fhit), int2(0, 0), max_full);
+                            float nd = depth_in[fp];
+                            float rel = abs(nd - center_d) * inv_center_d;
+                            float bw = (ox == 0 ? (1.0 - frac_p.x) : frac_p.x) * (oy == 0 ? (1.0 - frac_p.y) : frac_p.y);
+                            float dw = rcp(1.0 + rel * 128.0);
+                            float w = bw * dw;
+                            sum_h += h * w;
+                            sum_w += w;
+                        }
+                    }
+                }
+                if (sum_w > 1e-6) {
+                    hit_val = sum_h * rcp(sum_w);
+                    upsampled = true;
+                }
+            }
+            if (!upsampled) {
+                hit_val = hit_in[hit_coord_nearest(id.xy, hit_size)];
+            }
+        }
+        hit_out[id.xy] = hit_val;
+    }
     if (unwritten) {
         albedo_out[id.xy] = float4(UNWRITTEN, UNWRITTEN, UNWRITTEN, 1.0);
         specular_out[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
@@ -219,7 +276,11 @@ void scene(uint3 id, bool has_depth, float center_depth) {
 #endif
     float length_squared = dot(n, n);
     n = length_squared > 1e-12 ? n * rsqrt(length_squared) : float3(0.0, 0.0, 1.0);
+#if ROUGH_IN_NORMALS
+    float roughness = saturate(normal_texel[ROUGH_CHANNEL]);
+#else
     float roughness = saturate(rough_in[id.xy][ROUGH_CHANNEL]);
+#endif
 #if GLOSS
     roughness = 1.0 - roughness;
 #endif
@@ -240,23 +301,8 @@ void scene(uint3 id, bool has_depth, float center_depth) {
     normals_out[id.xy] = float4(n, roughness);
 }
 
-void merge_water(uint2 pixel, inout float front) {
-    float4 texel = water_in[pixel];
-    uint bits = (uint)round(saturate(texel.a) * 255.0);
-    uint gloss = bits & 63u;
-    float depth = water_depth_in[pixel];
-    bool there = (bits >> 6) == ((flags >> 6) & 3u)
-        && any(texel.rgb)
-        && gloss != 0u
-        && isfinite(depth)
-        && depth > 0.0
-        && depth <= 1.0;
-    [branch]
-    if (!there || depth < front) {
-        return;
-    }
-    front = depth * 0.999;
-    float3 raw_n = oct24(texel.rgb);
+void write_water(uint2 pixel, float3 water_rgb, uint gloss) {
+    float3 raw_n = oct24(water_rgb);
     float n_len2 = dot(raw_n, raw_n);
     float3 n = n_len2 > 1e-12 ? raw_n * rsqrt(n_len2) : float3(0.0, 0.0, 1.0);
     float roughness = (float)gloss / 63.0;
@@ -269,20 +315,19 @@ void merge_water(uint2 pixel, inout float front) {
     }
 }
 
-void merge_glass(uint2 pixel, inout float front) {
-    uint4 word = glass_in[pixel];
-    uint oct = word.x & 0xffffffu;
-    float depth = asfloat(word.y);
-    bool there = oct != 0u
-        && (word.w & 3u) == ((flags >> 9) & 3u)
-        && isfinite(depth)
-        && depth > 0.0
-        && depth <= 1.0;
-    [branch]
-    if (!there || depth < front) {
-        return;
+void write_glass(uint2 pixel, uint4 word, uint oct, bool water_behind) {
+    if (water_behind) {
+        albedo_out[pixel] = float4(0.0, 0.0, 0.0, 1.0);
+    } else {
+        // Transparent glass preserves underlying diffuse albedo; skip normals/specular
+        // reads whenever albedo itself is non-zero (cannot be an unwritten G-buffer pixel).
+        float3 albedo = albedo_in[pixel].rgb;
+        if (!any(albedo) && !any(normals_in[pixel].rgb) && !any(specular_in[pixel].rgb)) {
+            albedo_out[pixel] = float4(UNWRITTEN, UNWRITTEN, UNWRITTEN, 1.0);
+        } else {
+            albedo_out[pixel] = float4(albedo, 1.0);
+        }
     }
-    front = depth * 0.999;
     float3 raw_n = oct24_bits(oct);
     float n_len2 = dot(raw_n, raw_n);
     float3 n = n_len2 > 1e-12 ? raw_n * rsqrt(n_len2) : float3(0.0, 0.0, 1.0);
@@ -300,28 +345,89 @@ void merge_glass(uint2 pixel, inout float front) {
 }
 
 [numthreads(8, 8, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-    if (id.x >= width || id.y >= height) {
+void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
+    bool in_bounds = id.x < width && id.y < height;
+    bool has_depth = (flags & 32u) != 0u;
+    bool need_depth = has_depth && (flags & (1u | 16u | 256u)) != 0u;
+    // Prefetch per-pixel scene depth in parallel with the shared 6x6 half-res tile fetch
+    // so both texture loads overlap behind the single group barrier.
+    float center_depth = (in_bounds && need_depth) ? depth_in[id.xy] : 0.0;
+    bool use_hit_tile = (flags & (1u | 32u | 2048u)) == (1u | 32u | 2048u);
+    [branch]
+    if (use_hit_tile) {
+        if (gi < 36u) {
+            uint ly = gi / 6u;
+            uint lx = gi - ly * 6u;
+            int2 max_hit = int2(hit_w, hit_h) - 1;
+            int2 max_full = int2(width, height) - 1;
+            int2 hp = clamp(int2(gid.xy << 2u) - int2(1, 1) + int2((int)lx, (int)ly), int2(0, 0), max_hit);
+            float h = hit_in[hp];
+            float nd = depth_in[min((hp << 1) + 1, max_full)];
+            gs_hit_depth[gi] = float2(h, nd);
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (!in_bounds) {
         return;
     }
-    bool has_depth = (flags & 32u) != 0u;
-    float center_depth = has_depth ? depth_in[id.xy] : 0.0;
-    scene(id, has_depth, center_depth);
+    write_reactive(id);
+    // Probe front-most water / glass layers before running opaque scene() so pixels
+    // covered by water or glass skip redundant opaque G-buffer reads, 4-tap hit
+    // upsampling, BRDF evaluation, and double UAV writes.
+    bool water_wins = false;
+    float3 water_rgb = float3(0.0, 0.0, 0.0);
+    uint water_gloss = 0u;
+    bool glass_wins = false;
+    uint4 glass_word = uint4(0u, 0u, 0u, 0u);
+    uint glass_oct = 0u;
     [branch]
-    if ((flags & (16u | 256u)) != 0u && has_depth) {
+    if ((flags & (16u | 256u)) != 0u && has_depth && isfinite(center_depth) && center_depth >= 0.0) {
+        float front = center_depth * 0.999;
         [branch]
-        if (isfinite(center_depth) && center_depth >= 0.0) {
-            float front = center_depth * 0.999;
+        if ((flags & 16u) != 0u) {
+            // Check scalar water depth first; only read 4-channel water_in when water is in front.
+            float w_depth = water_depth_in[id.xy];
             [branch]
-            if ((flags & 16u) != 0u) {
-                merge_water(id.xy, front);
+            if (isfinite(w_depth) && w_depth > 0.0 && w_depth <= 1.0 && w_depth >= front) {
+                float4 w_texel = water_in[id.xy];
+                uint bits = (uint)round(saturate(w_texel.a) * 255.0);
+                uint gloss = bits & 63u;
+                if ((bits >> 6) == ((flags >> 6) & 3u) && any(w_texel.rgb) && gloss != 0u) {
+                    water_wins = true;
+                    water_rgb = w_texel.rgb;
+                    water_gloss = gloss;
+                    front = w_depth * 0.999;
+                }
             }
-            [branch]
-            if ((flags & 256u) != 0u) {
-                merge_glass(id.xy, front);
+        }
+        [branch]
+        if ((flags & 256u) != 0u) {
+            uint4 g_word = glass_in[id.xy];
+            uint oct = g_word.x & 0xffffffu;
+            float g_depth = asfloat(g_word.y);
+            if (oct != 0u
+                && (g_word.w & 3u) == ((flags >> 9) & 3u)
+                && isfinite(g_depth)
+                && g_depth > 0.0
+                && g_depth <= 1.0
+                && g_depth >= front) {
+                glass_wins = true;
+                glass_word = g_word;
+                glass_oct = oct;
             }
         }
     }
+    [branch]
+    if (glass_wins) {
+        write_glass(id.xy, glass_word, glass_oct, water_wins);
+        return;
+    }
+    [branch]
+    if (water_wins) {
+        write_water(id.xy, water_rgb, water_gloss);
+        return;
+    }
+    scene(id, gid, has_depth, center_depth, use_hit_tile);
 }
 
 [numthreads(8, 8, 1)]
@@ -355,11 +461,10 @@ void keep_glass(uint3 id : SV_DispatchThreadID) {
     uint has_hit = 0u;
     [branch]
     if ((flags & 1u) != 0u) {
-        uint2 hit_size;
-        hit_in.GetDimensions(hit_size.x, hit_size.y);
+        uint2 hit_size = uint2(hit_w, hit_h);
         [branch]
         if (hit_size.x > 0u && hit_size.y > 0u) {
-            uint2 hp = min(id.xy * hit_size / uint2(width, height), hit_size - 1u);
+            uint2 hp = hit_coord_nearest(id.xy, hit_size);
             float h = hit_in[hp];
             hit_val = (isfinite(h) && h > 0.0 && h < 65504.0) ? h : 65504.0;
             has_hit = 4u;
@@ -861,6 +966,7 @@ impl Table {
 
 fn make_views(
     table: &Table,
+    kinds: Kinds,
     inputs: &[Input<'_>; 4],
     hit: Option<&ID3D12Resource>,
     color: Option<&ID3D12Resource>,
@@ -873,7 +979,10 @@ fn make_views(
     // SAFETY: live D3D12 resources.
     let own = |t: Option<&ID3D12Resource>, or| t.map_or(or, |t| unsafe { t.GetDesc() }.Format);
     for (i, input) in (0..).zip(inputs) {
-        table.srv(i, Some(input.texture), view_format(input));
+        // When roughness shares the normals texture (`ROUGH_IN_NORMALS`), the shader reuses
+        // `normal_texel` directly and never reads `rough_in` (register `t2`).
+        let tex = (i != 2 || !kinds.rough_in_normals).then_some(input.texture);
+        table.srv(i, tex, view_format(input));
     }
     table.srv(4, hit, own(hit, DXGI_FORMAT_R32_FLOAT));
     let color_fmt = color
@@ -905,6 +1014,7 @@ const GUIDES: [Guide; 5] = [Guide::Albedo, Guide::Specular, Guide::Normals, Guid
 #[derive(Clone, Copy, Debug, Default)]
 struct Has {
     hit: bool,
+    half_res_hit: bool,
     reactive: bool,
     masks: [bool; 2],
     water: Option<u32>,
@@ -917,6 +1027,9 @@ impl Has {
         let mut flags = 0u32;
         if self.hit {
             flags |= 1u32;
+            if self.half_res_hit {
+                flags |= 1u32 << 11;
+            }
         }
         if self.reactive {
             flags |= 1u32 << 1;
@@ -940,14 +1053,48 @@ impl Has {
     }
 }
 
-fn constants(render: [u32; 2], view: Option<super::View>, has: Has) -> [u32; CONSTANTS as usize] {
+fn constants(render: [u32; 2], hit_size: [u32; 2], view: Option<super::View>, has: Has) -> [u32; CONSTANTS as usize] {
     let camera = view.filter(|v| v.scale[0] > 0.0 && v.scale[1] > 0.0);
-    let mut words = [render[0], render[1], NOV.to_bits(), u32::from(camera.is_some()), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, has.flags()];
+    let mut words = [
+        render[0],
+        render[1],
+        NOV.to_bits(),
+        u32::from(camera.is_some()),
+        0,
+        0,
+        0,
+        hit_size[0],
+        0,
+        0,
+        0,
+        hit_size[1],
+        0,
+        0,
+        0,
+        has.flags(),
+    ];
     if let Some(v) = camera {
-        for (row, axis) in v.view_to_world.iter().take(3).enumerate() {
-            words[4 + row * 4..7 + row * 4].copy_from_slice(&[axis[0], axis[1], axis[2]].map(f32::to_bits));
-        }
-        (words[7], words[11]) = (v.scale[0].to_bits(), v.scale[1].to_bits());
+        let w = render[0].max(1) as f32;
+        let h = render[1].max(1) as f32;
+        let right = v.view_to_world[0];
+        let up = v.view_to_world[1];
+        let back = v.view_to_world[2];
+        let inv_sx = 1.0 / v.scale[0];
+        let inv_sy = 1.0 / v.scale[1];
+        let dx_s = (2.0 / w) * inv_sx;
+        let dy_s = (-2.0 / h) * inv_sy;
+        let ox_s = (1.0 / w - 1.0) * inv_sx;
+        let oy_s = (1.0 - 1.0 / h) * inv_sy;
+        let ray_dx = [right[0] * dx_s, right[1] * dx_s, right[2] * dx_s];
+        let ray_dy = [up[0] * dy_s, up[1] * dy_s, up[2] * dy_s];
+        let ray_origin = [
+            right[0] * ox_s + up[0] * oy_s - back[0],
+            right[1] * ox_s + up[1] * oy_s - back[1],
+            right[2] * ox_s + up[2] * oy_s - back[2],
+        ];
+        words[4..7].copy_from_slice(&ray_dx.map(f32::to_bits));
+        words[8..11].copy_from_slice(&ray_dy.map(f32::to_bits));
+        words[12..15].copy_from_slice(&ray_origin.map(f32::to_bits));
     }
     words
 }
@@ -997,7 +1144,7 @@ pub(super) fn record_keep(
     }
     table.uav(5, Some(depth), super::water::DEPTH);
     table.uav(6, Some(surface), super::water::SURFACE);
-    let words = constants(size, None, Has { water: Some(turn), ..Has::default() });
+    let words = constants(size, [0, 0], None, Has { water: Some(turn), ..Has::default() });
     run(list, (&made.root, pso), &table, &words, &[depth, surface]);
     Ok(())
 }
@@ -1015,6 +1162,11 @@ pub(super) fn record_keep_glass(
     let pso = made.keep_glass.as_ref().map_err(String::clone)?;
     let table = Table::new(list, device).map_err(|e| format!("failed creating RR glass descriptor heap: {e}"))?;
     let (hit_res, hit_fmt) = hit.map_or((None, DXGI_FORMAT_R32_FLOAT), |(t, f)| (Some(t), f));
+    let hit_size = hit.map_or([0, 0], |(t, _)| {
+        // SAFETY: live D3D12 resource.
+        let desc = unsafe { t.GetDesc() };
+        [desc.Width as u32, desc.Height]
+    });
     table.srv(4, hit_res, hit_fmt);
     table.srv(11, Some(surface), surface_view);
     table.uav(7, Some(guide), super::water::GLASS_KEPT);
@@ -1022,7 +1174,7 @@ pub(super) fn record_keep_glass(
     if let Some((hit_tex, _)) = hit {
         list.keep(hit_tex);
     }
-    let words = constants(size, None, Has { hit: hit.is_some(), glass: Some(turn), ..Has::default() });
+    let words = constants(size, hit_size, None, Has { hit: hit.is_some(), glass: Some(turn), ..Has::default() });
     run(list, (&made.root, pso), &table, &words, &[guide]);
     Ok(())
 }
@@ -1047,7 +1199,7 @@ pub(super) fn record(
     let present = [Some(&outputs.albedo), Some(&outputs.specular), Some(&outputs.normals), outputs.hit.as_ref(), outputs.reactive.as_ref()];
     let table = Table::new(list, &host.device).map_err(|e| format!("failed creating RR guide descriptor heap: {e}"))?;
     let masks = crate::dlss::take_rr_masks();
-    make_views(&table, inputs, hit, color, &masks, scene_depth, water, glass, &present);
+    make_views(&table, kinds, inputs, hit, color, &masks, scene_depth, water, glass, &present);
     if let Some(hit) = hit {
         list.keep(hit);
     }
@@ -1066,8 +1218,18 @@ pub(super) fn record(
     if let Some(glass) = glass {
         list.keep(&glass.guide);
     }
+    let hit_size = hit.map_or([0, 0], |t| {
+        // SAFETY: live D3D12 resource.
+        let desc = unsafe { t.GetDesc() };
+        [desc.Width as u32, desc.Height]
+    });
+    let half_res_hit = hit_size[0] > 0
+        && hit_size[1] > 0
+        && (hit_size[0] << 1) == render[0]
+        && (hit_size[1] << 1) == render[1];
     let has = Has {
         hit: hit.is_some(),
+        half_res_hit,
         reactive: color.is_some(),
         masks: masks.each_ref().map(Option::is_some),
         water: water.filter(|_| scene_depth.is_some()).map(|w| w.turn),
@@ -1075,7 +1237,7 @@ pub(super) fn record(
         glass: glass.filter(|_| scene_depth.is_some()).map(|g| g.turn),
     };
     let writes: SmallVec<[&ID3D12Resource; 5]> = present.into_iter().flatten().collect();
-    run(list, (&made.root, &made.pso), &table, &constants(render, view, has), &writes);
+    run(list, (&made.root, &made.pso), &table, &constants(render, hit_size, view, has), &writes);
     drop(writes);
     Ok(outputs)
 }
@@ -1324,6 +1486,7 @@ mod tests {
             for glass_turn in 0..TURNS {
                 let flags = Has {
                     hit: true,
+                    half_res_hit: true,
                     reactive: true,
                     masks: [true, true],
                     water: Some(water_turn),
@@ -1340,6 +1503,7 @@ mod tests {
                 assert_eq!((flags >> 6) & 3, water_turn);
                 assert_eq!((flags >> 8) & 1, 1);
                 assert_eq!((flags >> 9) & 3, glass_turn);
+                assert_eq!((flags >> 11) & 1, 1);
             }
         }
         let glass_only = Has { scene_depth: true, glass: Some(2), ..Has::default() }.flags();

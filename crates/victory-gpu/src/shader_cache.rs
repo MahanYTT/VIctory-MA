@@ -93,7 +93,9 @@ fn cache_hardware() -> Result<&'static crate::host::Host, &'static str> {
 
 /// Fast skips pipeline checks but still needs the hardware translation settings.
 pub fn prepare_host_for_cache() -> Result<(), &'static str> {
-    cache_hardware().map(|_| ())
+    cache_hardware()?;
+    let _ = build();
+    Ok(())
 }
 
 // Offline preparation owns the process. Only a successful software device
@@ -129,10 +131,28 @@ pub fn pipeline_host() -> Result<victory_shader::emit::host::Host, String> {
 /// cache key as `victory run`.
 pub fn warm_container(container: &[u8]) -> Result<HostShader, String> {
     let hex = blake3::hash(container).to_hex();
-    if replacement_abi(container, &hex[..16], None) {
-        host_shader_unpromoted(container)
+    let mut cached_strips: Option<Strips> = None;
+    let is_replacement = use_replacement_abi(
+        None,
+        |stage| crate::shader_replace::has(&hex[..16], stage),
+        || {
+            let c = victory_shader::Container::parse(container).ok()?;
+            let programs =
+                victory_shader::native_programs(c.part(victory_shader::FourCC::DXIL)?.data).ok()?;
+            programs.iter().find_map(|p| crate::shader_replace::stage_name(p.stage))
+        },
+        || cached_strips.get_or_insert_with(|| postfx_strips(container)).any(),
+    );
+    let strips = cached_strips.unwrap_or_else(|| postfx_strips(container));
+    if is_replacement {
+        let translate = |c: &[u8]| {
+            victory_shader::emit::with_promote_cbvs_disabled(|| victory_shader::emit::translate(c))
+                .map_err(|e| e.to_string())
+        };
+        translation_with_strips(container, Variant::BaseUnpromoted, strips, false, translate)
     } else {
-        host_shader(container)
+        let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+        translation_with_strips(container, Variant::Base, strips, false, translate)
     }
 }
 
@@ -184,93 +204,138 @@ pub fn stats() -> (u64, u64) {
 /// inconsequential whitespace stripped so comment-only edits never invalidate
 /// the translated shader cache.
 fn hash_source_normalized(hash: &mut blake3::Hasher, source: &str) {
-    let bytes = source.as_bytes();
-    let mut norm = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    let mut in_str = false;
-    let mut in_char = false;
-    let mut block_depth = 0usize;
-    let mut last_ws = true;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if block_depth > 0 {
-            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-                block_depth += 1;
-                i += 2;
-            } else if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-                block_depth -= 1;
-                i += 2;
-                if block_depth == 0 && !last_ws {
-                    norm.push(b' ');
-                    last_ws = true;
-                }
-            } else {
-                i += 1;
-            }
-            continue;
+    #[inline]
+    fn push_token(
+        tok: &[u8],
+        emitted: &mut bool,
+        pending_space: &mut bool,
+        emit: &mut impl FnMut(&[u8]),
+    ) {
+        if *pending_space {
+            emit(b" ");
+            *pending_space = false;
         }
-        if in_str {
-            norm.push(b);
-            if b == b'\\' && i + 1 < bytes.len() {
-                norm.push(bytes[i + 1]);
+        emit(tok);
+        *emitted = true;
+    }
+
+    fn scan_normalized(bytes: &[u8], mut emit: impl FnMut(&[u8])) {
+        let mut emitted = false;
+        let mut pending_space = false;
+        let mut i = 0;
+        let mut in_str = false;
+        let mut in_char = false;
+        let mut block_depth = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if block_depth > 0 {
+                if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                    block_depth += 1;
+                    i += 2;
+                } else if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    block_depth -= 1;
+                    i += 2;
+                    if block_depth == 0 && emitted {
+                        pending_space = true;
+                    }
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if in_str {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    push_token(&bytes[i..i + 2], &mut emitted, &mut pending_space, &mut emit);
+                    i += 2;
+                    continue;
+                }
+                push_token(&bytes[i..i + 1], &mut emitted, &mut pending_space, &mut emit);
+                if b == b'"' {
+                    in_str = false;
+                }
+                i += 1;
+                continue;
+            }
+            if in_char {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    push_token(&bytes[i..i + 2], &mut emitted, &mut pending_space, &mut emit);
+                    i += 2;
+                    continue;
+                }
+                push_token(&bytes[i..i + 1], &mut emitted, &mut pending_space, &mut emit);
+                if b == b'\'' {
+                    in_char = false;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
                 i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                block_depth = 1;
+                i += 2;
+                continue;
+            }
+            if b.is_ascii_whitespace() {
+                if emitted {
+                    pending_space = true;
+                }
+                i += 1;
                 continue;
             }
             if b == b'"' {
-                in_str = false;
-            }
-            last_ws = false;
-            i += 1;
-            continue;
-        }
-        if in_char {
-            norm.push(b);
-            if b == b'\\' && i + 1 < bytes.len() {
-                norm.push(bytes[i + 1]);
-                i += 2;
+                in_str = true;
+                push_token(b"\"", &mut emitted, &mut pending_space, &mut emit);
+                i += 1;
                 continue;
             }
-            if b == b'\'' {
-                in_char = false;
+            if b == b'\'' && i + 2 < bytes.len() && (bytes[i + 1] == b'\\' || bytes[i + 2] == b'\'') {
+                in_char = true;
+                push_token(b"'", &mut emitted, &mut pending_space, &mut emit);
+                i += 1;
+                continue;
             }
-            last_ws = false;
+            let start = i;
             i += 1;
-            continue;
-        }
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
+            while i < bytes.len() {
+                let c = bytes[i];
+                if c.is_ascii_whitespace() || c == b'/' || c == b'"' || c == b'\'' {
+                    break;
+                }
                 i += 1;
             }
-            continue;
+            push_token(&bytes[start..i], &mut emitted, &mut pending_space, &mut emit);
         }
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            block_depth = 1;
-            i += 2;
-            continue;
-        }
-        if b.is_ascii_whitespace() {
-            if !last_ws {
-                norm.push(b' ');
-                last_ws = true;
+    }
+
+    let bytes = source.as_bytes();
+    let mut total = 0u64;
+    scan_normalized(bytes, |chunk| total += chunk.len() as u64);
+    hash.update(&total.to_le_bytes());
+
+    let mut buf = [0u8; 4096];
+    let mut len = 0usize;
+    scan_normalized(bytes, |mut rest| {
+        while !rest.is_empty() {
+            let room = buf.len() - len;
+            let take = rest.len().min(room);
+            buf[len..len + take].copy_from_slice(&rest[..take]);
+            len += take;
+            rest = &rest[take..];
+            if len == buf.len() {
+                hash.update(&buf);
+                len = 0;
             }
-            i += 1;
-            continue;
         }
-        if b == b'"' {
-            in_str = true;
-        } else if b == b'\'' && i + 2 < bytes.len() && (bytes[i + 1] == b'\\' || bytes[i + 2] == b'\'') {
-            in_char = true;
-        }
-        norm.push(b);
-        last_ws = false;
-        i += 1;
+    });
+    if len > 0 {
+        hash.update(&buf[..len]);
     }
-    while norm.last() == Some(&b' ') {
-        norm.pop();
-    }
-    hash.update(&(norm.len() as u64).to_le_bytes());
-    hash.update(&norm);
 }
 
 // Shared by the translation cache and the warm pipeline manifest.
@@ -384,6 +449,17 @@ enum Variant {
     QuadUnpromoted,
 }
 
+impl Variant {
+    const fn index(self) -> usize {
+        match self {
+            Variant::Base => 0,
+            Variant::Quad => 1,
+            Variant::BaseUnpromoted => 2,
+            Variant::QuadUnpromoted => 3,
+        }
+    }
+}
+
 fn variant_id(variant: Variant) -> &'static str {
     match variant {
         Variant::Base => "shader.dxil",
@@ -393,15 +469,62 @@ fn variant_id(variant: Variant) -> &'static str {
     }
 }
 
+struct Prefix {
+    bytes: [u8; 96],
+    len: u8,
+}
+
+/// Pre-serialized key prefixes for `(Variant, diagnostics)`. Avoids cloning a
+/// ~1.9 KB `blake3::Hasher` (with its 54-entry `cv_stack`) on every lookup.
+fn prefix_hasher(variant: Variant, diagnostics: bool) -> blake3::Hasher {
+    static PREFIXES: OnceLock<[[Prefix; 2]; 4]> = OnceLock::new();
+    let table = PREFIXES.get_or_init(|| {
+        let b = build();
+        let wave32 = u8::from(victory_shader::emit::host_uses_wave32());
+        let make = |id: &str, diag: u8| {
+            let mut bytes = [0u8; 96];
+            debug_assert!(id.len() + 39 <= bytes.len());
+            let mut n = 0usize;
+            bytes[n..n + id.len()].copy_from_slice(id.as_bytes());
+            n += id.len();
+            bytes[n] = 0;
+            n += 1;
+            bytes[n..n + 4].copy_from_slice(&2u32.to_le_bytes());
+            n += 4;
+            bytes[n..n + 32].copy_from_slice(b);
+            n += 32;
+            bytes[n] = wave32;
+            bytes[n + 1] = diag;
+            n += 2;
+            Prefix { bytes, len: n as u8 }
+        };
+        [
+            [make(variant_id(Variant::Base), 0), make(variant_id(Variant::Base), 1)],
+            [make(variant_id(Variant::Quad), 0), make(variant_id(Variant::Quad), 1)],
+            [
+                make(variant_id(Variant::BaseUnpromoted), 0),
+                make(variant_id(Variant::BaseUnpromoted), 1),
+            ],
+            [
+                make(variant_id(Variant::QuadUnpromoted), 0),
+                make(variant_id(Variant::QuadUnpromoted), 1),
+            ],
+        ]
+    });
+    let p = &table[variant.index()][usize::from(diagnostics)];
+    let mut h = blake3::Hasher::new();
+    h.update(&p.bytes[..usize::from(p.len)]);
+    h
+}
+
 fn translation_key(container: &[u8], variant: Variant, strips: Strips) -> CacheKey {
-    cache_key(
-        variant_id(variant),
-        build(),
-        victory_shader::emit::host_uses_wave32(),
-        victory_shader::emit::differs_by_diagnostics(container),
-        &postfx_key(victory_shader::emit::rules_for(container), strips),
-        container,
-    )
+    let _zone = victory_tracy::zone!("cache: look up");
+    let diagnostics = victory_shader::emit::differs_by_diagnostics(container);
+    let rules = postfx_key(victory_shader::emit::rules_for(container), strips);
+    let mut h = prefix_hasher(variant, diagnostics);
+    h.update(&rules);
+    h.update(container);
+    CacheKey::from_hash(h.finalize())
 }
 
 /// Probe persistence before shedding DXIL. A miss must never translate,
@@ -426,15 +549,33 @@ fn translation(
     variant: Variant,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
+    let strips = postfx_strips(container);
+    translation_with_strips(container, variant, strips, true, translate)
+}
+
+fn translation_with_strips(
+    container: &[u8],
+    variant: Variant,
+    strips: Strips,
+    deferred: bool,
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+) -> Result<HostShader, String> {
     // Use the same strips for the key and for translation on a miss,
     // including an unreadable entry, or when no cache is available.
-    let strips = postfx_strips(container);
     let translate = |c: &[u8]| victory_shader::emit::with_postfx_strips(strips, || translate(c));
-    let out = CACHE.cached(
-        container,
-        || translation_key(container, variant, strips),
-        translate,
-    );
+    let out = if deferred {
+        CACHE.cached_deferred(
+            container,
+            || translation_key(container, variant, strips),
+            translate,
+        )
+    } else {
+        CACHE.cached(
+            container,
+            || translation_key(container, variant, strips),
+            translate,
+        )
+    };
     if strips.any() {
         stripped(container, variant_id(variant), strips, &out);
     }
@@ -564,6 +705,9 @@ fn postfx_key(rules: [u8; 32], strips: Strips) -> [u8; 32] {
 /// Says that a program was given out with screen effects left out: a warning when it does not
 /// translate without them.
 fn stripped(container: &[u8], id: &'static str, strips: Strips, out: &Result<HostShader, String>) {
+    if out.is_ok() && !tracing::enabled!(tracing::Level::DEBUG) {
+        return;
+    }
     let hash = blake3::hash(container).to_hex();
     let hash = &hash[..16];
     match out {
@@ -584,6 +728,7 @@ fn stripped(container: &[u8], id: &'static str, strips: Strips, out: &Result<Hos
 /// kept apart: every other translation is the same in both builds, which
 /// share them. `rules`: the digest of the rules by hash that apply to the
 /// container's program (`victory_shader::emit::rules_for`).
+#[cfg(test)]
 fn cache_key(
     id: &'static str,
     build: &[u8; 32],
@@ -593,22 +738,126 @@ fn cache_key(
     container: &[u8],
 ) -> CacheKey {
     let _zone = victory_tracy::zone!("cache: look up");
-    let input = [
-        &build[..],
-        &[u8::from(wave32)],
-        &[u8::from(diagnostics)],
-        &rules[..],
-        container,
-    ]
-    .concat();
+    let flags = [u8::from(wave32), u8::from(diagnostics)];
     // Version 2 distinguishes translations made for 32-lane hosts.
-    CacheKey::for_version(id, 2, &input)
+    CacheKey::for_version_parts(id, 2, &[&build[..], &flags, &rules[..], container])
+}
+
+/// Exact-sized cache file read without zero-initializing the buffer before overwriting it.
+fn read_cache_file(path: &Path) -> Option<Vec<u8>> {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+
+        const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn ReadFile(
+                h_file: *mut c_void,
+                lp_buffer: *mut c_void,
+                n_number_of_bytes_to_read: u32,
+                lp_number_of_bytes_read: *mut u32,
+                lp_overlapped: *mut c_void,
+            ) -> i32;
+        }
+
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
+            .open(path)
+            .ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let len = usize::try_from(meta.len()).ok()?;
+        if len < MAGIC.len() + blake3::OUT_LEN {
+            return None;
+        }
+        let mut buf = Vec::<u8>::with_capacity(len);
+        let handle = file.as_raw_handle();
+        let mut total = 0usize;
+        while total < len {
+            let chunk = (len - total).min(u32::MAX as usize) as u32;
+            let mut read = 0u32;
+            // SAFETY: `handle` is a live open read handle; `buf.as_mut_ptr().add(total)`
+            // points to `chunk` valid writable bytes within `buf`'s allocated capacity;
+            // `ReadFile` writes at most `chunk` bytes and reports the exact count in `read`.
+            let ok = unsafe {
+                ReadFile(
+                    handle,
+                    buf.as_mut_ptr().add(total).cast::<c_void>(),
+                    chunk,
+                    &mut read,
+                    std::ptr::null_mut(),
+                ) != 0
+            };
+            if !ok || read == 0 {
+                return None;
+            }
+            total += read as usize;
+        }
+        // SAFETY: the loop above initialized every byte in `0..len` via `ReadFile`.
+        unsafe { buf.set_len(len) };
+        Some(buf)
+    }
+    #[cfg(not(windows))]
+    {
+        use std::io::Read;
+        let mut file = std::fs::File::open(path).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let len = usize::try_from(meta.len()).ok()?;
+        if len < MAGIC.len() + blake3::OUT_LEN {
+            return None;
+        }
+        let mut buf = vec![0u8; len];
+        file.read_exact(&mut buf).ok()?;
+        Some(buf)
+    }
+}
+
+struct PendingWrite {
+    shard: u8,
+    path: PathBuf,
+    bytes: Vec<u8>,
+}
+
+fn writer_tx() -> &'static std::sync::mpsc::SyncSender<PendingWrite> {
+    static TX: OnceLock<std::sync::mpsc::SyncSender<PendingWrite>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<PendingWrite>(256);
+        let _ = std::thread::Builder::new()
+            .name("victory-shader-cache-writer".into())
+            .spawn(move || {
+                while let Ok(item) = rx.recv() {
+                    if let Some(cache) = CACHE.disk.get()
+                        && let Err(error) = cache.store_at(item.shard, &item.path, &item.bytes)
+                    {
+                        CACHE.store_failures.fetch_add(1, Ordering::Relaxed);
+                        CACHE.warn_write.call_once(|| {
+                            tracing::warn!(
+                                path = %item.path.display(),
+                                %error,
+                                "shader cache: write failed, using the translation in memory"
+                            );
+                        });
+                    }
+                }
+            });
+        tx
+    })
 }
 
 fn read_shader(path: &Path, key: &CacheKey) -> Option<HostShader> {
     let _zone = victory_tracy::zone!("shader cache: read");
-    let bytes = std::fs::read(path).ok()?;
-    let shader = decode(key, &bytes);
+    let bytes = read_cache_file(path)?;
+    let shader = decode_owned(key, bytes);
     if shader.is_none() {
         // Never unlink by name. A concurrent writer may already have
         // replaced the corrupt entry with a complete one.
@@ -621,7 +870,14 @@ impl ShaderCache {
     fn cached_dxil(&self, key: impl FnOnce() -> CacheKey) -> Option<Vec<u8>> {
         let cache = self.disk.get()?;
         let key = key();
-        read_shader(&cache.path_for(&key), &key).map(|shader| shader.dxil)
+        let path = cache.path_for(&key);
+        let _zone = victory_tracy::zone!("shader cache: read dxil");
+        let bytes = read_cache_file(&path)?;
+        let dxil = decode_dxil_only(&key, bytes);
+        if dxil.is_none() {
+            tracing::debug!(path = %path.display(), "shader cache: invalid entry");
+        }
+        dxil
     }
 
     fn cached(
@@ -649,7 +905,7 @@ impl ShaderCache {
             let _zone = victory_tracy::zone!("shader cache: encode");
             encode(&key, &shader)
         };
-        if let Err(error) = cache.store(&key, &bytes) {
+        if let Err(error) = cache.store_at(key.as_bytes()[0], &path, &bytes) {
             self.store_failures.fetch_add(1, Ordering::Relaxed);
             self.warn_write.call_once(|| {
                 tracing::warn!(
@@ -660,6 +916,50 @@ impl ShaderCache {
             });
         } else {
             tracing::trace!(path = %path.display(), "shader cache: translated and cached");
+        }
+        Ok(shader)
+    }
+
+    /// Live-gameplay cache lookup that offloads temp-file write + atomic rename
+    /// to `victory-shader-cache-writer` so NTFS/AV I/O stalls never block live frames.
+    /// Falls back to synchronous store if the bounded 256-entry queue is full.
+    fn cached_deferred(
+        &self,
+        container: &[u8],
+        key: impl FnOnce() -> CacheKey,
+        translate: impl FnOnce(&[u8]) -> Result<HostShader, String>,
+    ) -> Result<HostShader, String> {
+        let Some(cache) = self.disk.get() else {
+            return translate(container);
+        };
+        let key = key();
+        let path = cache.path_for(&key);
+        if let Some(shader) = read_shader(&path, &key) {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            tracing::trace!(path = %path.display(), "shader cache: from the cache");
+            return Ok(shader);
+        }
+        let shader = translate(container)?;
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        let bytes = {
+            let _zone = victory_tracy::zone!("shader cache: encode");
+            encode(&key, &shader)
+        };
+        let shard = key.as_bytes()[0];
+        if let Err(
+            std::sync::mpsc::TrySendError::Full(item)
+            | std::sync::mpsc::TrySendError::Disconnected(item),
+        ) = writer_tx().try_send(PendingWrite { shard, path, bytes })
+            && let Err(error) = cache.store_at(item.shard, &item.path, &item.bytes)
+        {
+            self.store_failures.fetch_add(1, Ordering::Relaxed);
+            self.warn_write.call_once(|| {
+                tracing::warn!(
+                    path = %item.path.display(),
+                    %error,
+                    "shader cache: write failed, using the translation in memory"
+                );
+            });
         }
         Ok(shader)
     }
@@ -715,7 +1015,43 @@ fn entry_digest(key: &CacheKey, body: &[u8]) -> blake3::Hash {
 
 /// Little-endian words and length-prefixed lists followed by the digest.
 fn encode(key: &CacheKey, s: &HostShader) -> Vec<u8> {
-    let mut out = MAGIC.to_vec();
+    let cap = MAGIC.len()
+        + 8
+        + s.dxil.len()
+        + 4
+        + s.user_data.len() * 16
+        + 4
+        + s.samplers.len() * 16
+        + 4
+        + s.static_samplers.len() * 40
+        + 12
+        + s.root_cbvs.len()
+        + s.root_srvs.len()
+        + s.root_uavs.len()
+        + 4
+        + s.root_indexed_views.len() * 20
+        + 4
+        + s.half_views.len() * 8
+        + 12
+        + 4
+        + s.constant_reads.len() * 16
+        + 4
+        + s.slot_views.len() * 8
+        + 4
+        + s.promoted_cbvs.len() * 12
+        + 4
+        + s.promoted_srvs.len() * 16
+        + 4
+        + s.promoted_table_srvs.len() * 16
+        + 4
+        + 4
+        + s.promoted_samplers.len() * 16
+        + 4
+        + s.promoted_table_uavs.len() * 16
+        + 8
+        + blake3::OUT_LEN;
+    let mut out = Vec::with_capacity(cap);
+    out.extend_from_slice(MAGIC);
     let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
     let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u32;
     word(&mut out, stage);
@@ -830,7 +1166,218 @@ fn encode(key: &CacheKey, s: &HostShader) -> Vec<u8> {
     out
 }
 
+#[cfg(test)]
 fn decode(key: &CacheKey, bytes: &[u8]) -> Option<HostShader> {
+    decode_owned(key, bytes.to_vec())
+}
+
+fn decode_owned(key: &CacheKey, mut bytes: Vec<u8>) -> Option<HostShader> {
+    struct Reader<'a>(&'a [u8]);
+    impl<'a> Reader<'a> {
+        fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+            let (head, rest) = self.0.split_at_checked(n)?;
+            self.0 = rest;
+            Some(head)
+        }
+        fn take_array<const N: usize>(&mut self) -> Option<&'a [u8; N]> {
+            self.take(N)?.try_into().ok()
+        }
+        fn word(&mut self) -> Option<u32> {
+            Some(u32::from_le_bytes(*self.take_array::<4>()?))
+        }
+        fn list(&mut self) -> Option<Vec<u8>> {
+            let n = self.word()? as usize;
+            Some(self.take(n)?.to_vec())
+        }
+    }
+    let (dxil_start, dxil_len, mut shader) = {
+        let (body, digest) = bytes.split_last_chunk::<{ blake3::OUT_LEN }>()?;
+        let payload = body.strip_prefix(MAGIC)?;
+        if entry_digest(key, body).as_bytes() != digest {
+            return None;
+        }
+        let mut r = Reader(payload);
+        let stage = *STAGES.get(r.word()? as usize)?;
+        let dxil_len = r.word()? as usize;
+        let dxil_start = MAGIC.len() + 8;
+        let _ = r.take(dxil_len)?;
+
+        let n = r.word()? as usize;
+        let mut user_data = Vec::with_capacity(n.min(r.0.len() / 16));
+        for _ in 0..n {
+            let b = r.take_array::<16>()?;
+            let w = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+            user_data.push(UserData {
+                index: w(0),
+                slot: u8::try_from(w(4)).ok()?,
+                root: root_type(w(8)),
+                dword: w(12),
+            });
+        }
+        let n = r.word()? as usize;
+        let mut samplers = Vec::with_capacity(n.min(r.0.len() / 16));
+        for _ in 0..n {
+            let b = r.take_array::<16>()?;
+            let w = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+            samplers.push([w(0), w(4), w(8), w(12)]);
+        }
+        let n = r.word()? as usize;
+        let mut static_samplers = Vec::with_capacity(n.min(r.0.len() / 40));
+        for _ in 0..n {
+            let b = r.take_array::<40>()?;
+            let w = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+            static_samplers.push(StaticSampler {
+                filter: w(0),
+                address: [w(4), w(8), w(12)],
+                mip_lod_bias: f32::from_bits(w(16)),
+                max_anisotropy: w(20),
+                comparison: w(24),
+                border: w(28),
+                min_lod: f32::from_bits(w(32)),
+                max_lod: f32::from_bits(w(36)),
+            });
+        }
+        let root_cbvs = r.list()?;
+        let root_srvs = r.list()?;
+        let root_uavs = r.list()?;
+        let n = r.word()? as usize;
+        let mut root_indexed_views = Vec::with_capacity(n.min(r.0.len() / 20));
+        for _ in 0..n {
+            let b = r.take_array::<20>()?;
+            let w = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+            root_indexed_views.push(RootIndexedView {
+                table_slot: u8::try_from(w(0)).ok()?,
+                constant_slot: u8::try_from(w(4)).ok()?,
+                constant_dword: w(8),
+                byte_offset: w(12),
+                shift: u8::try_from(w(16)).ok().filter(|&s| s < 32)?,
+            });
+        }
+        let n = r.word()? as usize;
+        let mut half_views = Vec::with_capacity(n.min(r.0.len() / 8));
+        for _ in 0..n {
+            let b = r.take_array::<8>()?;
+            let w0 = u32::from_le_bytes(b[0..4].try_into().unwrap());
+            let w1 = u32::from_le_bytes(b[4..8].try_into().unwrap());
+            half_views.push((u8::try_from(w0).ok()?, w1));
+        }
+        let half_accesses = r.word()?;
+        let lds_meetings = [r.word()?, r.word()?];
+        let n = r.word()? as usize;
+        let mut constant_reads = Vec::with_capacity(n.min(r.0.len() / 16));
+        for _ in 0..n {
+            let b = r.take_array::<16>()?;
+            let w = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+            constant_reads.push((u8::try_from(w(0)).ok()?, w(4), w(8), w(12)));
+        }
+        let n = r.word()? as usize;
+        let mut slot_views = Vec::with_capacity(n.min(r.0.len() / 8));
+        for _ in 0..n {
+            let b = r.take_array::<8>()?;
+            let w0 = u32::from_le_bytes(b[0..4].try_into().unwrap());
+            let w1 = u32::from_le_bytes(b[4..8].try_into().unwrap());
+            slot_views.push((u8::try_from(w0).ok()?, w1));
+        }
+        let n = r.word()? as usize;
+        let mut promoted_cbvs = Vec::with_capacity(n.min(r.0.len() / 12));
+        for _ in 0..n {
+            let b = r.take_array::<12>()?;
+            let w = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+            promoted_cbvs.push((u8::try_from(w(0)).ok()?, u8::try_from(w(4)).ok()?, w(8)));
+        }
+        let n = r.word()? as usize;
+        let mut promoted_srvs = Vec::with_capacity(n.min(r.0.len() / 16));
+        for _ in 0..n {
+            let b = r.take_array::<16>()?;
+            let w = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+            promoted_srvs.push((
+                u8::try_from(w(0)).ok()?,
+                u8::try_from(w(4)).ok()?,
+                w(8),
+                w(12),
+            ));
+        }
+        let n = r.word()? as usize;
+        let mut promoted_table_srvs = Vec::with_capacity(n.min(r.0.len() / 16));
+        for _ in 0..n {
+            let b = r.take_array::<16>()?;
+            let w = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+            promoted_table_srvs.push((
+                u8::try_from(w(0)).ok()?,
+                u8::try_from(w(4)).ok()?,
+                w(8),
+                u8::try_from(w(12)).ok()?,
+            ));
+        }
+        let promoted_bundle = u8::try_from(r.word()?).ok()?;
+        let n = r.word()? as usize;
+        let mut promoted_samplers = Vec::with_capacity(n.min(r.0.len() / 16));
+        for _ in 0..n {
+            let b = r.take_array::<16>()?;
+            let w = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+            promoted_samplers.push((
+                u8::try_from(w(0)).ok()?,
+                u8::try_from(w(4)).ok()?,
+                w(8),
+                u8::try_from(w(12)).ok()?,
+            ));
+        }
+        let n = r.word()? as usize;
+        let mut promoted_table_uavs = Vec::with_capacity(n.min(r.0.len() / 16));
+        for _ in 0..n {
+            let b = r.take_array::<16>()?;
+            let w = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+            promoted_table_uavs.push((
+                u8::try_from(w(0)).ok()?,
+                u8::try_from(w(4)).ok()?,
+                w(8),
+                u8::try_from(w(12)).ok()?,
+            ));
+        }
+        let packed_shifts = r.word()? != 0;
+        let raw_uav_shift_base = u8::try_from(r.word()?).ok()?;
+        if !r.0.is_empty() {
+            return None;
+        }
+        (
+            dxil_start,
+            dxil_len,
+            HostShader {
+                stage,
+                dxil: Vec::new(),
+                user_data,
+                samplers,
+                static_samplers,
+                root_cbvs,
+                root_srvs,
+                root_uavs,
+                root_indexed_views,
+                half_views,
+                half_accesses,
+                lds_meetings,
+                constant_reads,
+                slot_views,
+                promoted_cbvs,
+                promoted_srvs,
+                promoted_table_srvs,
+                promoted_bundle,
+                promoted_samplers,
+                promoted_table_uavs,
+                raw_uav_shift_base,
+                packed_shifts,
+            },
+        )
+    };
+    bytes.copy_within(dxil_start..dxil_start + dxil_len, 0);
+    bytes.truncate(dxil_len);
+    shader.dxil = bytes;
+    Some(shader)
+}
+
+/// Validates MAGIC, full BLAKE3 digest, and every metadata section identically
+/// to [`decode`] without allocating any metadata `Vec`s, then compacts the DXIL
+/// payload in place inside `bytes`.
+fn decode_dxil_only(key: &CacheKey, mut bytes: Vec<u8>) -> Option<Vec<u8>> {
     struct Reader<'a>(&'a [u8]);
     impl<'a> Reader<'a> {
         fn take(&mut self, n: usize) -> Option<&'a [u8]> {
@@ -841,155 +1388,109 @@ fn decode(key: &CacheKey, bytes: &[u8]) -> Option<HostShader> {
         fn word(&mut self) -> Option<u32> {
             Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
         }
-        fn list(&mut self) -> Option<Vec<u8>> {
+        fn skip_list(&mut self) -> Option<()> {
             let n = self.word()? as usize;
-            Some(self.take(n)?.to_vec())
+            let _ = self.take(n)?;
+            Some(())
         }
     }
-    let (body, digest) = bytes.split_last_chunk::<{ blake3::OUT_LEN }>()?;
-    let payload = body.strip_prefix(MAGIC)?;
-    if entry_digest(key, body).as_bytes() != digest {
-        return None;
-    }
-    let mut r = Reader(payload);
-    let stage = *STAGES.get(r.word()? as usize)?;
-    let dxil = r.list()?;
-    let n = r.word()? as usize;
-    let mut user_data = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        user_data.push(UserData {
-            index: r.word()?,
-            slot: u8::try_from(r.word()?).ok()?,
-            root: root_type(r.word()?),
-            dword: r.word()?,
-        });
-    }
-    let n = r.word()? as usize;
-    let mut samplers = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        samplers.push([r.word()?, r.word()?, r.word()?, r.word()?]);
-    }
-    let n = r.word()? as usize;
-    let mut static_samplers = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        static_samplers.push(StaticSampler {
-            filter: r.word()?,
-            address: [r.word()?, r.word()?, r.word()?],
-            mip_lod_bias: f32::from_bits(r.word()?),
-            max_anisotropy: r.word()?,
-            comparison: r.word()?,
-            border: r.word()?,
-            min_lod: f32::from_bits(r.word()?),
-            max_lod: f32::from_bits(r.word()?),
-        });
-    }
-    let root_cbvs = r.list()?;
-    let root_srvs = r.list()?;
-    let root_uavs = r.list()?;
-    let n = r.word()? as usize;
-    let mut root_indexed_views = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        root_indexed_views.push(RootIndexedView {
-            table_slot: u8::try_from(r.word()?).ok()?,
-            constant_slot: u8::try_from(r.word()?).ok()?,
-            constant_dword: r.word()?,
-            byte_offset: r.word()?,
-            shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
-        });
-    }
-    let n = r.word()? as usize;
-    let mut half_views = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        half_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
-    }
-    let half_accesses = r.word()?;
-    let lds_meetings = [r.word()?, r.word()?];
-    let n = r.word()? as usize;
-    let mut constant_reads = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        constant_reads.push((u8::try_from(r.word()?).ok()?, r.word()?, r.word()?, r.word()?));
-    }
-    let n = r.word()? as usize;
-    let mut slot_views = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
-    }
-    let n = r.word()? as usize;
-    let mut promoted_cbvs = Vec::with_capacity(n.min(64));
-    for _ in 0..n {
-        promoted_cbvs.push((
-            u8::try_from(r.word()?).ok()?,
-            u8::try_from(r.word()?).ok()?,
-            r.word()?,
-        ));
-    }
-    let n = r.word()? as usize;
-    let mut promoted_srvs = Vec::with_capacity(n.min(64));
-    for _ in 0..n {
-        promoted_srvs.push((
-            u8::try_from(r.word()?).ok()?,
-            u8::try_from(r.word()?).ok()?,
-            r.word()?,
-            r.word()?,
-        ));
-    }
-    let n = r.word()? as usize;
-    let mut promoted_table_srvs = Vec::with_capacity(n.min(64));
-    for _ in 0..n {
-        promoted_table_srvs.push((
-            u8::try_from(r.word()?).ok()?,
-            u8::try_from(r.word()?).ok()?,
-            r.word()?,
-            u8::try_from(r.word()?).ok()?,
-        ));
-    }
-    let promoted_bundle = u8::try_from(r.word()?).ok()?;
-    let n = r.word()? as usize;
-    let mut promoted_samplers = Vec::with_capacity(n.min(64));
-    for _ in 0..n {
-        promoted_samplers.push((
-            u8::try_from(r.word()?).ok()?,
-            u8::try_from(r.word()?).ok()?,
-            r.word()?,
-            u8::try_from(r.word()?).ok()?,
-        ));
-    }
-    let n = r.word()? as usize;
-    let mut promoted_table_uavs = Vec::with_capacity(n.min(64));
-    for _ in 0..n {
-        promoted_table_uavs.push((
-            u8::try_from(r.word()?).ok()?,
-            u8::try_from(r.word()?).ok()?,
-            r.word()?,
-            u8::try_from(r.word()?).ok()?,
-        ));
-    }
-    let packed_shifts = r.word()? != 0;
-    let raw_uav_shift_base = u8::try_from(r.word()?).ok()?;
-    r.0.is_empty().then_some(HostShader {
-        stage,
-        dxil,
-        user_data,
-        samplers,
-        static_samplers,
-        root_cbvs,
-        root_srvs,
-        root_uavs,
-        root_indexed_views,
-        half_views,
-        half_accesses,
-        lds_meetings,
-        constant_reads,
-        slot_views,
-        promoted_cbvs,
-        promoted_srvs,
-        promoted_table_srvs,
-        promoted_bundle,
-        promoted_samplers,
-        promoted_table_uavs,
-        raw_uav_shift_base,
-        packed_shifts,
-    })
+    let (dxil_start, dxil_len) = {
+        let (body, digest) = bytes.split_last_chunk::<{ blake3::OUT_LEN }>()?;
+        let payload = body.strip_prefix(MAGIC)?;
+        if entry_digest(key, body).as_bytes() != digest {
+            return None;
+        }
+        let mut r = Reader(payload);
+        let _stage = *STAGES.get(r.word()? as usize)?;
+        let dxil_len = r.word()? as usize;
+        let dxil_start = MAGIC.len() + 8;
+        let _ = r.take(dxil_len)?;
+        // user_data: (index, u8 slot, root_code, dword)
+        for _ in 0..r.word()? {
+            let _ = r.word()?;
+            let _ = u8::try_from(r.word()?).ok()?;
+            let _ = r.word()?;
+            let _ = r.word()?;
+        }
+        // samplers: 4 words each
+        let n = r.word()? as usize;
+        let _ = r.take(n.checked_mul(16)?)?;
+        // static_samplers: 10 words each
+        let n = r.word()? as usize;
+        let _ = r.take(n.checked_mul(40)?)?;
+        // root_cbvs, root_srvs, root_uavs
+        r.skip_list()?;
+        r.skip_list()?;
+        r.skip_list()?;
+        // root_indexed_views
+        for _ in 0..r.word()? {
+            let _ = u8::try_from(r.word()?).ok()?;
+            let _ = u8::try_from(r.word()?).ok()?;
+            let _ = r.word()?;
+            let _ = r.word()?;
+            let _ = u8::try_from(r.word()?).ok().filter(|&s| s < 32)?;
+        }
+        // half_views
+        for _ in 0..r.word()? {
+            let _ = u8::try_from(r.word()?).ok()?;
+            let _ = r.word()?;
+        }
+        // half_accesses + lds_meetings[2]
+        let _ = r.take(12)?;
+        // constant_reads
+        for _ in 0..r.word()? {
+            let _ = u8::try_from(r.word()?).ok()?;
+            let _ = r.take(12)?;
+        }
+        // slot_views
+        for _ in 0..r.word()? {
+            let _ = u8::try_from(r.word()?).ok()?;
+            let _ = r.word()?;
+        }
+        // promoted_cbvs
+        for _ in 0..r.word()? {
+            let _ = u8::try_from(r.word()?).ok()?;
+            let _ = u8::try_from(r.word()?).ok()?;
+            let _ = r.word()?;
+        }
+        // promoted_srvs
+        for _ in 0..r.word()? {
+            let _ = u8::try_from(r.word()?).ok()?;
+            let _ = u8::try_from(r.word()?).ok()?;
+            let _ = r.take(8)?;
+        }
+        // promoted_table_srvs
+        for _ in 0..r.word()? {
+            let _ = u8::try_from(r.word()?).ok()?;
+            let _ = u8::try_from(r.word()?).ok()?;
+            let _ = r.word()?;
+            let _ = u8::try_from(r.word()?).ok()?;
+        }
+        let _ = u8::try_from(r.word()?).ok()?; // promoted_bundle
+        // promoted_samplers
+        for _ in 0..r.word()? {
+            let _ = u8::try_from(r.word()?).ok()?;
+            let _ = u8::try_from(r.word()?).ok()?;
+            let _ = r.word()?;
+            let _ = u8::try_from(r.word()?).ok()?;
+        }
+        // promoted_table_uavs
+        for _ in 0..r.word()? {
+            let _ = u8::try_from(r.word()?).ok()?;
+            let _ = u8::try_from(r.word()?).ok()?;
+            let _ = r.word()?;
+            let _ = u8::try_from(r.word()?).ok()?;
+        }
+        let _ = r.word()?; // packed_shifts
+        let _ = u8::try_from(r.word()?).ok()?; // raw_uav_shift_base
+        if !r.0.is_empty() {
+            return None;
+        }
+        (dxil_start, dxil_len)
+    };
+    bytes.copy_within(dxil_start..dxil_start + dxil_len, 0);
+    bytes.truncate(dxil_len);
+    Some(bytes)
 }
 
 #[cfg(test)]

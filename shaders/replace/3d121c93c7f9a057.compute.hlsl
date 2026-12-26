@@ -124,9 +124,6 @@ struct SPIRV_Cross_Input
     uint gl_LocalInvocationIndex : SV_GroupIndex;
 };
 
-groupshared uint _65[512];
-static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _736;
-static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _2265;
 
 uint spvTextureSize(Texture1D<float4> Tex, uint Level, out uint Param)
 {
@@ -451,14 +448,15 @@ void comp_main()
                         }
                         else
                         {
-                            _65[(countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u] = 4294967295u;
                             float _733 = asfloat(_524);
                             bool _767 = ((((((0.0f <= _733) && (!(isnan(_438) || isnan(_438)))) && (!(isnan(_433) || isnan(_433)))) && (!(isnan(_444) || isnan(_444)))) && (!(isnan(_662) || isnan(_662)))) && (!(isnan(_657) || isnan(_657)))) && (!(isnan(_601) || isnan(_601)));
+                            RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _736;
                             if (_767)
                             {
                                 RayDesc _4ident = {float3(_438, _433, _444), 0.0f, float3(_662, _657, _601), _733};
                                 // Site 1 (console entry 0x520): structure view 0, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0x48; its candidate body runs in the Proceed() loop.
                                 _736.TraceRayInline(_48, force_opaque(2u), 72u, _4ident);
+                                _736.Proceed();
                             }
                             uint _773;
                             uint _775;
@@ -488,243 +486,6 @@ void comp_main()
                             uint site1_count = 0u;
                             uint site1_cap = 0u;
                             uint _789 = 0u;
-                            for (;;)
-                            {
-                                bool _792;
-                                if (_767)
-                                {
-                                    bool _791 = _736.Proceed();
-                                    _792 = _791;
-                                }
-                                else
-                                {
-                                    _792 = false;
-                                }
-                                if (!(0u != uint(_792)))
-                                {
-                                    break;
-                                }
-                                // The title's stop (console 0x6dc-0x6e4): the count past 0xfffe ends the walk with the
-                                // cap flag all ones.
-                                site1_count = site1_count + 1u;
-                                if (site1_count > 65534u)
-                                {
-                                    _736.Abort();
-                                    site1_cap = 4294967295u;
-                                    break;
-                                }
-                                float _929 = _736.CandidateTriangleRayT();
-                                bool _930 = _736.CandidateTriangleFrontFace();
-                                uint _931 = asuint(_929);
-                                uint _933 = _736.CandidateInstanceID();
-                                uint _934 = _736.CandidateInstanceContributionToHitGroupIndex();
-                                uint _935 = _736.CandidateGeometryIndex();
-                                uint _937 = _736.CandidatePrimitiveIndex();
-                                uint _940 = ((_935 << 8u) >> 8u) + (16777215u & _934);
-                                uint _941 = _940 * 116u;
-                                uint _947 = asuint(asfloat(table_lists.Load<uint>((_427 >> 2u) * 4 + 0)));
-                                uint _955 = asuint(asfloat(view_shifts.Load<uint>((min((min(_947, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-                                uint _956 = _941 + _955;
-                                uint _959 = min(_947, 999999u);
-                                uint _966 = asuint(asfloat(heap_ByteAddressBuffer(_959).Load<uint>((min(((_956 < _955) ? _941 : _956), 2147483584u) >> 2u) * 4 + 0)));
-                                bool _969 = 0u == (4096u & _966);
-                                uint _1081;
-                                if (_969)
-                                {
-                                    uint _970 = 2048u & _966;
-                                    bool _972 = 0u == _970;
-                                    uint _1061;
-                                    uint _1062;
-                                    uint _1063;
-                                    uint _1064;
-                                    uint _1065;
-                                    uint _1066;
-                                    if (_972)
-                                    {
-                                        uint _973 = 245760u & _966;
-                                        bool _975 = 0u == _973;
-                                        uint _1035;
-                                        uint _1036;
-                                        uint _1037;
-                                        uint _1038;
-                                        uint _1039;
-                                        uint _1040;
-                                        if (_975)
-                                        {
-                                            uint _976 = _941 + 4u;
-                                            uint _981 = asuint(asfloat(table_lists.Load<uint>((_427 >> 2u) * 4 + 0)));
-                                            uint _989 = asuint(asfloat(view_shifts.Load<uint>((min((min(_981, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-                                            uint _990 = _976 + _989;
-                                            uint _993 = min(_981, 999999u);
-                                            bool _1004 = 254u == (_930 ? 254u : 255u);
-                                            bool _1007 = 1u == (1u & (_966 >> 9u));
-                                            bool _1008 = 1u == (1u & (_966 >> 8u));
-                                            uint _1014 = (_1004 || (_1008 || (0u != ((asuint(asfloat(heap_ByteAddressBuffer(_993).Load<uint>((min(((_990 < _989) ? _976 : _990), 2147483584u) >> 2u) * 4 + 0))) & 4u) | (512u & _966))))) ? 1176256512u : _931;
-                                            uint _1020 = _775 | _1014;
-                                            uint _1029;
-                                            uint _1030;
-                                            if (_1007 ? (!(_929 < asfloat(_773))) : true)
-                                            {
-                                                _1029 = _787;
-                                                _1030 = _773;
-                                            }
-                                            else
-                                            {
-                                                _1029 = 1023u & _933;
-                                                _1030 = _931;
-                                            }
-                                            _1035 = asuint(((_1020 & 2147483647u) == 0u) ? asfloat(_1020) : min(asfloat(_775), asfloat(_1014)));
-                                            _1036 = _1029;
-                                            _1037 = _785;
-                                            _1038 = _783;
-                                            _1039 = (_1004 ? (!_1007) : (_1007 ? false : _1008)) ? 4294967295u : 0u;
-                                            _1040 = _1030;
-                                        }
-                                        else
-                                        {
-                                            _1035 = _966;
-                                            _1036 = _940;
-                                            _1037 = _973;
-                                            _1038 = 0u;
-                                            _1039 = 0u;
-                                            _1040 = _789;
-                                        }
-                                        uint _2748;
-                                        uint _2749;
-                                        uint _2750;
-                                        uint _2751;
-                                        uint _2752;
-                                        uint _2753;
-                                        if (_975)
-                                        {
-                                            _2748 = _1035;
-                                            _2749 = _1036;
-                                            _2750 = _1037;
-                                            _2751 = _1038;
-                                            _2752 = _1039;
-                                            _2753 = _1040;
-                                        }
-                                        else
-                                        {
-                                            uint _1053;
-                                            uint _1054;
-                                            if ((_929 < asfloat(_783)) ? (!(0u == (131072u & _1035))) : true)
-                                            {
-                                                _1053 = _785;
-                                                _1054 = _783;
-                                            }
-                                            else
-                                            {
-                                                _1053 = (_1036 | (_937 << 15u)) | 16384u;
-                                                _1054 = _931;
-                                            }
-                                            _2748 = _775;
-                                            _2749 = _787;
-                                            _2750 = _1053;
-                                            _2751 = _1054;
-                                            _2752 = 0u;
-                                            _2753 = _773;
-                                        }
-                                        _1061 = _2748;
-                                        _1062 = _2749;
-                                        _1063 = _2750;
-                                        _1064 = _2751;
-                                        _1065 = _2752;
-                                        _1066 = _2753;
-                                    }
-                                    else
-                                    {
-                                        _1061 = _966;
-                                        _1062 = _940;
-                                        _1063 = _970;
-                                        _1064 = 0u;
-                                        _1065 = 0u;
-                                        _1066 = _789;
-                                    }
-                                    uint _2739;
-                                    uint _2740;
-                                    uint _2741;
-                                    uint _2742;
-                                    uint _2743;
-                                    uint _2744;
-                                    uint _2745;
-                                    uint _2746;
-                                    uint _2747;
-                                    if (_972)
-                                    {
-                                        _2739 = _1066;
-                                        _2740 = _1061;
-                                        _2741 = _777;
-                                        _2742 = _779;
-                                        _2743 = _1064;
-                                        _2744 = _1063;
-                                        _2745 = _1062;
-                                        _2746 = _1065;
-                                        _2747 = _1066;
-                                    }
-                                    else
-                                    {
-                                        uint _1071;
-                                        uint _1072;
-                                        if (_929 < asfloat(_777))
-                                        {
-                                            _1071 = _931;
-                                            _1072 = 1u + (1023u & _933);
-                                        }
-                                        else
-                                        {
-                                            _1071 = _777;
-                                            _1072 = _779;
-                                        }
-                                        _2739 = _773;
-                                        _2740 = _775;
-                                        _2741 = _1071;
-                                        _2742 = _1072;
-                                        _2743 = _783;
-                                        _2744 = _785;
-                                        _2745 = _787;
-                                        _2746 = 0u;
-                                        _2747 = _773;
-                                    }
-                                    _774 = _2739;
-                                    _776 = _2740;
-                                    _778 = _2741;
-                                    _780 = _2742;
-                                    _784 = _2743;
-                                    _786 = _2744;
-                                    _788 = _2745;
-                                    _1081 = _2746;
-                                    _790 = _2747;
-                                }
-                                else
-                                {
-                                    _774 = _773;
-                                    _776 = _775;
-                                    _778 = _777;
-                                    _780 = _779;
-                                    _784 = _783;
-                                    _786 = _785;
-                                    _788 = _787;
-                                    _1081 = 0u;
-                                    _790 = _789;
-                                }
-                                bool _1082 = !_969;
-                                uint _1085 = _781 | _931;
-                                _782 = _1082 ? asuint(((_1085 & 2147483647u) == 0u) ? asfloat(_1085) : min(asfloat(_781), _929)) : _781;
-                                if ((_1082 ? 0u : _1081) == 4294967295u)
-                                {
-                                    _736.CommitNonOpaqueTriangleHit();
-                                }
-                                _773 = _774;
-                                _775 = _776;
-                                _777 = _778;
-                                _779 = _780;
-                                _781 = _782;
-                                _783 = _784;
-                                _785 = _786;
-                                _787 = _788;
-                                _789 = _790;
-                            }
                             uint _2679;
                             uint _2683;
                             uint _2687;
@@ -1405,14 +1166,15 @@ void comp_main()
                     }
                     else
                     {
-                        _65[(countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u] = 4294967295u;
                         float _2264 = asfloat(_524);
                         bool _2281 = (((0.0f <= _2264) && (!(isnan(_438) || isnan(_438)))) && (!(isnan(_433) || isnan(_433)))) && (!(isnan(_444) || isnan(_444)));
+                        RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _2265;
                         if (_2281)
                         {
                             RayDesc _5ident = {float3(_438, _433, _444), 0.0f, float3(0.0f, 0.0f, 1.0f), _2264};
                             // Site 2 (console entry 0x2058): structure view 0, flags RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0x58; its candidate body runs in the Proceed() loop.
                             _2265.TraceRayInline(_48, force_opaque(16u), 88u, _5ident);
+                            _2265.Proceed();
                         }
                         uint _2287;
                         uint _2289;
@@ -1421,123 +1183,6 @@ void comp_main()
                         uint _2288;
                         uint _2290;
                         uint site2_count = 0u;
-                        for (;;)
-                        {
-                            bool _2292;
-                            if (_2281)
-                            {
-                                bool _2291 = _2265.Proceed();
-                                _2292 = _2291;
-                            }
-                            else
-                            {
-                                _2292 = false;
-                            }
-                            if (!(0u != uint(_2292)))
-                            {
-                                break;
-                            }
-                            // The title's stop (console 0x2214 counts, 0x221c compares): the count reaching 0xffffffff
-                            // ends the walk; nothing after it reads the count.
-                            site2_count = site2_count + 1u;
-                            if (site2_count == 4294967295u)
-                            {
-                                _2265.Abort();
-                                break;
-                            }
-                            float _2306 = _2265.CandidateTriangleRayT();
-                            uint _2308 = _2265.CandidateInstanceID();
-                            uint _2309 = _2265.CandidateInstanceContributionToHitGroupIndex();
-                            uint _2310 = _2265.CandidateGeometryIndex();
-                            uint _2315 = (((_2310 << 8u) >> 8u) + (16777215u & _2309)) * 116u;
-                            uint _2320 = asuint(asfloat(table_lists.Load<uint>((_427 >> 2u) * 4 + 0)));
-                            uint _2328 = asuint(asfloat(view_shifts.Load<uint>((min((min(_2320, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-                            uint _2329 = _2315 + _2328;
-                            uint _2332 = min(_2320, 999999u);
-                            uint _2339 = asuint(asfloat(heap_ByteAddressBuffer(_2332).Load<uint>((min(((_2329 < _2328) ? _2315 : _2329), 2147483584u) >> 2u) * 4 + 0)));
-                            uint _2340 = 4096u & _2339;
-                            uint _2368;
-                            if (0u == _2340)
-                            {
-                                uint _2342 = 2048u & _2339;
-                                bool _2343 = 0u == _2342;
-                                uint _2363;
-                                uint _2364;
-                                uint _2365;
-                                if (_2343)
-                                {
-                                    uint _2344 = 245760u & _2339;
-                                    bool _2345 = 0u == _2344;
-                                    uint _2357;
-                                    uint _2358;
-                                    uint _2359;
-                                    if (_2345)
-                                    {
-                                        bool _2351 = !(1u == (1u & (_2339 >> 9u)));
-                                        uint _2354;
-                                        uint _2355;
-                                        if ((_2306 < asfloat(_2287)) ? _2351 : true)
-                                        {
-                                            _2354 = _2287;
-                                            _2355 = _2289;
-                                        }
-                                        else
-                                        {
-                                            _2354 = asuint(_2306);
-                                            _2355 = 1023u & _2308;
-                                        }
-                                        _2357 = _2354;
-                                        _2358 = _2351 ? 4294967295u : 0u;
-                                        _2359 = _2355;
-                                    }
-                                    else
-                                    {
-                                        _2357 = _2339;
-                                        _2358 = _2344;
-                                        _2359 = _2340;
-                                    }
-                                    uint _2664;
-                                    uint _2665;
-                                    uint _2666;
-                                    if (_2345)
-                                    {
-                                        _2664 = _2357;
-                                        _2665 = _2359;
-                                        _2666 = _2358;
-                                    }
-                                    else
-                                    {
-                                        _2664 = _2287;
-                                        _2665 = _2289;
-                                        _2666 = 0u;
-                                    }
-                                    _2363 = _2664;
-                                    _2364 = _2665;
-                                    _2365 = _2666;
-                                }
-                                else
-                                {
-                                    _2363 = _2287;
-                                    _2364 = _2289;
-                                    _2365 = _2342;
-                                }
-                                _2288 = _2363;
-                                _2290 = _2364;
-                                _2368 = (!_2343) ? 0u : _2365;
-                            }
-                            else
-                            {
-                                _2288 = _2287;
-                                _2290 = _2289;
-                                _2368 = 0u;
-                            }
-                            if (_2368 == 4294967295u)
-                            {
-                                _2265.CommitNonOpaqueTriangleHit();
-                            }
-                            _2287 = _2288;
-                            _2289 = _2290;
-                        }
                         uint _2662;
                         bool _2774;
                         {

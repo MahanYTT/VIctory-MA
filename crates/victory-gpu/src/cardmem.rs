@@ -174,42 +174,176 @@ struct Look {
     at: Option<Instant>,
     figures: Option<Figures>,
     heaps: u64,
+    tex_room: u64,
     slabs: u64,
     placed: u64,
     look_gen: u64,
+    look_refresh_gen: u64,
+    refresh_gen: u64,
+    refresh_placed: u64,
     over_since: Option<u64>,
 }
 
 static LOOK: Mutex<Look> = Mutex::new(Look {
-    frame: 0, at: None, figures: None, heaps: 0, slabs: 0, placed: 0, look_gen: 0, over_since: None,
+    frame: 0,
+    at: None,
+    figures: None,
+    heaps: 0,
+    tex_room: 0,
+    slabs: 0,
+    placed: 0,
+    look_gen: 0,
+    look_refresh_gen: 0,
+    refresh_gen: 0,
+    refresh_placed: 0,
+    over_since: None,
 });
+
+#[repr(align(64))]
+struct AlignedBool(std::sync::atomic::AtomicBool);
+
+static REFRESHING: AlignedBool = AlignedBool(std::sync::atomic::AtomicBool::new(false));
+
+struct ResetRefreshing;
+impl Drop for ResetRefreshing {
+    fn drop(&mut self) {
+        REFRESHING.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Cache-line-isolated lock-free seqlock snapshot of `LOOK.figures` and cache
+/// freshness metadata so streaming queries (`figures()`, `kept_growth_room()`,
+/// `share_pool()`, `tight_budget()`) never take `LOOK.lock()` or false-share
+/// with `REFRESHING` or `COUNT`.
+#[repr(align(64))]
+struct FiguresSnap {
+    cached_frame: AtomicU64,
+    cached_ms: AtomicU64,
+    seq: AtomicU64,
+    present: std::sync::atomic::AtomicBool,
+    budget: AtomicU64,
+    system: AtomicU64,
+    used: AtomicU64,
+}
+
+static FIGURES_SNAP: FiguresSnap = FiguresSnap {
+    cached_frame: AtomicU64::new(u64::MAX),
+    cached_ms: AtomicU64::new(0),
+    seq: AtomicU64::new(0),
+    present: std::sync::atomic::AtomicBool::new(false),
+    budget: AtomicU64::new(0),
+    system: AtomicU64::new(0),
+    used: AtomicU64::new(0),
+};
+
+fn publish_figures(figs: Option<Figures>) {
+    use std::sync::atomic::Ordering::Release;
+    let seq = FIGURES_SNAP.seq.load(Relaxed);
+    FIGURES_SNAP.seq.store(seq.wrapping_add(1), Relaxed);
+    std::sync::atomic::fence(Release);
+    match figs {
+        Some(f) => {
+            FIGURES_SNAP.budget.store(f.budget, Relaxed);
+            FIGURES_SNAP.system.store(f.system, Relaxed);
+            FIGURES_SNAP.used.store(f.used, Relaxed);
+            FIGURES_SNAP.present.store(true, Relaxed);
+        }
+        None => {
+            FIGURES_SNAP.present.store(false, Relaxed);
+        }
+    }
+    FIGURES_SNAP.seq.store(seq.wrapping_add(2), Release);
+}
+
+fn read_figures_lockfree() -> Option<Figures> {
+    use std::sync::atomic::Ordering::Acquire;
+    loop {
+        let s1 = FIGURES_SNAP.seq.load(Acquire);
+        if s1 & 1 != 0 {
+            std::hint::spin_loop();
+            continue;
+        }
+        let present = FIGURES_SNAP.present.load(Relaxed);
+        let budget = FIGURES_SNAP.budget.load(Relaxed);
+        let system = FIGURES_SNAP.system.load(Relaxed);
+        let used = FIGURES_SNAP.used.load(Relaxed);
+        std::sync::atomic::fence(Acquire);
+        if FIGURES_SNAP.seq.load(Acquire) == s1 {
+            return present.then_some(Figures { budget, system, used });
+        }
+    }
+}
+
+/// Refreshes [`LOOK`] outside its mutex (single-flight) so concurrent threads
+/// never pile up behind DXGI `QueryVideoMemoryInfo` or `texheap`/`ownedslab` locks.
+fn ensure_look_fresh() {
+    let frame = crate::frame::current();
+    let now_ms = crate::host::now_ms();
+    if frame != u64::MAX
+        && FIGURES_SNAP.cached_frame.load(std::sync::atomic::Ordering::Acquire) == frame
+        && now_ms.saturating_sub(FIGURES_SNAP.cached_ms.load(Relaxed)) < HELD.as_millis() as u64
+    {
+        return;
+    }
+    if REFRESHING
+        .0
+        .compare_exchange(false, true, std::sync::atomic::Ordering::AcqRel, Relaxed)
+        .is_err()
+    {
+        // On cold start before the very first snapshot is published, wait for
+        // the in-flight refresh so callers never observe a spurious `None`.
+        if FIGURES_SNAP.cached_frame.load(std::sync::atomic::Ordering::Acquire) == u64::MAX {
+            while REFRESHING.0.load(std::sync::atomic::Ordering::Acquire)
+                && FIGURES_SNAP.cached_frame.load(std::sync::atomic::Ordering::Acquire) == u64::MAX
+            {
+                std::thread::yield_now();
+            }
+        }
+        return;
+    }
+    let _reset = ResetRefreshing;
+    {
+        let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        l.refresh_gen = l.refresh_gen.wrapping_add(1);
+        l.refresh_placed = 0;
+    }
+    // Only published slabs may be absorbed by this sample. Reservations
+    // still in CreateHeap remain charged across a frame boundary.
+    let slabs = crate::ownedslab::stats().1;
+    let figs = fresh_figures();
+    let tex = crate::texheap::bytes();
+    let (heaps, tex_room) = tex.map_or((0, 0), |[h, t]| {
+        (h, h.saturating_sub(t).saturating_sub(crate::texheap::block()))
+    });
+    let at = Instant::now();
+    let recorded_ms = crate::host::now_ms();
+    let over_target = {
+        let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        l.slabs = slabs;
+        l.record(frame, figs);
+        l.heaps = heaps;
+        l.tex_room = tex_room;
+        l.placed = l.refresh_placed;
+        l.look_refresh_gen = l.refresh_gen;
+        l.look_gen = l.look_gen.wrapping_add(1);
+        l.at = Some(at);
+        publish_figures(l.figures);
+        FIGURES_SNAP.cached_ms.store(recorded_ms, Relaxed);
+        FIGURES_SNAP.cached_frame.store(frame, std::sync::atomic::Ordering::Release);
+        pressure_figures(l.figures).is_some_and(|f| f.used > f.target())
+    };
+    add(LOOKS, 1);
+    if over_target {
+        add(LOOKS_OVER, 1);
+    }
+}
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them, plus copies admitted since. Ask the system on the
 /// first call of a frame and after [`HELD`] where none begins.
 fn look() -> Look {
-    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    refresh_look(&mut l);
-    *l
-}
-
-fn refresh_look(l: &mut Look) {
-    let frame = crate::frame::current();
-    if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
-        return;
-    }
-    // Only published slabs may be absorbed by this sample. Reservations
-    // still in CreateHeap remain charged across a frame boundary.
-    l.slabs = crate::ownedslab::stats().1;
-    l.record(frame, fresh_figures());
-    l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
-    l.placed = 0;
-    l.look_gen = l.look_gen.wrapping_add(1);
-    l.at = Some(Instant::now());
-    add(LOOKS, 1);
-    if pressure_figures(l.figures).is_some_and(|f| f.used > f.target()) {
-        add(LOOKS_OVER, 1);
-    }
+    ensure_look_fresh();
+    *LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// A zero budget gives no pressure signal. Keep the raw sample for accounting.
@@ -230,7 +364,8 @@ pub(crate) fn fresh_figures() -> Option<Figures> {
 /// The card's memory as the layer goes by it this frame; `None`: the
 /// system reports no figures.
 pub(crate) fn figures() -> Option<Figures> {
-    look().figures
+    ensure_look_fresh();
+    read_figures_lockfree()
 }
 
 /// The texture detail the player asked for (`victory_game` `settings.rs`
@@ -271,12 +406,8 @@ pub fn texture_drop() -> u32 {
 /// bands only when it looks at a texture again, which may be seldom.
 /// (upstream PR #5691.)
 pub fn band_drop(band: u32) -> u32 {
-    BAND_CALLS.fetch_add(1, Relaxed);
     texture_drop().max(adaptive_drop(PRESSURE_LEVEL.load(Relaxed) as u32, band))
 }
-
-/// Bands chosen since the start, for the pressure's periodic line.
-static BAND_CALLS: AtomicU64 = AtomicU64::new(0);
 
 /// The levels the streaming pressure `level` takes off a texture in `band`:
 /// the farthest bands first, the nearest last, so what is in front of the
@@ -473,7 +604,8 @@ pub(crate) fn pressure_tick(frame: u64) {
     if last == frame || PRESSURE_FRAME.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
     }
-    let card = figures();
+    let snapshot = look();
+    let card = snapshot.figures;
     // Only this function accesses PRESSURE, always by try_lock. Serialize
     // the sample and elastic step so two ticks cannot consume the same event.
     let Ok(mut g) = PRESSURE.try_lock() else { return };
@@ -483,7 +615,7 @@ pub(crate) fn pressure_tick(frame: u64) {
     let refused = delta.budget.saturating_add(delta.space);
     // Without a usable budget, keep the pool size and count real refusals.
     let next_budget = pressure_figures(card)
-        .and_then(|f| crate::pager::elastic_tick(f.used, texture_heap_room(), f.target(), delta.budget));
+        .and_then(|f| crate::pager::elastic_tick(f.used, snapshot.tex_room, f.target(), delta.budget));
     let card_floor = card.as_ref().map_or(0, Figures::pressure_floor);
     let shortage = shortage(refused, delta.space, budget, next_budget);
     if let Some(level) = p.step(Sample { refused: shortage, card_floor }) {
@@ -507,16 +639,6 @@ pub(crate) fn pressure_tick(frame: u64) {
     }
 }
 
-/// Free space in the texture heaps the pool's next textures are placed in,
-/// less one heap (the allocator keeps one empty): room under the card's
-/// target for the elastic budget (`crate::pager`).
-/// (upstream PR #5691.)
-fn texture_heap_room() -> u64 {
-    crate::texheap::bytes().map_or(0, |[heaps, taken]| {
-        heaps.saturating_sub(taken).saturating_sub(crate::texheap::block())
-    })
-}
-
 /// Frames between two [`summary`] lines (about half a minute at 30).
 const SUMMARY_FRAMES: u64 = 900;
 
@@ -528,73 +650,162 @@ const HYSTERESIS_BURST_FADE: u64 = 512;
 
 /// Burst-dip hysteresis tracker (`VICTORY_VRAM_HYSTERESIS`, default ON).
 ///
-/// Tracks a sliding window of `open = free + kept` VRAM bytes so a brief WDDM
-/// allocation spike raises a decaying `burst` cushion rather than letting the
-/// kept-texture cache immediately expand into a fresh dip and trigger an
-/// eviction/reload spiral on 8–12 GiB cards.
-#[derive(Default)]
+/// Tracks a sliding window of `open = free + kept` VRAM bytes in a fixed
+/// inline ring buffer so a brief WDDM allocation spike raises a decaying
+/// `burst` cushion rather than letting the kept-texture cache immediately
+/// expand into a fresh dip and trigger an eviction/reload spiral on 8–12 GiB cards.
 pub(crate) struct VramLoad {
-    open: std::collections::VecDeque<u64>,
+    buf: [u64; HYSTERESIS_WINDOW],
+    head: usize,
+    len: usize,
     burst: u64,
 }
 
-impl VramLoad {
-    /// Observes one frame's VRAM state and returns the safe kept-cache growth
-    /// headroom (`growth_room`) after subtracting the burst-padded reserve.
-    pub(crate) fn observe(&mut self, free: u64, headroom: u64, kept: u64) -> u64 {
-        let open = free.saturating_add(kept);
-        if self.open.len() == HYSTERESIS_WINDOW {
-            self.open.pop_front();
-        }
-        self.open.push_back(open);
-        self.burst = self
-            .burst
-            .saturating_sub(self.burst / HYSTERESIS_BURST_FADE)
-            .max(self.deepest_dip());
-        let reserve = headroom
-            .saturating_add(self.burst)
-            .clamp(headroom, headroom.saturating_mul(3).max(headroom.saturating_add(HYSTERESIS_STEP)));
-        let seen = if free < headroom {
-            open
-        } else {
-            self.open
-                .iter()
-                .rev()
-                .take(HYSTERESIS_SETTLE)
-                .copied()
-                .max()
-                .unwrap_or(open)
-        };
-        let least = self.open.iter().copied().min().unwrap_or(open);
-        let keep_free = reserve.saturating_add(open.saturating_sub(least));
-        seen.saturating_sub(kept).saturating_sub(keep_free)
-    }
-
-    fn deepest_dip(&self) -> u64 {
-        let n = self.open.len();
-        if n < 3 {
-            return 0;
-        }
-        let mut after = [0u64; HYSTERESIS_WINDOW];
-        let mut most = 0u64;
-        for (i, &v) in self.open.iter().enumerate().rev() {
-            most = most.max(v);
-            after[i] = most;
-        }
-        let mut before = 0u64;
-        let mut deepest = 0u64;
-        for (i, &v) in self.open.iter().enumerate() {
-            before = before.max(v);
-            deepest = deepest.max(before.min(after[i]).saturating_sub(v));
-        }
-        deepest
+impl Default for VramLoad {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
-static VRAM_LOAD: Mutex<VramLoad> = Mutex::new(VramLoad {
-    open: std::collections::VecDeque::new(),
-    burst: 0,
+impl VramLoad {
+    const fn new() -> Self {
+        Self { buf: [0u64; HYSTERESIS_WINDOW], head: 0, len: 0, burst: 0 }
+    }
+
+    #[inline]
+    fn at(&self, i: usize) -> u64 {
+        let idx = self.head + i;
+        self.buf[if idx >= HYSTERESIS_WINDOW { idx - HYSTERESIS_WINDOW } else { idx }]
+    }
+
+    /// Observes one frame's VRAM state and returns `(growth_room, max_settle, min_all)`.
+    fn observe_with_extrema(&mut self, free: u64, headroom: u64, kept: u64) -> (u64, u64, u64) {
+        let open = free.saturating_add(kept);
+        if self.len == HYSTERESIS_WINDOW {
+            self.buf[self.head] = open;
+            self.head = if self.head + 1 == HYSTERESIS_WINDOW { 0 } else { self.head + 1 };
+        } else {
+            let idx = self.head + self.len;
+            self.buf[if idx >= HYSTERESIS_WINDOW { idx - HYSTERESIS_WINDOW } else { idx }] = open;
+            self.len += 1;
+        }
+        let (deepest, max_settle, min_all) = self.scan_window();
+        self.burst = self
+            .burst
+            .saturating_sub(self.burst / HYSTERESIS_BURST_FADE)
+            .max(deepest);
+        let reserve = headroom
+            .saturating_add(self.burst)
+            .clamp(headroom, headroom.saturating_mul(3).max(headroom.saturating_add(HYSTERESIS_STEP)));
+        let seen = if free < headroom { open } else { max_settle };
+        let keep_free = reserve.saturating_add(open.saturating_sub(min_all));
+        (seen.saturating_sub(kept).saturating_sub(keep_free), max_settle, min_all)
+    }
+
+    /// Observes one frame's VRAM state and returns the safe kept-cache growth
+    /// headroom (`growth_room`) after subtracting the burst-padded reserve.
+    #[cfg(test)]
+    pub(crate) fn observe(&mut self, free: u64, headroom: u64, kept: u64) -> u64 {
+        self.observe_with_extrema(free, headroom, kept).0
+    }
+
+    fn scan_window(&self) -> (u64, u64, u64) {
+        let n = self.len;
+        if n == 0 {
+            return (0, 0, 0);
+        }
+        let settle_start = n.saturating_sub(HYSTERESIS_SETTLE);
+        let mut after = [0u64; HYSTERESIS_WINDOW];
+        let mut most = 0u64;
+        let mut max_settle = 0u64;
+        let mut min_all = u64::MAX;
+        for i in (0..n).rev() {
+            let v = self.at(i);
+            most = most.max(v);
+            after[i] = most;
+            if i >= settle_start {
+                max_settle = max_settle.max(v);
+            }
+            min_all = min_all.min(v);
+        }
+        let mut deepest = 0u64;
+        if n >= 3 {
+            let mut before = 0u64;
+            for i in 0..n {
+                let v = self.at(i);
+                before = before.max(v);
+                deepest = deepest.max(before.min(after[i]).saturating_sub(v));
+            }
+        }
+        (deepest, max_settle, min_all)
+    }
+}
+
+struct TrackedVramLoad {
+    load: VramLoad,
+    last_frame: u64,
+    cached_max_settle: u64,
+    cached_min_all: u64,
+}
+
+static VRAM_LOAD: Mutex<TrackedVramLoad> = Mutex::new(TrackedVramLoad {
+    load: VramLoad::new(),
+    last_frame: u64::MAX,
+    cached_max_settle: 0,
+    cached_min_all: u64::MAX,
 });
+
+/// Lock-free seqlock cache of the current frame's VRAM hysteresis extrema so
+/// repeated same-frame streaming queries skip `VRAM_LOAD.lock()`.
+#[repr(align(64))]
+struct VramCache {
+    seq: AtomicU64,
+    frame: AtomicU64,
+    burst: AtomicU64,
+    max_settle: AtomicU64,
+    min_all: AtomicU64,
+}
+
+impl VramCache {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            frame: AtomicU64::new(u64::MAX),
+            burst: AtomicU64::new(0),
+            max_settle: AtomicU64::new(0),
+            min_all: AtomicU64::new(u64::MAX),
+        }
+    }
+
+    fn publish(&self, frame: u64, burst: u64, max_settle: u64, min_all: u64) {
+        use std::sync::atomic::Ordering::Release;
+        let s = self.seq.load(Relaxed);
+        self.seq.store(s.wrapping_add(1), Relaxed);
+        std::sync::atomic::fence(Release);
+        self.frame.store(frame, Relaxed);
+        self.burst.store(burst, Relaxed);
+        self.max_settle.store(max_settle, Relaxed);
+        self.min_all.store(min_all, Relaxed);
+        self.seq.store(s.wrapping_add(2), Release);
+    }
+
+    #[inline]
+    fn read_for(&self, frame: u64) -> Option<(u64, u64, u64)> {
+        use std::sync::atomic::Ordering::Acquire;
+        let s1 = self.seq.load(Acquire);
+        if s1 & 1 != 0 {
+            return None;
+        }
+        let cached_frame = self.frame.load(Relaxed);
+        let burst = self.burst.load(Relaxed);
+        let max_settle = self.max_settle.load(Relaxed);
+        let min_all = self.min_all.load(Relaxed);
+        std::sync::atomic::fence(Acquire);
+        (self.seq.load(Acquire) == s1 && cached_frame == frame).then_some((burst, max_settle, min_all))
+    }
+}
+
+static VRAM_CACHE: VramCache = VramCache::new();
 
 fn vram_hysteresis_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -615,8 +826,37 @@ pub(crate) fn kept_growth_room(kept_bytes: u64) -> Option<u64> {
     let f = figures().filter(|f| f.budget != 0)?;
     let free = f.target().saturating_sub(f.used);
     let headroom = f.reserve();
-    let mut load = VRAM_LOAD.lock().unwrap_or_else(|e| e.into_inner());
-    Some(load.observe(free, headroom, kept_bytes))
+    let frame = crate::frame::current();
+    if frame != u64::MAX
+        && let Some((burst, max_settle, min_all)) = VRAM_CACHE.read_for(frame)
+    {
+        let open = free.saturating_add(kept_bytes);
+        let reserve = headroom
+            .saturating_add(burst)
+            .clamp(headroom, headroom.saturating_mul(3).max(headroom.saturating_add(HYSTERESIS_STEP)));
+        let seen = if free < headroom { open } else { max_settle };
+        let keep_free = reserve.saturating_add(open.saturating_sub(min_all));
+        return Some(seen.saturating_sub(kept_bytes).saturating_sub(keep_free));
+    }
+    let mut tracked = VRAM_LOAD.lock().unwrap_or_else(|e| e.into_inner());
+    if frame != u64::MAX && tracked.last_frame == frame && tracked.load.len > 0 {
+        let open = free.saturating_add(kept_bytes);
+        let reserve = headroom
+            .saturating_add(tracked.load.burst)
+            .clamp(headroom, headroom.saturating_mul(3).max(headroom.saturating_add(HYSTERESIS_STEP)));
+        let seen = if free < headroom { open } else { tracked.cached_max_settle };
+        let least = tracked.cached_min_all;
+        let keep_free = reserve.saturating_add(open.saturating_sub(least));
+        return Some(seen.saturating_sub(kept_bytes).saturating_sub(keep_free));
+    }
+    tracked.last_frame = frame;
+    let (room, max_settle, min_all) = tracked.load.observe_with_extrema(free, headroom, kept_bytes);
+    tracked.cached_max_settle = max_settle;
+    tracked.cached_min_all = min_all;
+    if frame != u64::MAX {
+        VRAM_CACHE.publish(frame, tracked.load.burst, max_settle, min_all);
+    }
+    Some(room)
 }
 
 // Adapted from upstream-lab/Beer-by-upstream 8605958 (GPL-3.0-or-later).
@@ -774,32 +1014,54 @@ fn fits_growth(target: u64, used: u64, placed: u64, grown: u64, slabs: u64, byte
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PlaceReservation {
     look_gen: u64,
+    refresh_gen: u64,
     bytes: u64,
+}
+
+fn current_copy_reserve() -> (bool, Option<u64>) {
+    static RESERVE: std::sync::LazyLock<Option<u64>> = std::sync::LazyLock::new(|| {
+        std::env::var("VICTORY_COPY_ADMIT_RESERVE_MB")
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .map(|mib| mib.saturating_mul(1 << 20))
+    });
+    let reserve = *RESERVE;
+    let upscaler = upscaler_on() || (reserve != Some(0) && crate::xefg::presents());
+    (upscaler, reserve)
 }
 
 /// Reserves `bytes` against the card-memory placement budget and returns a
 /// token to refund via [`release_place`] if placing on card memory fails.
 pub(crate) fn reserve_place(bytes: u64) -> Option<PlaceReservation> {
+    ensure_look_fresh();
+    let (upscaler, reserve) = current_copy_reserve();
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    refresh_look(&mut look);
+    let slab_reserved = crate::ownedslab::reserved();
     let Some(f) = look.figures else {
-        return Some(PlaceReservation { look_gen: look.look_gen, bytes: 0 });
+        return Some(PlaceReservation { look_gen: look.look_gen, refresh_gen: look.refresh_gen, bytes: 0 });
     };
-    if bytes > look.room(f) {
+    if bytes > look.room_with(f, slab_reserved, upscaler, reserve) {
         return None;
     }
     look.placed = look.placed.saturating_add(bytes);
-    Some(PlaceReservation { look_gen: look.look_gen, bytes })
+    look.refresh_placed = look.refresh_placed.saturating_add(bytes);
+    Some(PlaceReservation { look_gen: look.look_gen, refresh_gen: look.refresh_gen, bytes })
 }
 
-/// Refunds an unused placement reservation if its look window is still current.
+/// Refunds an unused placement reservation if its look or in-flight refresh
+/// window is still current, preventing leaked reservations across refreshes.
 pub(crate) fn release_place(res: PlaceReservation) {
     if res.bytes == 0 {
         return;
     }
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if look.look_gen == res.look_gen {
+    if look.look_gen == res.look_gen || look.look_refresh_gen == res.refresh_gen {
         look.placed = look.placed.saturating_sub(res.bytes);
+    }
+    if look.refresh_gen == res.refresh_gen {
+        look.refresh_placed = look.refresh_placed.saturating_sub(res.bytes);
     }
 }
 
@@ -829,15 +1091,15 @@ impl Look {
             && f.used.saturating_sub(pending) > f.target().saturating_sub(128 << 20)
     }
 
-    fn room(&self, f: Figures) -> u64 {
-        static RESERVE: std::sync::LazyLock<Option<u64>> = std::sync::LazyLock::new(|| {
-            std::env::var("VICTORY_COPY_ADMIT_RESERVE_MB").ok()?.trim().parse::<u64>().ok()
-                .map(|mib| mib.saturating_mul(1 << 20))
-        });
-        let upscaler = upscaler_on() || (*RESERVE != Some(0) && crate::xefg::presents());
-        let cap = copy_placement_cap(f.budget, upscaler, *RESERVE);
-        let slabs = crate::ownedslab::reserved().saturating_sub(self.slabs);
+    fn room_with(&self, f: Figures, slab_reserved: u64, upscaler: bool, reserve: Option<u64>) -> u64 {
+        let cap = copy_placement_cap(f.budget, upscaler, reserve);
+        let slabs = slab_reserved.saturating_sub(self.slabs);
         cap.saturating_sub(f.used).saturating_sub(self.placed).saturating_sub(slabs)
+    }
+
+    fn room(&self, f: Figures, slab_reserved: u64) -> u64 {
+        let (upscaler, reserve) = current_copy_reserve();
+        self.room_with(f, slab_reserved, upscaler, reserve)
     }
 }
 
@@ -906,9 +1168,10 @@ pub(crate) fn compaction_threshold_for(f: Figures, upscaler: bool) -> u64 {
 }
 
 fn placement_room() -> u64 {
-    let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    refresh_look(&mut look);
-    look.figures.map_or(0, |f| look.room(f))
+    ensure_look_fresh();
+    let look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let slab_reserved = crate::ownedslab::reserved();
+    look.figures.map_or(0, |f| look.room(f, slab_reserved))
 }
 
 /// Whether the host copies of the title's alias pool share memory as the

@@ -101,15 +101,22 @@ pub enum Source {
 impl Source {
     /// The sources this one picks from (itself unless a phi).
     pub fn leaves(&self) -> Vec<&Source> {
-        match self {
-            Source::Phi { args, .. } | Source::Select { args, .. } | Source::Lanes { args, .. } => {
-                args.iter().flat_map(Source::leaves).collect()
+        let mut out = Vec::new();
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            match node {
+                Source::Phi { args, .. }
+                | Source::Select { args, .. }
+                | Source::Lanes { args, .. } => {
+                    stack.extend(args.iter().rev());
+                }
+                Source::LanePhi { args, .. } => {
+                    stack.extend(args.iter().rev().flatten());
+                }
+                s => out.push(s),
             }
-            Source::LanePhi { args, .. } => {
-                args.iter().flatten().flat_map(Source::leaves).collect()
-            }
-            s => vec![s],
         }
+        out
     }
 }
 
@@ -266,7 +273,7 @@ pub fn track(
                     }
                 }
                 if let Source::Loaded { load, .. } = source
-                    && out.scalar.iter().any(|s| s.0 == load)
+                    && out.scalar.binary_search_by_key(&load, |(site, _)| *site).is_ok()
                     && let Some(v) = t.first_lane_offset(load)
                 {
                     offset.push((v, load));
@@ -433,6 +440,8 @@ struct Tracer<'a> {
     phis: Vec<Option<(usize, usize)>>,
     /// Register per input value.
     inputs: Vec<Option<Reg>>,
+    /// Direct lookup from machine SGPR code `0..128` to its input [`Value`].
+    input_by_sgpr: [Option<Value>; 128],
     origin: Vec<Term>,
     /// See [`Resources::lane_copied`].
     lane_copied: std::cell::RefCell<Vec<Site>>,
@@ -506,8 +515,14 @@ impl<'a> Tracer<'a> {
         let mut defs = vec![None; n];
         let mut phis = vec![None; n];
         let mut inputs = vec![None; n];
+        let mut input_by_sgpr = [None; 128];
         for &(reg, v) in &p.inputs {
             inputs[v.0 as usize] = Some(reg);
+            if let Reg::S(c) = reg
+                && usize::from(c) < input_by_sgpr.len()
+            {
+                input_by_sgpr[usize::from(c)] = Some(v);
+            }
         }
         for (b, block) in p.blocks.iter().enumerate() {
             for (i, phi) in block.phis.iter().enumerate() {
@@ -519,12 +534,10 @@ impl<'a> Tracer<'a> {
                 }
             }
         }
+        let order = crate::ir::reverse_postorder(&p.blocks);
         let mut rpo = vec![usize::MAX; p.blocks.len()];
-        for (n, b) in crate::ir::reverse_postorder(&p.blocks)
-            .into_iter()
-            .enumerate()
-        {
-            rpo[b] = n;
+        for (idx, &b) in order.iter().enumerate() {
+            rpo[b] = idx;
         }
         let mut t = Tracer {
             p,
@@ -533,6 +546,7 @@ impl<'a> Tracer<'a> {
             defs,
             phis,
             inputs,
+            input_by_sgpr,
             origin: Vec::new(),
             lane_copied: Default::default(),
             lanes,
@@ -543,46 +557,93 @@ impl<'a> Tracer<'a> {
             exec: Default::default(),
             allow_patched: Default::default(),
         };
-        t.origin = t.propagate_copies(n)?;
+        t.origin = t.propagate_copies(n, &order)?;
         Ok(t)
     }
 
     /// Optimistic copy propagation: a move's result is its source's
     /// origin, a phi's the one origin its arguments agree on.
-    fn propagate_copies(&self, n: usize) -> Result<Vec<Term>, ShaderError> {
+    fn propagate_copies(&self, n: usize, order: &[usize]) -> Result<Vec<Term>, ShaderError> {
+        #[derive(Clone, Copy)]
+        enum CopyNode {
+            Phi(u32, u32),
+            Copy(u32, u32),
+        }
+
         let mut o: Vec<Option<Term>> = vec![None; n];
         for &(_, v) in &self.p.inputs {
             o[v.0 as usize] = Some(Term::Value(v));
         }
-        let order = crate::ir::reverse_postorder(&self.p.blocks);
-        for _ in 0..MAX_ROUNDS {
-            let mut changed = false;
-            for &b in &order {
-                let block = &self.p.blocks[b];
-                for phi in &block.phis {
-                    let own = Term::Value(phi.value);
-                    let mut args = phi
-                        .args
-                        .iter()
-                        .filter_map(|a| o[a.0 as usize])
-                        .filter(|&t| t != own);
-                    let new = args
-                        .next()
-                        .map(|first| if args.all(|t| t == first) { first } else { own });
-                    if new.is_some() && new != o[phi.value.0 as usize] {
-                        o[phi.value.0 as usize] = new;
+        // Round 0: seed all non-copy/const writes once and record only dynamic
+        // phi and value-copy nodes in exact RPO order for subsequent rounds.
+        let mut nodes = Vec::new();
+        let mut changed = false;
+        for &b in order {
+            let block = &self.p.blocks[b];
+            for (pi, phi) in block.phis.iter().enumerate() {
+                nodes.push(CopyNode::Phi(b as u32, pi as u32));
+                let own = Term::Value(phi.value);
+                let mut args = phi
+                    .args
+                    .iter()
+                    .filter_map(|a| o[a.0 as usize])
+                    .filter(|&t| t != own);
+                let new = args
+                    .next()
+                    .map(|first| if args.all(|t| t == first) { first } else { own });
+                if new.is_some() && new != o[phi.value.0 as usize] {
+                    o[phi.value.0 as usize] = new;
+                    changed = true;
+                }
+            }
+            for inst in &block.insts {
+                for (k, &(_, v)) in inst.writes.iter().enumerate() {
+                    let new = match copy_source(inst, k).or_else(|| self.restored(inst)) {
+                        Some(Moved::Const(c)) => Some(Term::Const(c)),
+                        Some(Moved::Value(s)) => {
+                            nodes.push(CopyNode::Copy(v.0, s.0));
+                            o[s.0 as usize]
+                        }
+                        None => Some(Term::Value(v)),
+                    };
+                    if new.is_some() && new != o[v.0 as usize] {
+                        o[v.0 as usize] = new;
                         changed = true;
                     }
                 }
-                for inst in &block.insts {
-                    for (k, &(_, v)) in inst.writes.iter().enumerate() {
-                        let new = match copy_source(inst, k).or_else(|| self.restored(inst)) {
-                            Some(Moved::Const(c)) => Some(Term::Const(c)),
-                            Some(Moved::Value(s)) => o[s.0 as usize],
-                            None => Some(Term::Value(v)),
-                        };
-                        if new.is_some() && new != o[v.0 as usize] {
-                            o[v.0 as usize] = new;
+            }
+        }
+        if !changed {
+            return Ok(o
+                .into_iter()
+                .enumerate()
+                .map(|(v, t)| t.unwrap_or(Term::Value(Value(v as u32))))
+                .collect());
+        }
+        for _ in 1..MAX_ROUNDS {
+            let mut changed = false;
+            for &node in &nodes {
+                match node {
+                    CopyNode::Phi(b, pi) => {
+                        let phi = &self.p.blocks[b as usize].phis[pi as usize];
+                        let own = Term::Value(phi.value);
+                        let mut args = phi
+                            .args
+                            .iter()
+                            .filter_map(|a| o[a.0 as usize])
+                            .filter(|&t| t != own);
+                        let new = args
+                            .next()
+                            .map(|first| if args.all(|t| t == first) { first } else { own });
+                        if new.is_some() && new != o[phi.value.0 as usize] {
+                            o[phi.value.0 as usize] = new;
+                            changed = true;
+                        }
+                    }
+                    CopyNode::Copy(dst, src) => {
+                        let new = o[src as usize];
+                        if new.is_some() && new != o[dst as usize] {
+                            o[dst as usize] = new;
                             changed = true;
                         }
                     }
@@ -1034,9 +1095,14 @@ impl<'a> Tracer<'a> {
         let high = match self.layout[param].root {
             RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap => None,
             RootType::Descriptor => {
-                let high = Reg::S(self.stage.user_sgpr(self.layout[param].user_data) + 1);
-                let input = self.p.inputs.iter().find(|i| i.0 == high);
-                Some(input.ok_or("a root descriptor without its high half")?.1)
+                let code = self.stage.user_sgpr(self.layout[param].user_data) + 1;
+                let input = self
+                    .input_by_sgpr
+                    .get(usize::from(code))
+                    .copied()
+                    .flatten()
+                    .or_else(|| self.p.inputs.iter().find(|i| i.0 == Reg::S(code)).map(|i| i.1));
+                Some(input.ok_or("a root descriptor without its high half")?)
             }
             _ => return Err("an address from a root parameter that is no address"),
         };
@@ -1126,10 +1192,7 @@ impl<'a> Tracer<'a> {
         if self.inputs[v.0 as usize].is_some() {
             return "an address in an SGPR that is no root parameter";
         }
-        if self
-            .leaves(v)
-            .any(|l| self.def(l).is_some_and(|i| i.name() == "s_getpc_b64"))
-        {
+        if self.has_getpc_leaf(v) {
             return "an address relative to the program counter";
         }
         match self.def(v).map(|i| i.name()) {
@@ -1139,15 +1202,42 @@ impl<'a> Tracer<'a> {
         }
     }
 
-    /// The terms of the additions that compute `v`.
-    fn leaves(&self, v: Value) -> Box<dyn Iterator<Item = Value> + '_> {
-        match self.sop2(v, &["s_add_u32", "s_add_i32"]) {
-            Some((_, terms)) => Box::new(terms.into_iter().flat_map(move |t| match t {
-                Term::Value(x) => self.leaves(x),
-                Term::Const(_) => Box::new(std::iter::empty()),
-            })),
-            None => Box::new(std::iter::once(v)),
+    /// Whether any leaf of the addition DAG computing `start` is `s_getpc_b64`
+    /// (iterative & cycle-safe, avoiding heap allocations on depth-0/1 values).
+    fn has_getpc_leaf(&self, start: Value) -> bool {
+        if self.def(start).is_some_and(|i| i.name() == "s_getpc_b64") {
+            return true;
         }
+        let Some((_, first_terms)) = self.sop2(start, &["s_add_u32", "s_add_i32"]) else {
+            return false;
+        };
+        let mut stack = Vec::new();
+        for t in first_terms {
+            if let Term::Value(x) = t {
+                stack.push(x);
+            }
+        }
+        if stack.is_empty() {
+            return false;
+        }
+        let mut seen = HashSet::new();
+        seen.insert(start);
+        while let Some(v) = stack.pop() {
+            if !seen.insert(v) {
+                continue;
+            }
+            if self.def(v).is_some_and(|i| i.name() == "s_getpc_b64") {
+                return true;
+            }
+            if let Some((_, terms)) = self.sop2(v, &["s_add_u32", "s_add_i32"]) {
+                for t in terms {
+                    if let Term::Value(x) = t {
+                        stack.push(x);
+                    }
+                }
+            }
+        }
+        false
     }
 
     fn smem_address(
@@ -1187,17 +1277,33 @@ impl<'a> Tracer<'a> {
         let Operand::Scalar { code, dwords } = *op else {
             return Err("a descriptor not in SGPRs");
         };
-        let words = (0..dwords)
-            .map(|k| inst.read(Reg::S(code + k)).map(|v| self.origin(v)))
-            .collect::<Option<Vec<_>>>()
-            .ok_or("a descriptor not in SGPRs")?;
+        let mut inline_words = [Term::Const(0); 8];
+        let mut heap_words = Vec::new();
+        let words: &[Term] = if usize::from(dwords) <= inline_words.len() {
+            for k in 0..dwords {
+                let v = inst
+                    .read(Reg::S(code + k))
+                    .ok_or("a descriptor not in SGPRs")?;
+                inline_words[usize::from(k)] = self.origin(v);
+            }
+            &inline_words[..usize::from(dwords)]
+        } else {
+            heap_words.reserve(usize::from(dwords));
+            for k in 0..dwords {
+                let v = inst
+                    .read(Reg::S(code + k))
+                    .ok_or("a descriptor not in SGPRs")?;
+                heap_words.push(self.origin(v));
+            }
+            &heap_words
+        };
         // Only the lanes that reach the access read the descriptor,
         let (at, i) = site;
         let mut known = Vec::from_iter(self.lanes.map(|l| (l.reach[at], true)));
         // and of those only the lanes in EXEC there ([`Self::phi`]).
         self.exec.set(self.lanes.and_then(|l| l.guards.get(at)?.get(i).copied().flatten()));
         self.allow_patched.set(is_untyped_buffer(inst, role));
-        let source = self.classify(&words, &mut Vec::new(), &mut known, patched);
+        let source = self.classify(words, &mut Vec::new(), &mut known, patched);
         self.allow_patched.set(false);
         self.exec.set(None);
         source
@@ -1222,17 +1328,40 @@ impl<'a> Tracer<'a> {
             Term::Value(v) => self.first_lane_source(v),
             Term::Const(_) => None,
         };
-        if let Some(sources) = words.iter().map(read).collect::<Option<Vec<_>>>() {
+        let mut inline_lanes = [Term::Const(0); 8];
+        let mut heap_lanes = Vec::new();
+        let mut first_lane_hits = 0usize;
+        if words.len() <= inline_lanes.len() {
+            for (slot, w) in inline_lanes.iter_mut().zip(words) {
+                if let Some(v) = read(w) {
+                    *slot = Term::Value(v);
+                    first_lane_hits += 1;
+                }
+            }
+        } else {
+            heap_lanes.reserve(words.len());
+            for w in words {
+                if let Some(v) = read(w) {
+                    heap_lanes.push(Term::Value(v));
+                    first_lane_hits += 1;
+                }
+            }
+        }
+        if first_lane_hits == words.len() {
             // One descriptor the code keeps per lane: the lanes agree.
             if let Some(source) = self.lane_copies(words) {
                 return Ok(source);
             }
             // Read from the first active lane, as a waterfall loop does: the
             // dwords each lane holds.
-            let lanes: Vec<Term> = sources.into_iter().map(Term::Value).collect();
-            return self.per_lane(&lanes, joins, known, patched);
+            let lanes: &[Term] = if words.len() <= inline_lanes.len() {
+                &inline_lanes[..words.len()]
+            } else {
+                &heap_lanes
+            };
+            return self.per_lane(lanes, joins, known, patched);
         }
-        if words.iter().any(|w| read(w).is_some()) {
+        if first_lane_hits > 0 {
             return Err("a descriptor partly read from the first lane");
         }
         if let Some(consts) = words
@@ -1394,39 +1523,83 @@ impl<'a> Tracer<'a> {
         }
         joins.push(block);
         let phis = &self.p.blocks[block].phis;
-        let edge = |j: usize| -> Vec<Term> {
-            words
-                .iter()
-                .map(|w| match phi_of(w) {
+        let preds_len = self.p.blocks[block].preds.len();
+        let mut edge_inline = [Term::Const(0); 8];
+        let mut edge_heap = Vec::new();
+        let fill_edge = |j: usize, inline: &mut [Term; 8], heap: &mut Vec<Term>| {
+            if words.len() <= inline.len() {
+                for (slot, w) in inline.iter_mut().zip(words) {
+                    *slot = match phi_of(w) {
+                        Some((_, i)) => self.origin(phis[i].args[j]),
+                        None => *w,
+                    };
+                }
+            } else {
+                heap.clear();
+                heap.extend(words.iter().map(|w| match phi_of(w) {
                     Some((_, i)) => self.origin(phis[i].args[j]),
                     None => *w,
-                })
-                .collect()
+                }));
+            }
         };
         let saved = patched.len();
-        let args = (0..self.p.blocks[block].preds.len())
-            .map(|j| self.classify(&edge(j), joins, known, patched))
-            .collect::<Result<_, _>>();
-        let source = match args {
-            Ok(args) => Ok(Source::Phi { block, args }),
+        let mut ok_args = Vec::with_capacity(preds_len);
+        let mut failed: Option<&'static str> = None;
+        for j in 0..preds_len {
+            fill_edge(j, &mut edge_inline, &mut edge_heap);
+            let slice: &[Term] = if words.len() <= edge_inline.len() {
+                &edge_inline[..words.len()]
+            } else {
+                &edge_heap
+            };
+            match self.classify(slice, joins, known, patched) {
+                Ok(s) => ok_args.push(s),
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
+        }
+        let source = match failed {
+            None => Ok(Source::Phi {
+                block,
+                args: ok_args,
+            }),
             // An edge holds no descriptor. With only one edge the lanes
             // that read the descriptor can have come by, it is what the
             // registers hold on that one (a wave that took another edge
             // has no lane left that reads it), if that can be named where
             // it is read.
-            Err(e) => {
+            Some(e) => {
+                let no_patchups = patched.len() == saved;
                 patched.truncate(saved);
                 let only = self
                     .only_edge(block, known)
                     .or_else(|| self.only_edge_in_exec(block, known));
                 match only {
-                    Some(j) => match self.classify(&edge(j), joins, known, patched) {
-                        Ok(source) if self.anywhere(&source) => Ok(source),
-                        _ => {
-                            patched.truncate(saved);
+                    Some(j) if no_patchups && j < ok_args.len() => {
+                        let source = ok_args.swap_remove(j);
+                        if self.anywhere(&source) {
+                            Ok(source)
+                        } else {
                             Err(e)
                         }
-                    },
+                    }
+                    Some(j) => {
+                        fill_edge(j, &mut edge_inline, &mut edge_heap);
+                        let slice: &[Term] = if words.len() <= edge_inline.len() {
+                            &edge_inline[..words.len()]
+                        } else {
+                            &edge_heap
+                        };
+                        match self.classify(slice, joins, known, patched) {
+                            Ok(source) if self.anywhere(&source) => Ok(source),
+                            _ => {
+                                patched.truncate(saved);
+                                Err(e)
+                            }
+                        }
+                    }
                     None => Err(e),
                 }
             }
@@ -1461,54 +1634,73 @@ impl<'a> Tracer<'a> {
         known: &mut Known,
         patched: &mut Patched,
     ) -> Result<Option<Source>, &'static str> {
-        let picks: Vec<_> = words
-            .iter()
-            .map(|w| match *w {
-                Term::Value(v) => self.picked(v),
-                Term::Const(_) => None,
-            })
-            .collect();
-        let Some(scc) = picks.iter().flatten().map(|p| p.0).next() else {
+        let mut picks_inline = [None; 8];
+        let mut picks_heap = Vec::new();
+        let picks: &mut [Option<(Value, Term, Term)>] = if words.len() <= picks_inline.len() {
+            &mut picks_inline[..words.len()]
+        } else {
+            picks_heap.resize(words.len(), None);
+            &mut picks_heap
+        };
+        let mut first_scc = None;
+        for (slot, w) in picks.iter_mut().zip(words) {
+            if let Term::Value(v) = *w {
+                *slot = self.picked(v);
+                if let Some((scc, _, _)) = *slot {
+                    match first_scc {
+                        None => first_scc = Some(scc),
+                        Some(prev) if prev != scc => {
+                            return Err("a descriptor chosen by several conditions");
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+        let Some(scc) = first_scc else {
             return Ok(None);
         };
-        if picks.iter().flatten().any(|p| p.0 != scc) {
-            return Err("a descriptor chosen by several conditions");
-        }
         // Each level doubles the sources; selects count like joins (a
         // marker no block index reaches).
         if joins.len() >= MAX_JOINS {
             return Err("a descriptor joined too often");
         }
         joins.push(usize::MAX);
-        let side = |set: bool| -> Vec<Term> {
-            words
-                .iter()
-                .zip(&picks)
-                .map(|(w, p)| match p {
-                    Some((_, t, f)) => {
-                        if set {
-                            *t
-                        } else {
-                            *f
-                        }
-                    }
-                    None => *w,
-                })
-                .collect()
-        };
+        let mut side_inline = [Term::Const(0); 8];
+        let mut side_heap = Vec::new();
         let saved = patched.len();
-        let args = [true, false]
-            .into_iter()
-            .map(|set| self.classify(&side(set), joins, known, patched))
-            .collect::<Result<_, _>>();
-        joins.pop();
-        let args = match args {
-            Ok(args) => args,
-            Err(e) => {
-                patched.truncate(saved);
-                return Err(e);
+        let mut args = Vec::with_capacity(2);
+        let mut err = None;
+        for set in [true, false] {
+            let slice: &[Term] = if words.len() <= side_inline.len() {
+                for ((slot, w), p) in side_inline.iter_mut().zip(words).zip(picks.iter()) {
+                    *slot = match p {
+                        Some((_, t, f)) => if set { *t } else { *f },
+                        None => *w,
+                    };
+                }
+                &side_inline[..words.len()]
+            } else {
+                side_heap.clear();
+                side_heap.extend(words.iter().zip(picks.iter()).map(|(w, p)| match p {
+                    Some((_, t, f)) => if set { *t } else { *f },
+                    None => *w,
+                }));
+                &side_heap
+            };
+            match self.classify(slice, joins, known, patched) {
+                Ok(a) => args.push(a),
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
             }
-        };
+        }
+        joins.pop();
+        if let Some(e) = err {
+            patched.truncate(saved);
+            return Err(e);
+        }
         Ok(Some(Source::Select { scc, args }))
     }
 
@@ -1670,7 +1862,7 @@ impl<'a> Tracer<'a> {
 
     /// [`Self::lane_term`], where every lane in `known` runs each VGPR copy
     /// it follows.
-    fn lane_value(&self, mut t: Term, known: &Known) -> Result<Term, &'static str> {
+    fn lane_value(&self, mut t: Term, known: &mut Known) -> Result<Term, &'static str> {
         for _ in 0..MAX_JOINS * 2 {
             let Term::Value(v) = t else { break };
             let next = self.vstep(v);
@@ -1716,16 +1908,18 @@ impl<'a> Tracer<'a> {
     /// Fails unless every lane in `known` that reaches the vector
     /// instruction at `site` runs it: one with its EXEC bit clear there
     /// keeps what the registers held before.
-    fn runs(&self, site: Site, known: &Known) -> Result<(), &'static str> {
+    fn runs(&self, site: Site, known: &mut Known) -> Result<(), &'static str> {
         let Some(lanes) = self.lanes else {
             return Ok(());
         };
         let Some(&Some(guard)) = lanes.guards.get(site.0).and_then(|g| g.get(site.1)) else {
             return Ok(());
         };
-        let mut skips = known.clone();
-        skips.extend([(lanes.reach[site.0], true), (guard, false)]);
-        if self.meet(lanes, &skips) {
+        let saved = known.len();
+        known.extend([(lanes.reach[site.0], true), (guard, false)]);
+        let blocked = self.meet(lanes, known);
+        known.truncate(saved);
+        if blocked {
             return Err("a per-lane descriptor written where some lanes may keep the old one");
         }
         Ok(())
@@ -1743,11 +1937,20 @@ impl<'a> Tracer<'a> {
         known: &mut Known,
         patched: &mut Patched,
     ) -> Result<Source, &'static str> {
-        let words = words
-            .iter()
-            .map(|&w| self.lane_value(w, known))
-            .collect::<Result<Vec<_>, _>>()?;
-        let words = &words[..];
+        let mut inline_words = [Term::Const(0); 8];
+        let mut heap_words = Vec::new();
+        let words: &[Term] = if words.len() <= inline_words.len() {
+            for (slot, &w) in inline_words.iter_mut().zip(words) {
+                *slot = self.lane_value(w, known)?;
+            }
+            &inline_words[..words.len()]
+        } else {
+            heap_words.reserve(words.len());
+            for &w in words {
+                heap_words.push(self.lane_value(w, known)?);
+            }
+            &heap_words
+        };
         let Some(&lane) = words.iter().find(|&&w| self.varies(w)) else {
             return self.classify(words, joins, known, patched);
         };
@@ -1783,7 +1986,7 @@ impl<'a> Tracer<'a> {
     /// Dwords of `global_load_dword*` that line up: `first..` of one load,
     /// then the bytes that follow (an image descriptor takes two
     /// `global_load_dwordx4`).
-    fn fetched(&self, words: &[Term], known: &Known) -> Result<Option<Source>, &'static str> {
+    fn fetched(&self, words: &[Term], known: &mut Known) -> Result<Option<Source>, &'static str> {
         let at = |w: &Term| -> Option<(Site, usize)> {
             let Term::Value(v) = *w else { return None };
             let site = self.defs[v.0 as usize]?;
@@ -1798,8 +2001,21 @@ impl<'a> Tracer<'a> {
                 .position(|w| w.1 == v)?;
             Some((site, k))
         };
-        let Some(sites) = words.iter().map(at).collect::<Option<Vec<_>>>() else {
-            return Ok(None);
+        let mut sites_inline = [((0usize, 0usize), 0usize); 8];
+        let mut sites_heap = Vec::new();
+        let sites: &[(Site, usize)] = if words.len() <= sites_inline.len() {
+            for (slot, w) in sites_inline.iter_mut().zip(words) {
+                let Some(s) = at(w) else { return Ok(None) };
+                *slot = s;
+            }
+            &sites_inline[..words.len()]
+        } else {
+            sites_heap.reserve(words.len());
+            for w in words {
+                let Some(s) = at(w) else { return Ok(None) };
+                sites_heap.push(s);
+            }
+            &sites_heap
         };
         let address = |site: Site| {
             let inst = self.inst(site);
@@ -1841,20 +2057,33 @@ impl<'a> Tracer<'a> {
         known: &mut Known,
         patched: &mut Patched,
     ) -> Result<Option<Source>, &'static str> {
-        let picks: Vec<_> = words
-            .iter()
-            .map(|w| match *w {
-                Term::Value(v) => self.lane_picked(v),
-                Term::Const(_) => None,
-            })
-            .collect();
-        let Some(mask) = picks.iter().flatten().map(|p| p.0).next() else {
+        let mut picks_inline = [None; 8];
+        let mut picks_heap = Vec::new();
+        let picks: &mut [Option<(Value, Term, Term)>] = if words.len() <= picks_inline.len() {
+            &mut picks_inline[..words.len()]
+        } else {
+            picks_heap.resize(words.len(), None);
+            &mut picks_heap
+        };
+        let mut first_mask = None;
+        for (slot, w) in picks.iter_mut().zip(words) {
+            if let Term::Value(v) = *w {
+                *slot = self.lane_picked(v);
+                if let Some((mask, _, _)) = *slot {
+                    match first_mask {
+                        None => first_mask = Some(mask),
+                        Some(prev) if prev != mask => {
+                            return Err("a descriptor chosen per lane by several masks");
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+        let Some(mask) = first_mask else {
             return Ok(None);
         };
-        if picks.iter().flatten().any(|p| p.0 != mask) {
-            return Err("a descriptor chosen per lane by several masks");
-        }
-        for (w, p) in words.iter().zip(&picks) {
+        for (w, p) in words.iter().zip(picks.iter()) {
             if let (Term::Value(v), Some(_)) = (*w, p)
                 && let Some(site) = self.defs[v.0 as usize]
             {
@@ -1867,41 +2096,45 @@ impl<'a> Tracer<'a> {
         joins.push(usize::MAX);
         // Each side holds where the lane's bit of the mask is set, or clear.
         let bit = self.lanes.and_then(|l| l.masks.get(&mask).copied());
-        let side = |set: bool| -> Vec<Term> {
-            words
-                .iter()
-                .zip(&picks)
-                .map(|(w, p)| match p {
-                    Some((_, t, f)) => {
-                        if set {
-                            *t
-                        } else {
-                            *f
-                        }
-                    }
-                    None => *w,
-                })
-                .collect()
-        };
+        let mut side_inline = [Term::Const(0); 8];
+        let mut side_heap = Vec::new();
         let saved = patched.len();
-        let args = [true, false]
-            .into_iter()
-            .map(|set| {
-                let n = known.len();
-                known.extend(bit.map(|b| (b, set)));
-                let arg = self.per_lane(&side(set), joins, known, patched);
-                known.truncate(n);
-                arg
-            })
-            .collect::<Result<_, _>>();
-        joins.pop();
-        let args = match args {
-            Ok(args) => args,
-            Err(e) => {
-                patched.truncate(saved);
-                return Err(e);
+        let mut args = Vec::with_capacity(2);
+        let mut err = None;
+        for set in [true, false] {
+            let n = known.len();
+            known.extend(bit.map(|b| (b, set)));
+            let slice: &[Term] = if words.len() <= side_inline.len() {
+                for ((slot, w), p) in side_inline.iter_mut().zip(words).zip(picks.iter()) {
+                    *slot = match p {
+                        Some((_, t, f)) => if set { *t } else { *f },
+                        None => *w,
+                    };
+                }
+                &side_inline[..words.len()]
+            } else {
+                side_heap.clear();
+                side_heap.extend(words.iter().zip(picks.iter()).map(|(w, p)| match p {
+                    Some((_, t, f)) => if set { *t } else { *f },
+                    None => *w,
+                }));
+                &side_heap
+            };
+            let arg = self.per_lane(slice, joins, known, patched);
+            known.truncate(n);
+            match arg {
+                Ok(a) => args.push(a),
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
             }
-        };
+        }
+        joins.pop();
+        if let Some(e) = err {
+            patched.truncate(saved);
+            return Err(e);
+        }
         Ok(Some(Source::Lanes { mask, args }))
     }
 

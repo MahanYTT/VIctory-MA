@@ -243,6 +243,7 @@ struct ReuseHeap<H> {
     size: u64,
     zeroed_hwm: u64,
     free: BTreeMap<u64, u64>,
+    max_free: u64,
     live_bytes: u64,
     free_bytes: u64,
     empty_since: Option<u64>,
@@ -251,10 +252,13 @@ struct ReuseHeap<H> {
 
 impl<H> ReuseHeap<H> {
     fn candidate(&self, bytes: u64, can_zero: bool) -> Option<u64> {
+        if self.free_bytes < bytes {
+            return None;
+        }
         if self.size - self.zeroed_hwm >= bytes {
             return Some(self.zeroed_hwm);
         }
-        if !can_zero {
+        if !can_zero || self.max_free < bytes {
             return None;
         }
         self.free.iter().find_map(|(&at, &len)| (len >= bytes).then_some(at))
@@ -266,6 +270,9 @@ impl<H> ReuseHeap<H> {
             let len = self.free.remove(&offset).unwrap();
             if len > bytes {
                 self.free.insert(offset + bytes, len - bytes);
+            }
+            if len == self.max_free {
+                self.max_free = self.free.values().copied().max().unwrap_or(0);
             }
         } else {
             self.zeroed_hwm += bytes;
@@ -289,6 +296,9 @@ impl<H> ReuseHeap<H> {
             len += next;
         }
         self.free.insert(offset, len);
+        if len > self.max_free {
+            self.max_free = len;
+        }
         self.live_bytes -= bytes;
         self.free_bytes += bytes;
         if self.live_bytes == 0 {
@@ -384,7 +394,7 @@ impl<H: Clone> ReuseSlabs<H> {
         book.published = true;
         heaps.push(ReuseHeap {
             id: crate::host::fresh_id(), heap, size: capacity, zeroed_hwm: 0,
-            free: BTreeMap::new(), live_bytes: 0, free_bytes: capacity,
+            free: BTreeMap::new(), max_free: 0, live_bytes: 0, free_bytes: capacity,
             empty_since: None, _book: book,
         });
         place(heaps)

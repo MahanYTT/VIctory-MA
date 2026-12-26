@@ -201,7 +201,7 @@ fn hardware_read_drop_and_recovery_queue_only_allocated_textures() {
     let size = r.range.size;
     let levels = levels_of(&r);
     let handle = with_mips(|m| {
-        open_change(&mut m.store, &mut r, 2, (2, levels));
+        open_change(&mut m.store, &mut r, 2, (2, levels), None);
         insert(m, r)
     });
     let read = || {
@@ -302,7 +302,7 @@ fn hardware_read_partial_array_keeps_old_then_recovers() {
     let slice = size / 2;
     let levels = levels_of(&r);
     let handle = with_mips(|m| {
-        open_change(&mut m.store, &mut r, BASE.first, (BASE.first, levels));
+        open_change(&mut m.store, &mut r, BASE.first, (BASE.first, levels), None);
         insert(m, r)
     });
     let buffer = |offset, len| {
@@ -488,7 +488,7 @@ fn failed_store_hit_releases_only_the_pending_hold() {
     let other = Hosted::for_compaction_test(0);
     assert!(store.enter(name, r.key, &other, None));
     let growth = level_delta(&r, name.first);
-    open_change(&mut store, &mut r, name.first, growth);
+    open_change(&mut store, &mut r, name.first, growth, None);
     assert!(r.changes[0].found);
     assert_eq!(store.by_name[&name].users, 2);
 

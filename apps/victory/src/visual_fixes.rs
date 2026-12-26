@@ -78,7 +78,8 @@ pub unsafe fn install(hash: &str, base: usize, size: usize) {
 
 /// 1. Double-precision cull-view frustum far corners (`+0x55C_A220`).
 mod cull_area {
-    use std::sync::OnceLock;
+    use std::cell::UnsafeCell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use crate::patch_util::{holds, matches_blake3};
 
@@ -105,7 +106,7 @@ mod cull_area {
     const VIEWPORT: usize = 0x200;
 
     type CornerFn = unsafe extern "system" fn(*const u8, f32, f32, *mut [f32; 4], *mut [f32; 4]);
-    static BASE: OnceLock<usize> = OnceLock::new();
+    static CORNER_FN: AtomicUsize = AtomicUsize::new(0);
 
     type Matrix = [[f64; 4]; 4];
 
@@ -129,19 +130,83 @@ mod cull_area {
             if d == 0.0 || !d.is_finite() {
                 return None;
             }
-            for c in 0..4 {
-                a[col][c] /= d;
-                inv[col][c] /= d;
-            }
-            for r in (0..4).filter(|&r| r != col) {
-                let k = a[r][col];
+            if (1e-150..=1e150).contains(&d.abs()) {
+                let inv_d = 1.0 / d;
+                for c in col..4 {
+                    a[col][c] *= inv_d;
+                }
                 for c in 0..4 {
+                    inv[col][c] *= inv_d;
+                }
+            } else {
+                for c in col..4 {
+                    a[col][c] /= d;
+                }
+                for c in 0..4 {
+                    inv[col][c] /= d;
+                }
+            }
+            for r in 0..4 {
+                if r == col {
+                    continue;
+                }
+                let k = a[r][col];
+                for c in col..4 {
                     a[r][c] -= k * a[col][c];
+                }
+                for c in 0..4 {
                     inv[r][c] -= k * inv[col][c];
                 }
             }
         }
         Some(inv)
+    }
+
+    #[derive(Clone, Copy)]
+    struct CacheEntry {
+        valid: bool,
+        cam: [u32; 16],
+        proj: [u32; 16],
+        vp: [u32; 16],
+        inv: Option<Matrix>,
+    }
+
+    const EMPTY_ENTRY: CacheEntry = CacheEntry {
+        valid: false,
+        cam: [0; 16],
+        proj: [0; 16],
+        vp: [0; 16],
+        inv: None,
+    };
+
+    thread_local! {
+        static INV_CACHE: UnsafeCell<[CacheEntry; 4]> = const { UnsafeCell::new([EMPTY_ENTRY; 4]) };
+    }
+
+    #[inline(always)]
+    fn bits16(m: &[f32; 16]) -> [u32; 16] {
+        m.map(f32::to_bits)
+    }
+
+    #[inline(always)]
+    fn matches_bits(m: &[f32; 16], bits: &[u32; 16]) -> bool {
+        m.iter().zip(bits).all(|(&x, &b)| x.to_bits() == b)
+    }
+
+    #[inline(always)]
+    fn eval_far(from_viewport: &Matrix, x: f32, y: f32) -> Option<[f32; 4]> {
+        let at = [f64::from(x), f64::from(y), 1.0, 1.0];
+        let h: [f64; 4] = std::array::from_fn(|c| (0..4).map(|k| at[k] * from_viewport[k][c]).sum());
+        if h[3] == 0.0 || !h.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let inv_w = 1.0 / h[3];
+        Some([
+            (h[0] * inv_w) as f32,
+            (h[1] * inv_w) as f32,
+            (h[2] * inv_w) as f32,
+            1.0,
+        ])
     }
 
     pub(super) fn far_point(
@@ -151,19 +216,44 @@ mod cull_area {
         x: f32,
         y: f32,
     ) -> Option<[f32; 4]> {
-        let to_viewport = product(&product(&widened(camera), &widened(projection)), &widened(viewport));
-        let from_viewport = inverse(&to_viewport)?;
-        let at = [f64::from(x), f64::from(y), 1.0, 1.0];
-        let h: [f64; 4] = std::array::from_fn(|c| (0..4).map(|k| at[k] * from_viewport[k][c]).sum());
-        if h[3] == 0.0 || !h.iter().all(|v| v.is_finite()) {
-            return None;
-        }
-        Some([
-            (h[0] / h[3]) as f32,
-            (h[1] / h[3]) as f32,
-            (h[2] / h[3]) as f32,
-            1.0,
-        ])
+        INV_CACHE
+            .try_with(|cell| {
+                // SAFETY: `INV_CACHE` is thread-local and `far_point` is non-reentrant.
+                let cache = unsafe { &mut *cell.get() };
+                for i in 0..cache.len() {
+                    if cache[i].valid
+                        && matches_bits(camera, &cache[i].cam)
+                        && matches_bits(projection, &cache[i].proj)
+                        && matches_bits(viewport, &cache[i].vp)
+                    {
+                        if i > 0 {
+                            cache.swap(0, i);
+                        }
+                        return cache[0].inv.as_ref().and_then(|inv| eval_far(inv, x, y));
+                    }
+                }
+                let to_viewport = product(
+                    &product(&widened(camera), &widened(projection)),
+                    &widened(viewport),
+                );
+                let inv = inverse(&to_viewport);
+                cache.rotate_right(1);
+                cache[0] = CacheEntry {
+                    valid: true,
+                    cam: bits16(camera),
+                    proj: bits16(projection),
+                    vp: bits16(viewport),
+                    inv,
+                };
+                cache[0].inv.as_ref().and_then(|m| eval_far(m, x, y))
+            })
+            .unwrap_or_else(|_| {
+                let to_viewport = product(
+                    &product(&widened(camera), &widened(projection)),
+                    &widened(viewport),
+                );
+                inverse(&to_viewport).as_ref().and_then(|m| eval_far(m, x, y))
+            })
     }
 
     unsafe extern "system" fn corner(
@@ -173,11 +263,12 @@ mod cull_area {
         near: *mut [f32; 4],
         far: *mut [f32; 4],
     ) {
-        let Some(&base) = BASE.get() else {
+        let fn_addr = CORNER_FN.load(Ordering::Relaxed);
+        if fn_addr == 0 {
             return;
-        };
+        }
         // SAFETY: verified title corner function called with the caller's exact arguments.
-        let title = unsafe { std::mem::transmute::<usize, CornerFn>(base + CORNER_FN_AT) };
+        let title = unsafe { std::mem::transmute::<usize, CornerFn>(fn_addr) };
         // SAFETY: as above.
         unsafe { title(slot, x, y, near, far) };
         // SAFETY: slot matrices just read by `title`.
@@ -199,7 +290,7 @@ mod cull_area {
             tracing::warn!("cull area: retail bytes differ, far corners left to title");
             return;
         }
-        let _ = BASE.set(base);
+        CORNER_FN.store(base + CORNER_FN_AT, Ordering::Release);
         for (at, call) in CALLS {
             // SAFETY: verified direct call site in idle mapped image.
             if let Err(error) =

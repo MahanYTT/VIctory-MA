@@ -92,6 +92,11 @@ PSOutput main(PSInput input)
     const uint tabC   = ud[2].z;
     const uint matOff = ud[3].z;
 
+    // Capture UV gradients once before any discard so deferred SampleGrad calls
+    // after alpha-test never rely on post-discard helper derivatives.
+    float2 duvdx = ddx(input.tc5);
+    float2 duvdy = ddy(input.tc5);
+
     // 1. Temporal Interleaved Gradient Noise + LOD dither discard #1.
     uint frameBase;
     ByteAddressBuffer frameBuf = open_raw(tabA, 1760u, frameBase);
@@ -132,25 +137,15 @@ PSOutput main(PSInput input)
         }
     }
 
-    // 3. Sample albedo, normal map, and spec/roughness/metalness textures.
-    Texture2D<float4> specTex = ResourceDescriptorHeap[min(texSlots.y & 0x07ffffffu, VIEW_TITLE_LIMIT)];
-    Texture2D<float4> normTex = ResourceDescriptorHeap[min(texSlots.z & 0x07ffffffu, VIEW_TITLE_LIMIT)];
-    SamplerState samp67 = SamplerDescriptorHeap[67];
+    // 3. Sample albedo first and evaluate alpha-test discard #3 before fetching
+    // normal/spec textures (saves 2/3 of texture bandwidth on discarded cutout quads).
+    float4 albedo = albedoTex.SampleGrad(samp82, input.tc5, duvdx, duvdy);
 
-    float4 albedo     = albedoTex.Sample(samp82, input.tc5);
-    float2 normSample = normTex.Sample(samp67, input.tc5).xy;
-    float3 specSample = specTex.Sample(samp67, input.tc5).xyz;
-
-    // 4. Load remaining uniform parameters (instance, material CBV, screen size, camera offset).
-    float  normalScale       = asfloat(cbC.Load(min(cbCBase + 44u, RAW_MAX_OFFSET)));
-    float4 cbC176            = asfloat(cbC.Load4(min(cbCBase + 176u, RAW_MAX_OFFSET)));
-    float  grazingRoughBoost = asfloat(cbC.Load(min(cbCBase + 256u, RAW_MAX_OFFSET)));
-
+    float4 cbC176 = asfloat(cbC.Load4(min(cbCBase + 176u, RAW_MAX_OFFSET)));
     uint alphaBase;
     ByteAddressBuffer alphaBuf = open_raw(tabA, 1600u, alphaBase);
     float globalAlpha = asfloat(alphaBuf.Load(raw_off(alphaBase, 628u)));
 
-    // 5. Alpha test / alpha-to-coverage dither #3 (evaluated early before normal/lighting work).
     float alpha = saturate(cbC176.z * albedo.a * globalAlpha);
     if (lodLeZero)
     {
@@ -167,6 +162,17 @@ PSOutput main(PSInput input)
             discard;
         }
     }
+
+    // 4. Surviving pixels: fetch normal map, spec/roughness/metalness, and remaining CBV fields.
+    Texture2D<float4> specTex = ResourceDescriptorHeap[min(texSlots.y & 0x07ffffffu, VIEW_TITLE_LIMIT)];
+    Texture2D<float4> normTex = ResourceDescriptorHeap[min(texSlots.z & 0x07ffffffu, VIEW_TITLE_LIMIT)];
+    SamplerState samp67 = SamplerDescriptorHeap[67];
+
+    float2 normSample = normTex.SampleGrad(samp67, input.tc5, duvdx, duvdy).xy;
+    float3 specSample = specTex.SampleGrad(samp67, input.tc5, duvdx, duvdy).xyz;
+
+    float normalScale       = asfloat(cbC.Load(min(cbCBase + 44u, RAW_MAX_OFFSET)));
+    float grazingRoughBoost = asfloat(cbC.Load(min(cbCBase + 256u, RAW_MAX_OFFSET)));
 
     // 6. Decode octahedral vertex normal from tc0.z.
     float2 vtxOct = float2(f16tof32(input.tc0.z), f16tof32(input.tc0.z >> 16u)) * 2.0f - 1.0f;

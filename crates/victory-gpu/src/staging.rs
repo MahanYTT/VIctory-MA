@@ -178,7 +178,12 @@ impl<B> Staging<B> {
     /// Adapted from @frizzynero's optimizer v0.1.1. When the current arena
     /// fills, prefer the tightest unused tail over restarting a free arena.
     /// A waiting or in-flight prefix is never rewound, even for an exact fit.
+    #[cfg(test)]
     fn next_arena(&mut self, piece: u64, finished: u64, tails: bool) -> Option<usize> {
+        self.select_arena(piece, finished, tails, false)
+    }
+
+    fn select_arena(&mut self, piece: u64, finished: u64, tails: bool, fallback_tails: bool) -> Option<usize> {
         // Remember the first reusable arena during the tail search.
         // A miss should not scan the whole table twice under the upload lock.
         let mut free = None;
@@ -190,16 +195,23 @@ impl<B> Staging<B> {
                 if !tails {
                     break;
                 }
-            } else if tails && a.used + piece <= ARENA && best.is_none_or(|(_, used)| a.used >= used) {
+            } else if (tails || fallback_tails)
+                && a.used + piece <= ARENA
+                && best.is_none_or(|(_, used)| a.used >= used)
+            {
                 best = Some((i, a.used));
             }
         }
-        if let Some((i, _)) = best {
+        if tails
+            && let Some((i, _)) = best
+        {
             return Some(i);
         }
-        let i = free?;
-        self.arenas[i].as_mut().unwrap().used = 0;
-        Some(i)
+        if let Some(i) = free {
+            self.arenas[i].as_mut().unwrap().used = 0;
+            return Some(i);
+        }
+        fallback_tails.then_some(best).flatten().map(|(i, _)| i)
     }
 
     fn has_room(&self, piece: u64) -> bool {
@@ -219,7 +231,9 @@ impl<B> Staging<B> {
             static TAILS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let tails = *TAILS
                 .get_or_init(|| std::env::var_os("VICTORY_UPLOAD_TAILS").is_some_and(|v| v == "1"));
-            let Some(i) = self.next_arena(piece, crate::host::finished(), tails) else {
+            // Prefer free arenas when `tails` is off, but still consume an unused
+            // busy tail before dropping the lock to allocate a new 16 MiB arena.
+            let Some(i) = self.select_arena(piece, crate::host::finished(), tails, !tails) else {
                 return Err(want(false));
             };
             self.current = Some(i);

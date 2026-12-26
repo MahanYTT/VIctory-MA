@@ -205,7 +205,8 @@ fn read_frame_into_inner(
     if bits <= LENGTH_BITS as usize || bits == 0x7fff {
         return None;
     }
-    out.reserve(bits.div_ceil(8));
+    let total_bytes = bits.div_ceil(8);
+    out.reserve(total_bytes);
     cursor.pos = start;
     let mut bytes = bits / 8;
     while bytes != 0 {
@@ -221,19 +222,41 @@ fn read_frame_into_inner(
             cursor.pos += n * 8;
             bytes -= n;
         } else if offset != 0 && bytes >= 8 && available >= 9 {
-            let word = u64::from_be_bytes(data[at..at + 8].try_into().unwrap());
-            let extra = u64::from(data[at + 8]) >> (8 - shift);
-            out.extend_from_slice(&((word << shift) | extra).to_be_bytes());
-            cursor.pos += 64;
-            bytes -= 8;
+            let chunks = (bytes / 8).min((available - 1) / 8);
+            let rshift = 8 - shift;
+            let lshift = 56 + shift;
+            let start_len = out.len();
+            let dst = &mut out.spare_capacity_mut()[..chunks * 8];
+            let mut cur = data[at];
+            let mut p = at + 1;
+            for chunk in dst.as_chunks_mut::<8>().0 {
+                let next = u64::from_be_bytes(data[p..p + 8].try_into().unwrap());
+                let packed = (u64::from(cur) << lshift) | (next >> rshift);
+                for (slot, b) in chunk.iter_mut().zip(packed.to_be_bytes()) {
+                    slot.write(b);
+                }
+                cur = next as u8;
+                p += 8;
+            }
+            // SAFETY: `out.reserve(total_bytes)` guaranteed capacity >= `start_len + bytes`,
+            // `chunks * 8 <= bytes`, and the loop above initialized every byte in `dst`.
+            unsafe { out.set_len(start_len + chunks * 8) };
+            cursor.pos += chunks * 64;
+            bytes -= chunks * 8;
         } else {
-            out.push(cursor.bits(8)? as u8);
+            let Some(b) = cursor.bits(8) else {
+                return None;
+            };
+            out.push(b as u8);
             bytes -= 1;
         }
     }
     let tail = (bits % 8) as u32;
     if tail != 0 {
-        out.push((cursor.bits(tail)? as u8) << (8 - tail));
+        let Some(b) = cursor.bits(tail) else {
+            return None;
+        };
+        out.push((b as u8) << (8 - tail));
     }
     let end = cursor.pos;
     let (next, next_frame_index) = next_frame_indexed(data, start, end, known_index);
@@ -364,23 +387,27 @@ impl<'a> Bits<'a> {
 
     #[inline(always)]
     fn refill(&mut self) {
-        debug_assert!(self.avail <= 32);
-        let word = match self.data.get(self.byte_pos..self.byte_pos + 4) {
-            Some(bytes) => u32::from_be_bytes(bytes.try_into().unwrap()),
-            None => self.tail(),
+        let pos = self.consumed();
+        let at = pos >> 3;
+        let shift = (pos & 7) as u32;
+        let word = match self.data.get(at..at + 8) {
+            Some(bytes) => u64::from_be_bytes(bytes.try_into().unwrap()),
+            None => self.tail64(at),
         };
         // Unread bits occupy the high end, with zeros below them.
-        self.cache |= u64::from(word) << (32 - self.avail);
-        self.byte_pos += 4;
-        self.avail += 32;
+        // Invariant: `byte_pos * 8 - avail == (at + 8) * 8 - (64 - shift) == pos`.
+        self.cache = word << shift;
+        self.byte_pos = at + 8;
+        self.avail = 64 - shift;
     }
 
     #[cold]
-    fn tail(&self) -> u32 {
-        let bytes = self.data.get(self.byte_pos..).unwrap_or_default();
-        let mut word = [0; 4];
-        word[..bytes.len()].copy_from_slice(bytes);
-        u32::from_be_bytes(word)
+    fn tail64(&self, at: usize) -> u64 {
+        let bytes = self.data.get(at..).unwrap_or_default();
+        let mut word = [0u8; 8];
+        let n = bytes.len().min(8);
+        word[..n].copy_from_slice(&bytes[..n]);
+        u64::from_be_bytes(word)
     }
 
     #[inline(always)]
@@ -439,8 +466,9 @@ impl<'a> Bits<'a> {
     }
 }
 
-/// First-level VLC lookup width in bits (2048 entries x 4 bytes = 8 KiB/table).
-const VLC_PRIMARY_BITS: usize = 11;
+/// First-level VLC lookup width in bits (1024 entries x 4 bytes = 4 KiB/table,
+/// 28 KiB across all 7 tables in `Codes` so they stay L1D-resident).
+const VLC_PRIMARY_BITS: usize = 10;
 const VLC_SUBTABLE_FLAG: u32 = 0x8000_0000;
 const VLC_SYM_BIAS: i32 = 128;
 
@@ -664,6 +692,9 @@ fn imdct_half_inner(
         im[to] = a * s + b * c;
     }
     rotations.butterflies(re, im, kernels);
+    if kernels.post_rotate(rotations, re, im, out, scale) {
+        return;
+    }
     if m.is_multiple_of(2) {
         let half = m / 2;
         let (out_lo, out_hi) = out.split_at_mut(m);
@@ -767,35 +798,38 @@ impl Rotations {
         }
         let re = &mut re[..m];
         let im = &mut im[..m];
-        // Stage len = 2 (half = 1): twiddle is (1.0, 0.0).
-        for (rc, ic) in re.chunks_exact_mut(2).zip(im.chunks_exact_mut(2)) {
-            let (ar, br) = (rc[0], rc[1]);
-            let (ai, bi) = (ic[0], ic[1]);
-            rc[0] = ar + br;
-            rc[1] = ar - br;
-            ic[0] = ai + bi;
-            ic[1] = ai - bi;
-        }
-        if m >= 4 {
-            // Stage len = 4 (half = 2): two butterflies per block.
-            let (cr0, ci0) = (self.twiddle_re[1], self.twiddle_im[1]);
-            let (cr1, ci1) = (self.twiddle_re[2], self.twiddle_im[2]);
-            for (rc, ic) in re.chunks_exact_mut(4).zip(im.chunks_exact_mut(4)) {
-                let (tr0, ti0) = (rc[2] * cr0 - ic[2] * ci0, rc[2] * ci0 + ic[2] * cr0);
-                let (tr1, ti1) = (rc[3] * cr1 - ic[3] * ci1, rc[3] * ci1 + ic[3] * cr1);
-                let (ar0, ai0) = (rc[0], ic[0]);
-                let (ar1, ai1) = (rc[1], ic[1]);
-                rc[0] = ar0 + tr0;
-                ic[0] = ai0 + ti0;
-                rc[2] = ar0 - tr0;
-                ic[2] = ai0 - ti0;
-                rc[1] = ar1 + tr1;
-                ic[1] = ai1 + ti1;
-                rc[3] = ar1 - tr1;
-                ic[3] = ai1 - ti1;
+        let early_done = kernels.early_stages(self, re, im);
+        if !early_done {
+            // Stage len = 2 (half = 1): twiddle is (1.0, 0.0).
+            for (rc, ic) in re.chunks_exact_mut(2).zip(im.chunks_exact_mut(2)) {
+                let (ar, br) = (rc[0], rc[1]);
+                let (ai, bi) = (ic[0], ic[1]);
+                rc[0] = ar + br;
+                rc[1] = ar - br;
+                ic[0] = ai + bi;
+                ic[1] = ai - bi;
+            }
+            if m >= 4 {
+                // Stage len = 4 (half = 2): two butterflies per block.
+                let (cr0, ci0) = (self.twiddle_re[1], self.twiddle_im[1]);
+                let (cr1, ci1) = (self.twiddle_re[2], self.twiddle_im[2]);
+                for (rc, ic) in re.chunks_exact_mut(4).zip(im.chunks_exact_mut(4)) {
+                    let (tr0, ti0) = (rc[2] * cr0 - ic[2] * ci0, rc[2] * ci0 + ic[2] * cr0);
+                    let (tr1, ti1) = (rc[3] * cr1 - ic[3] * ci1, rc[3] * ci1 + ic[3] * cr1);
+                    let (ar0, ai0) = (rc[0], ic[0]);
+                    let (ar1, ai1) = (rc[1], ic[1]);
+                    rc[0] = ar0 + tr0;
+                    ic[0] = ai0 + ti0;
+                    rc[2] = ar0 - tr0;
+                    ic[2] = ai0 - ti0;
+                    rc[1] = ar1 + tr1;
+                    ic[1] = ai1 + ti1;
+                    rc[3] = ar1 - tr1;
+                    ic[3] = ai1 - ti1;
+                }
             }
         }
-        kernels.late_stages(self, re, im);
+        kernels.late_stages(self, re, im, if early_done { 16 } else { 8 });
     }
 
     #[inline(always)]
@@ -803,10 +837,11 @@ impl Rotations {
         &self,
         re: &mut [f64],
         im: &mut [f64],
+        start_len: usize,
         block: impl Fn(&mut [f64], &mut [f64], &mut [f64], &mut [f64], &[f64], &[f64]),
     ) {
         let m = re.len();
-        let mut len = 8;
+        let mut len = start_len;
         while len <= m {
             let half = len / 2;
             let wr = &self.twiddle_re[half - 1..][..half];
@@ -914,7 +949,12 @@ mod kernels {
             }
         }
 
-        pub(super) fn pcm(self, left: &[f32], right: Option<&[f32]>, out: &mut [i16]) {
+        pub(super) fn pcm_uninit(
+            self,
+            left: &[f32],
+            right: Option<&[f32]>,
+            out: &mut [std::mem::MaybeUninit<i16>],
+        ) {
             let channels = if right.is_some() { 2 } else { 1 };
             assert_eq!(out.len(), left.len() * channels);
             assert!(right.is_none_or(|r| r.len() == left.len()));
@@ -928,26 +968,81 @@ mod kernels {
             #[cfg(not(target_arch = "x86_64"))]
             let done = 0;
             for (i, dst) in out.chunks_exact_mut(channels).enumerate().skip(done) {
-                dst[0] = super::to_i16(left[i]);
+                dst[0].write(super::to_i16(left[i]));
                 if let Some(r) = right {
-                    dst[1] = super::to_i16(r[i]);
+                    dst[1].write(super::to_i16(r[i]));
                 }
             }
         }
 
-        pub(super) fn late_stages(self, plan: &Rotations, re: &mut [f64], im: &mut [f64]) {
+        #[cfg(test)]
+        #[allow(dead_code)]
+        pub(super) fn pcm(self, left: &[f32], right: Option<&[f32]>, out: &mut [i16]) {
+            // SAFETY: `MaybeUninit<i16>` has identical layout to `i16`, and
+            // `pcm_uninit` only writes initialized `i16` values into `out`.
+            let uninit = unsafe {
+                std::slice::from_raw_parts_mut(
+                    out.as_mut_ptr().cast::<std::mem::MaybeUninit<i16>>(),
+                    out.len(),
+                )
+            };
+            self.pcm_uninit(left, right, uninit);
+        }
+
+        pub(super) fn early_stages(self, plan: &Rotations, re: &mut [f64], im: &mut [f64]) -> bool {
             #[cfg(target_arch = "x86_64")]
-            if self.avx2_fma {
-                // SAFETY: select checked both features before enabling this path.
-                return unsafe { fft_avx2(plan, re, im) };
+            if self.pcm == Pcm::Avx2 && re.len() >= 8 && re.len().is_multiple_of(8) {
+                // SAFETY: select checked AVX2, and lengths are verified multiples of 8.
+                unsafe { early_stages_avx2(plan, re, im) };
+                return true;
             }
-            plan.late_stages(re, im, super::butterfly_block);
+            let _ = (plan, re, im);
+            false
+        }
+
+        pub(super) fn late_stages(
+            self,
+            plan: &Rotations,
+            re: &mut [f64],
+            im: &mut [f64],
+            start_len: usize,
+        ) {
+            #[cfg(target_arch = "x86_64")]
+            if self.pcm == Pcm::Avx2 {
+                // SAFETY: select checked AVX2; fft_avx2 uses separate mul+add/sub (no FMA).
+                return unsafe { fft_avx2(plan, re, im, start_len) };
+            }
+            plan.late_stages(re, im, start_len, super::butterfly_block);
+        }
+
+        pub(super) fn post_rotate(
+            self,
+            plan: &Rotations,
+            re: &[f64],
+            im: &[f64],
+            out: &mut [f32],
+            scale: f32,
+        ) -> bool {
+            #[cfg(target_arch = "x86_64")]
+            if self.pcm == Pcm::Avx2
+                && re.len() >= 8
+                && re.len().is_multiple_of(8)
+                && im.len() >= re.len()
+                && out.len() >= re.len() * 2
+            {
+                // SAFETY: select checked AVX2; lengths are verified multiples of 8;
+                // post_rotate_avx2 uses separate mul+add/sub (no FMA).
+                unsafe { post_rotate_avx2(plan, re, im, out, scale) };
+                return true;
+            }
+            let _ = (plan, re, im, out, scale);
+            false
         }
 
         pub(super) fn window_overlap(self, block: &mut [f32], window: &[f32]) {
             #[cfg(target_arch = "x86_64")]
-            if self.avx2_fma {
-                // SAFETY: same feature check as for the FFT.
+            if self.pcm == Pcm::Avx2 {
+                // SAFETY: select checked AVX2; window_avx2 uses separate mul+add/sub (no FMA).
                 return unsafe { window_avx2(block, window) };
             }
             super::window_overlap(block, window);
@@ -961,7 +1056,7 @@ mod kernels {
     fn pcm_blocks(
         left: &[f32],
         right: Option<&[f32]>,
-        out: &mut [i16],
+        out: &mut [std::mem::MaybeUninit<i16>],
         pack: impl Fn(&[f32; 8]) -> __m128i,
     ) -> usize {
         let (left, _) = left.as_chunks::<8>();
@@ -972,7 +1067,7 @@ mod kernels {
                 .zip(out.as_chunks_mut::<16>().0)
             {
                 let (l, r) = (pack(l), pack(r));
-                // SAFETY: the two unaligned stores cover exactly 16 samples.
+                // SAFETY: the two unaligned stores initialize all 16 samples.
                 unsafe {
                     _mm_storeu_si128(dst.as_mut_ptr().cast(), _mm_unpacklo_epi16(l, r));
                     _mm_storeu_si128(dst.as_mut_ptr().add(8).cast(), _mm_unpackhi_epi16(l, r));
@@ -1016,7 +1111,11 @@ mod kernels {
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
-    unsafe fn pcm_avx2(left: &[f32], right: Option<&[f32]>, out: &mut [i16]) -> usize {
+    unsafe fn pcm_avx2(
+        left: &[f32],
+        right: Option<&[f32]>,
+        out: &mut [std::mem::MaybeUninit<i16>],
+    ) -> usize {
         pcm_blocks(left, right, out, |src| {
             // SAFETY: src contains eight floats, no alignment required.
             let x = unsafe { _mm256_loadu_ps(src.as_ptr()) };
@@ -1039,12 +1138,86 @@ mod kernels {
         })
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn early_stages_avx2(plan: &Rotations, re: &mut [f64], im: &mut [f64]) {
+        // Fuse Stages len = 2, len = 4, and len = 8 in registers per 8-double chunk.
+        let cr4 = _mm256_setr_pd(
+            plan.twiddle_re[1],
+            plan.twiddle_re[2],
+            plan.twiddle_re[1],
+            plan.twiddle_re[2],
+        );
+        let ci4 = _mm256_setr_pd(
+            plan.twiddle_im[1],
+            plan.twiddle_im[2],
+            plan.twiddle_im[1],
+            plan.twiddle_im[2],
+        );
+        // SAFETY: caller ensures `re.len() >= 8`, so `twiddle_*[3..7]` are in bounds.
+        let (wr8, wi8) = unsafe {
+            (
+                _mm256_loadu_pd(plan.twiddle_re.as_ptr().add(3)),
+                _mm256_loadu_pd(plan.twiddle_im.as_ptr().add(3)),
+            )
+        };
+        for (rc, ic) in re.chunks_exact_mut(8).zip(im.chunks_exact_mut(8)) {
+            // SAFETY: chunks hold exactly 8 doubles; unaligned loads/stores are valid.
+            unsafe {
+                // Stage len = 2
+                let r0 = _mm256_loadu_pd(rc.as_ptr());
+                let r1 = _mm256_loadu_pd(rc.as_ptr().add(4));
+                let ar2 = _mm256_unpacklo_pd(r0, r1);
+                let br2 = _mm256_unpackhi_pd(r0, r1);
+                let sr2 = _mm256_add_pd(ar2, br2);
+                let dr2 = _mm256_sub_pd(ar2, br2);
+                let r0 = _mm256_unpacklo_pd(sr2, dr2);
+                let r1 = _mm256_unpackhi_pd(sr2, dr2);
+
+                let i0 = _mm256_loadu_pd(ic.as_ptr());
+                let i1 = _mm256_loadu_pd(ic.as_ptr().add(4));
+                let ai2 = _mm256_unpacklo_pd(i0, i1);
+                let bi2 = _mm256_unpackhi_pd(i0, i1);
+                let si2 = _mm256_add_pd(ai2, bi2);
+                let di2 = _mm256_sub_pd(ai2, bi2);
+                let i0 = _mm256_unpacklo_pd(si2, di2);
+                let i1 = _mm256_unpackhi_pd(si2, di2);
+
+                // Stage len = 4 (keep in registers — no intermediate store/reload)
+                let ar4 = _mm256_permute2f128_pd::<0x20>(r0, r1);
+                let br4 = _mm256_permute2f128_pd::<0x31>(r0, r1);
+                let ai4 = _mm256_permute2f128_pd::<0x20>(i0, i1);
+                let bi4 = _mm256_permute2f128_pd::<0x31>(i0, i1);
+                // Preserve exact scalar f64 rounding (no FMA).
+                let tr4 = _mm256_sub_pd(_mm256_mul_pd(br4, cr4), _mm256_mul_pd(bi4, ci4));
+                let ti4 = _mm256_add_pd(_mm256_mul_pd(br4, ci4), _mm256_mul_pd(bi4, cr4));
+                let o_r0 = _mm256_add_pd(ar4, tr4);
+                let o_r1 = _mm256_sub_pd(ar4, tr4);
+                let o_i0 = _mm256_add_pd(ai4, ti4);
+                let o_i1 = _mm256_sub_pd(ai4, ti4);
+
+                // Stage len = 8 directly from Stage 4 outputs
+                let a8r = _mm256_permute2f128_pd::<0x20>(o_r0, o_r1);
+                let b8r = _mm256_permute2f128_pd::<0x31>(o_r0, o_r1);
+                let a8i = _mm256_permute2f128_pd::<0x20>(o_i0, o_i1);
+                let b8i = _mm256_permute2f128_pd::<0x31>(o_i0, o_i1);
+                let tr8 = _mm256_sub_pd(_mm256_mul_pd(b8r, wr8), _mm256_mul_pd(b8i, wi8));
+                let ti8 = _mm256_add_pd(_mm256_mul_pd(b8r, wi8), _mm256_mul_pd(b8i, wr8));
+
+                _mm256_storeu_pd(rc.as_mut_ptr(), _mm256_add_pd(a8r, tr8));
+                _mm256_storeu_pd(rc.as_mut_ptr().add(4), _mm256_sub_pd(a8r, tr8));
+                _mm256_storeu_pd(ic.as_mut_ptr(), _mm256_add_pd(a8i, ti8));
+                _mm256_storeu_pd(ic.as_mut_ptr().add(4), _mm256_sub_pd(a8i, ti8));
+            }
+        }
+    }
+
     // Enter the target-feature function once for all stages. From stage
     // length eight onward each half is a multiple of four complex points.
     #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx2,fma")]
-    unsafe fn fft_avx2(plan: &Rotations, re: &mut [f64], im: &mut [f64]) {
-        plan.late_stages(re, im, |ar, ai, br, bi, wr, wi| {
+    #[target_feature(enable = "avx2")]
+    unsafe fn fft_avx2(plan: &Rotations, re: &mut [f64], im: &mut [f64], start_len: usize) {
+        plan.late_stages(re, im, start_len, |ar, ai, br, bi, wr, wi| {
             for (((((ar, ai), br), bi), wr), wi) in ar
                 .chunks_exact_mut(4)
                 .zip(ai.chunks_exact_mut(4))
@@ -1075,7 +1248,66 @@ mod kernels {
     }
 
     #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx2,fma")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn post_rotate_avx2(
+        plan: &Rotations,
+        re: &[f64],
+        im: &[f64],
+        out: &mut [f32],
+        scale: f32,
+    ) {
+        let m = re.len();
+        let half = m / 2;
+        let (out_lo, out_hi) = out[..m * 2].split_at_mut(m);
+        let (re0, re1) = re.split_at(half);
+        let (im0, im1) = im[..m].split_at(half);
+        let (pr0, pr1) = plan.post_re[..m].split_at(half);
+        let (pi0, pi1) = plan.post_im[..m].split_at(half);
+        let scale_v = _mm_set1_ps(scale);
+        let neg_zero = _mm_set1_ps(-0.0);
+        let mut k = 0usize;
+        while k < half {
+            let j = half - 4 - k;
+            // SAFETY: `m` is a multiple of 8 so `half` is a multiple of 4;
+            // `k..k+4` and `j..j+4` are in bounds of length-`half` slices and
+            // `2*k..2*k+8` / `2*j..2*j+8` are in bounds of disjoint `out_lo`/`out_hi`.
+            unsafe {
+                let r0 = _mm256_loadu_pd(re0.as_ptr().add(k));
+                let i0 = _mm256_loadu_pd(im0.as_ptr().add(k));
+                let c0 = _mm256_loadu_pd(pr0.as_ptr().add(k));
+                let s0 = _mm256_loadu_pd(pi0.as_ptr().add(k));
+                let wr0 = _mm256_sub_pd(_mm256_mul_pd(r0, c0), _mm256_mul_pd(i0, s0));
+                let wi0 = _mm256_add_pd(_mm256_mul_pd(r0, s0), _mm256_mul_pd(i0, c0));
+                let wr0_s = _mm_mul_ps(_mm256_cvtpd_ps(wr0), scale_v);
+                let wi0_s = _mm_mul_ps(_mm_xor_ps(_mm256_cvtpd_ps(wi0), neg_zero), scale_v);
+
+                let r1 = _mm256_loadu_pd(re1.as_ptr().add(j));
+                let i1 = _mm256_loadu_pd(im1.as_ptr().add(j));
+                let c1 = _mm256_loadu_pd(pr1.as_ptr().add(j));
+                let s1 = _mm256_loadu_pd(pi1.as_ptr().add(j));
+                let wr1 = _mm256_sub_pd(_mm256_mul_pd(r1, c1), _mm256_mul_pd(i1, s1));
+                let wi1 = _mm256_add_pd(_mm256_mul_pd(r1, s1), _mm256_mul_pd(i1, c1));
+                let wr1_s = _mm_mul_ps(_mm256_cvtpd_ps(wr1), scale_v);
+                let wi1_s = _mm_mul_ps(_mm_xor_ps(_mm256_cvtpd_ps(wi1), neg_zero), scale_v);
+
+                let wr1_rev = _mm_shuffle_ps::<0x1B>(wr1_s, wr1_s);
+                let lo_a = _mm_unpacklo_ps(wi0_s, wr1_rev);
+                let lo_b = _mm_unpackhi_ps(wi0_s, wr1_rev);
+                _mm_storeu_ps(out_lo.as_mut_ptr().add(2 * k), lo_a);
+                _mm_storeu_ps(out_lo.as_mut_ptr().add(2 * k + 4), lo_b);
+
+                let wr0_rev = _mm_shuffle_ps::<0x1B>(wr0_s, wr0_s);
+                let hi_a = _mm_unpacklo_ps(wi1_s, wr0_rev);
+                let hi_b = _mm_unpackhi_ps(wi1_s, wr0_rev);
+                _mm_storeu_ps(out_hi.as_mut_ptr().add(2 * j), hi_a);
+                _mm_storeu_ps(out_hi.as_mut_ptr().add(2 * j + 4), hi_b);
+            }
+            k += 4;
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
     unsafe fn window_avx2(block: &mut [f32], window: &[f32]) {
         let half = block.len() / 2;
         let (left, right) = block[..2 * half].split_at_mut(half);
@@ -1117,6 +1349,66 @@ fn sine_window(n: usize) -> Vec<f32> {
         .collect()
 }
 
+struct BandTables {
+    num_sfb: [usize; BLOCK_SIZES],
+    sfb_offsets: [[u16; MAX_BANDS + 1]; BLOCK_SIZES],
+    sf_offsets: [[[u8; MAX_BANDS]; BLOCK_SIZES]; BLOCK_SIZES],
+}
+
+fn build_band_tables(rate: usize) -> BandTables {
+    let mut sfb_offsets = [[0u16; MAX_BANDS + 1]; BLOCK_SIZES];
+    let mut num_sfb = [0usize; BLOCK_SIZES];
+    for i in 0..BLOCK_SIZES {
+        let subframe_len = FRAME_SAMPLES >> i;
+        let offsets = &mut sfb_offsets[i];
+        let mut band = 1;
+        for &freq in CRITICAL_FREQ.iter().take(MAX_BANDS - 1) {
+            if usize::from(offsets[band - 1]) >= subframe_len {
+                break;
+            }
+            let offset = ((subframe_len * 2 * freq as usize) / rate + 2) & !3;
+            if offset > usize::from(offsets[band - 1]) {
+                offsets[band] = offset as u16;
+                band += 1;
+            }
+            if offset >= subframe_len {
+                break;
+            }
+        }
+        offsets[band - 1] = subframe_len as u16;
+        num_sfb[i] = band - 1;
+    }
+    let mut sf_offsets = [[[0u8; MAX_BANDS]; BLOCK_SIZES]; BLOCK_SIZES];
+    for i in 0..BLOCK_SIZES {
+        for b in 0..num_sfb[i] {
+            let offset = ((usize::from(sfb_offsets[i][b]) + usize::from(sfb_offsets[i][b + 1]) - 1) << i) >> 1;
+            for x in 0..BLOCK_SIZES {
+                let mut v = 0;
+                while v + 1 < MAX_BANDS && (usize::from(sfb_offsets[x][v + 1]) << x) < offset {
+                    v += 1;
+                }
+                sf_offsets[i][x][b] = v as u8;
+            }
+        }
+    }
+    BandTables {
+        num_sfb,
+        sfb_offsets,
+        sf_offsets,
+    }
+}
+
+fn band_tables(sample_rate: u32) -> &'static BandTables {
+    static TABLES: OnceLock<[BandTables; 4]> = OnceLock::new();
+    let idx = match sample_rate {
+        r if r > 44_100 => 3,
+        r if r > 32_000 => 2,
+        r if r > 24_000 => 1,
+        _ => 0,
+    };
+    &TABLES.get_or_init(|| [24_000usize, 32_000, 44_100, 48_000].map(build_band_tables))[idx]
+}
+
 // The frame decoder.
 
 #[derive(Clone)]
@@ -1124,7 +1416,7 @@ struct Channel {
     prev_block_len: usize,
     transmit_coefs: bool,
     num_subframes: usize,
-    subframe_len: [usize; MAX_SUBFRAMES],
+    subframe_len: [u16; MAX_SUBFRAMES],
     cur_subframe: usize,
     decoded_samples: usize,
     quant_step: i32,
@@ -1171,9 +1463,7 @@ impl Channel {
 pub struct Decoder {
     kernels: Kernels,
     channels: usize,
-    num_sfb: [usize; BLOCK_SIZES],
-    sfb_offsets: [[usize; MAX_BANDS + 1]; BLOCK_SIZES],
-    sf_offsets: [[[usize; MAX_BANDS]; BLOCK_SIZES]; BLOCK_SIZES],
+    bands: &'static BandTables,
     ch: [Channel; 2],
     scratch: [[f64; FRAME_SAMPLES / 2]; 2],
     // Per subframe.
@@ -1194,53 +1484,10 @@ pub struct Decoder {
 impl Decoder {
     pub fn new(channels: usize, sample_rate: u32) -> Decoder {
         let channels = channels.clamp(1, 2);
-        let rate = match sample_rate {
-            r if r > 44_100 => 48_000,
-            r if r > 32_000 => 44_100,
-            r if r > 24_000 => 32_000,
-            _ => 24_000,
-        };
-        let mut sfb_offsets = [[0usize; MAX_BANDS + 1]; BLOCK_SIZES];
-        let mut num_sfb = [0usize; BLOCK_SIZES];
-        for i in 0..BLOCK_SIZES {
-            let subframe_len = FRAME_SAMPLES >> i;
-            let offsets = &mut sfb_offsets[i];
-            let mut band = 1;
-            for &freq in CRITICAL_FREQ.iter().take(MAX_BANDS - 1) {
-                if offsets[band - 1] >= subframe_len {
-                    break;
-                }
-                let offset = ((subframe_len * 2 * freq as usize) / rate + 2) & !3;
-                if offset > offsets[band - 1] {
-                    offsets[band] = offset;
-                    band += 1;
-                }
-                if offset >= subframe_len {
-                    break;
-                }
-            }
-            offsets[band - 1] = subframe_len;
-            num_sfb[i] = band - 1;
-        }
-        let mut sf_offsets = [[[0usize; MAX_BANDS]; BLOCK_SIZES]; BLOCK_SIZES];
-        for i in 0..BLOCK_SIZES {
-            for b in 0..num_sfb[i] {
-                let offset = ((sfb_offsets[i][b] + sfb_offsets[i][b + 1] - 1) << i) >> 1;
-                for x in 0..BLOCK_SIZES {
-                    let mut v = 0;
-                    while v + 1 < MAX_BANDS && (sfb_offsets[x][v + 1] << x) < offset {
-                        v += 1;
-                    }
-                    sf_offsets[i][x][b] = v;
-                }
-            }
-        }
         Decoder {
             kernels: Kernels::configured(),
             channels,
-            num_sfb,
-            sfb_offsets,
-            sf_offsets,
+            bands: band_tables(sample_rate),
             ch: [Channel::new(), Channel::new()],
             scratch: [[0.0; FRAME_SAMPLES / 2]; 2],
             subframe_len: FRAME_SAMPLES,
@@ -1292,12 +1539,16 @@ impl Decoder {
     }
 
     fn append_pcm(&self, out: &mut Vec<i16>, samples: usize) {
+        let add = samples * self.channels;
         let start = out.len();
-        // Grow once for the entire interleaved frame, including on errors.
-        out.resize(start + samples * self.channels, 0);
+        // Grow once for the entire interleaved frame without pre-zeroing.
+        out.reserve(add);
         let right = (self.channels == 2).then(|| &self.ch[1].out[..samples]);
-        self.kernels
-            .pcm(&self.ch[0].out[..samples], right, &mut out[start..]);
+        let dst = &mut out.spare_capacity_mut()[..add];
+        self.kernels.pcm_uninit(&self.ch[0].out[..samples], right, dst);
+        // SAFETY: `pcm_uninit` asserts exact length matching and initializes
+        // every element of `dst` (`samples * self.channels`) before returning.
+        unsafe { out.set_len(start + add) };
     }
 
     fn frame(&mut self, b: &mut Bits, len: usize) -> Result<(), Error> {
@@ -1372,7 +1623,7 @@ impl Decoder {
                     if ch.num_subframes >= MAX_SUBFRAMES {
                         return Err(Error("too many subframes"));
                     }
-                    ch.subframe_len[ch.num_subframes] = subframe_len;
+                    ch.subframe_len[ch.num_subframes] = subframe_len as u16;
                     num_samples[c] += subframe_len;
                     ch.num_subframes += 1;
                     if num_samples[c] > FRAME_SAMPLES {
@@ -1466,18 +1717,20 @@ impl Decoder {
                     (idx & 0xf) as u32,
                 ];
             }
-            for v in vals {
-                if v != 0 {
-                    let negative = !b.bit();
-                    ch.coeffs[cur] = if negative { -(v as f32) } else { v as f32 };
-                    num_zeros = 0;
-                } else {
-                    ch.coeffs[cur] = 0.0;
-                    num_zeros += 1;
-                    rl_mode |= num_zeros > subframe_len >> 8;
-                }
-                cur += 1;
+            if b.avail < 4 {
+                b.refill();
             }
+            let zero_threshold = subframe_len >> 8;
+            let dst = &mut ch.coeffs[cur..cur + 4];
+            for (slot, v) in dst.iter_mut().zip(vals) {
+                let nz = u32::from(v != 0);
+                let sign = (((b.cache >> 63) as u32) ^ 1) & nz;
+                *slot = f32::from_bits((v as f32).to_bits() | (sign << 31));
+                b.consume(nz);
+                num_zeros = if v == 0 { num_zeros + 1 } else { 0 };
+                rl_mode |= num_zeros > zero_threshold;
+            }
+            cur += 4;
             if b.overread() {
                 return Err(Error("vector coefficients"));
             }
@@ -1491,9 +1744,9 @@ impl Decoder {
                 let code = codes.coef[table].read(b);
                 if code > 1 {
                     offset += run[code as usize] as usize;
-                    let negative = !b.bit();
+                    let sign = b.read(1) ^ 1;
                     let v = level[code as usize];
-                    ch.coeffs[offset & mask] = if negative { -v } else { v };
+                    ch.coeffs[offset & mask] = f32::from_bits(v.to_bits() ^ (sign << 31));
                 } else if code == 1 {
                     break;
                 } else {
@@ -1510,8 +1763,9 @@ impl Decoder {
                             offset += b.read(2) as usize + 1;
                         }
                     }
-                    let negative = !b.bit();
-                    ch.coeffs[offset & mask] = if negative { -value } else { value } as f32;
+                    let neg = (b.read(1) as i32) - 1;
+                    let signed = (value ^ neg).wrapping_sub(neg);
+                    ch.coeffs[offset & mask] = signed as f32;
                 }
                 if b.overread() {
                     return Err(Error("run level coefficients"));
@@ -1526,14 +1780,19 @@ impl Decoder {
         let codes = codes();
         for i in 0..self.channels_for_cur_subframe {
             let c = self.channel_indexes[i];
-            let sf_offsets = self.sf_offsets[self.table_idx][self.ch[c].table_idx];
+            let sf_offsets = &self.bands.sf_offsets[self.table_idx][self.ch[c].table_idx];
             let ch = &mut self.ch[c];
             let target = 1 - ch.scale_factor_idx;
             ch.scale_factors = target;
             if ch.reuse_sf {
-                let from = ch.saved_scale_factors[ch.scale_factor_idx];
-                for (sf, &offset) in ch.saved_scale_factors[target].iter_mut().zip(&sf_offsets).take(self.num_bands) {
-                    *sf = from[offset];
+                let (s0, s1) = ch.saved_scale_factors.split_at_mut(1);
+                let (from, dst) = if ch.scale_factor_idx == 0 {
+                    (&s0[0], &mut s1[0])
+                } else {
+                    (&s1[0], &mut s0[0])
+                };
+                for (sf, &offset) in dst.iter_mut().zip(sf_offsets).take(self.num_bands) {
+                    *sf = from[usize::from(offset)];
                 }
             }
             if ch.cur_subframe == 0 || b.bit() {
@@ -1548,23 +1807,23 @@ impl Decoder {
                     let mut band = 0;
                     while band < self.num_bands {
                         let idx = codes.scale_rl.read(b);
-                        let (skip, val, negative) = match idx {
+                        let (skip, val, neg) = match idx {
                             0 => {
                                 let code = b.read(14);
-                                ((code & 0x3f) >> 1, (code >> 6) as i32, code & 1 == 0)
+                                ((code & 0x3f) >> 1, (code >> 6) as i32, ((code & 1) as i32) - 1)
                             }
                             1 => break,
                             _ => (
                                 SCALE_RL_RUN[idx as usize] as u32,
                                 SCALE_RL_LEVEL[idx as usize] as i32,
-                                !b.bit(),
+                                (b.read(1) as i32) - 1,
                             ),
                         };
                         band += skip as usize;
                         if band >= self.num_bands {
                             return Err(Error("scale factor run"));
                         }
-                        ch.saved_scale_factors[target][band] += if negative { -val } else { val };
+                        ch.saved_scale_factors[target][band] += (val ^ neg).wrapping_sub(neg);
                         band += 1;
                     }
                 }
@@ -1586,7 +1845,7 @@ impl Decoder {
             let ch = &self.ch[c];
             if offset > ch.decoded_samples {
                 offset = ch.decoded_samples;
-                subframe_len = ch.subframe_len[ch.cur_subframe.min(MAX_SUBFRAMES - 1)];
+                subframe_len = usize::from(ch.subframe_len[ch.cur_subframe.min(MAX_SUBFRAMES - 1)]);
             }
         }
         self.channels_for_cur_subframe = 0;
@@ -1595,7 +1854,7 @@ impl Decoder {
             total_samples -= ch.decoded_samples;
             if offset == ch.decoded_samples
                 && ch.cur_subframe < ch.num_subframes
-                && subframe_len == ch.subframe_len[ch.cur_subframe]
+                && subframe_len == usize::from(ch.subframe_len[ch.cur_subframe])
             {
                 total_samples -= subframe_len;
                 ch.decoded_samples += subframe_len;
@@ -1610,7 +1869,7 @@ impl Decoder {
             self.parsed_all_subframes = true;
         }
         self.table_idx = log2(FRAME_SAMPLES / subframe_len) as usize;
-        self.num_bands = self.num_sfb[self.table_idx];
+        self.num_bands = self.bands.num_sfb[self.table_idx];
         self.subframe_len = subframe_len;
         self.esc_len = log2(subframe_len - 1) + 1;
 
@@ -1701,14 +1960,14 @@ impl Decoder {
             self.inverse_channel_transform();
             // Output in [-1, 1] for 16-bit streams.
             let scale = 2.0 / subframe_len as f32 / 32768.0;
-            let sfb = self.sfb_offsets[self.table_idx];
+            let sfb = &self.bands.sfb_offsets[self.table_idx];
             let quants = quant_table();
-            let mut tmp = [0f32; FRAME_SAMPLES];
             for i in 0..self.channels_for_cur_subframe {
                 let ch = &mut self.ch[self.channel_indexes[i]];
-                let sf = ch.saved_scale_factors[ch.scale_factors];
+                let sf = &ch.saved_scale_factors[ch.scale_factors];
                 for band in 0..self.num_bands {
-                    let end = sfb[band + 1].min(subframe_len);
+                    let start = usize::from(sfb[band]);
+                    let end = usize::from(sfb[band + 1]).min(subframe_len);
                     let exp = ch.quant_step - (ch.max_scale_factor - sf[band]) * ch.scale_factor_step;
                     let qi = exp - QUANT_MIN;
                     let quant = if qi >= 0 && (qi as usize) < QUANT_LEN {
@@ -1716,12 +1975,12 @@ impl Decoder {
                     } else {
                         10f32.powf(exp as f32 / 20.0)
                     };
-                    for (t, &c) in tmp[sfb[band]..end].iter_mut().zip(&ch.coeffs[sfb[band]..end]) {
-                        *t = c * quant;
+                    for c in &mut ch.coeffs[start..end] {
+                        *c *= quant;
                     }
                 }
                 imdct_half(
-                    &tmp[..subframe_len],
+                    &ch.coeffs[..subframe_len],
                     &mut ch.out[at..at + subframe_len],
                     scale,
                     self.kernels,
@@ -1767,10 +2026,10 @@ impl Decoder {
         if !self.transform || self.channels_for_cur_subframe != 2 {
             return;
         }
-        let sfb = self.sfb_offsets[self.table_idx];
+        let sfb = &self.bands.sfb_offsets[self.table_idx];
         let [a, b] = &mut self.ch;
         for band in 0..self.num_bands {
-            let range = sfb[band]..sfb[band + 1].min(self.subframe_len);
+            let range = usize::from(sfb[band])..usize::from(sfb[band + 1]).min(self.subframe_len);
             if self.transform_band[band] {
                 for y in range {
                     let (l, r) = (a.coeffs[y], b.coeffs[y]);
@@ -1845,7 +2104,7 @@ mod tests {
     fn subframe_quant_step(quant_fields: &[(u32, u32)]) -> i32 {
         let mut dec = Decoder::new(1, 48_000);
         dec.ch[0].num_subframes = 1;
-        dec.ch[0].subframe_len[0] = FRAME_SAMPLES;
+        dec.ch[0].subframe_len[0] = FRAME_SAMPLES as u16;
         // Subframe header for 1 channel: fill=0, reserved=0, transmit_coefs=1,
         // transmit_num_vec_coeffs=0, followed by the 6-bit step and any extensions.
         let mut fields = vec![(0, 1), (0, 1), (1, 1), (0, 1)];
@@ -2455,24 +2714,24 @@ mod tests {
         for rate in [8_000, 24_000, 32_000, 44_100, 48_000, 96_000] {
             let d = Decoder::new(2, rate);
             for i in 0..BLOCK_SIZES {
-                let bands = d.num_sfb[i];
-                let offsets = &d.sfb_offsets[i][..=bands];
+                let bands = d.bands.num_sfb[i];
+                let offsets = &d.bands.sfb_offsets[i][..=bands];
                 assert!((1..MAX_BANDS).contains(&bands), "{rate} Hz, size {i}");
                 assert_eq!(offsets[0], 0);
-                assert_eq!(offsets[bands], FRAME_SAMPLES >> i);
+                assert_eq!(usize::from(offsets[bands]), FRAME_SAMPLES >> i);
                 assert!(
                     offsets.windows(2).all(|w| w[0] < w[1]),
                     "{rate} Hz, size {i}"
                 );
                 for x in 0..BLOCK_SIZES {
                     assert!(
-                        d.sf_offsets[i][x][..bands]
+                        d.bands.sf_offsets[i][x][..bands]
                             .iter()
-                            .all(|&v| v < d.num_sfb[x])
+                            .all(|&v| usize::from(v) < d.bands.num_sfb[x])
                     );
                 }
                 // A size's bands map onto themselves.
-                assert!(d.sf_offsets[i][i][..bands].iter().copied().eq(0..bands));
+                assert!(d.bands.sf_offsets[i][i][..bands].iter().map(|&v| usize::from(v)).eq(0..bands));
             }
         }
         assert_eq!(Decoder::new(0, 48_000).channels(), 1);

@@ -317,10 +317,8 @@ void views_init()
 // its own dwords, one barrier, every thread reads them all. Two sets used in turn: a set is written again
 // only two meetings later, after the barrier of the meeting between, so every thread has read it by then.
 // Every meeting is reached by every thread of the group (uniform control flow).
-static const uint MAX_WAVES = 16u;                                // 64 threads, waves of 4 lanes or more
-groupshared uint g_lds0;
+static const uint MAX_WAVES = 4u;                                 // 64 threads, waves of 16 lanes or more
 groupshared uint g_meet[2][MAX_WAVES][8];
-groupshared uint g_count;
 static uint wave_id;          // the host wave's number in the group
 static uint wave_n;           // host waves in the group
 static uint meet_set;         // the set the next meeting uses
@@ -329,8 +327,9 @@ uint meet_begin() { uint m = meet_set; meet_set ^= 1u; return m; }
 
 bool meet_any(bool b)
 {
-    uint m = meet_begin();
     bool w = WaveActiveAnyTrue(b);
+    if (wave_n == 1u) return w;
+    uint m = meet_begin();
     if (WaveIsFirstLane()) g_meet[m][wave_id][0] = w ? 1u : 0u;
     GroupMemoryBarrierWithGroupSync();
     uint r = 0u;
@@ -341,9 +340,10 @@ bool meet_any(bool b)
 // The least of `lo` and the greatest of `hi` over the lanes with `act`.
 uint2 meet_minmax(bool act, uint lo, uint hi)
 {
-    uint m = meet_begin();
     uint wl = WaveActiveMin(act ? lo : 0xffffffffu);
     uint wh = WaveActiveMax(act ? hi : 0u);
+    if (wave_n == 1u) return uint2(wl, wh);
+    uint m = meet_begin();
     if (WaveIsFirstLane()) { g_meet[m][wave_id][0] = wl; g_meet[m][wave_id][1] = wh; }
     GroupMemoryBarrierWithGroupSync();
     uint2 r = uint2(0xffffffffu, 0u);
@@ -356,10 +356,17 @@ uint2 meet_minmax(bool act, uint lo, uint hi)
 struct Sums { float3 S; float3 T; uint n; };
 Sums meet_sums(bool act, float3 S, float3 T)
 {
-    uint m = meet_begin();
     float sx = WaveActiveSum(act ? S.x : 0.0f), sy = WaveActiveSum(act ? S.y : 0.0f), sz = WaveActiveSum(act ? S.z : 0.0f);
     float tx = WaveActiveSum(act ? T.x : 0.0f), ty = WaveActiveSum(act ? T.y : 0.0f), tz = WaveActiveSum(act ? T.z : 0.0f);
     uint n = WaveActiveCountBits(act);
+    if (wave_n == 1u) {
+        Sums r;
+        r.S = float3(sx, sy, sz);
+        r.T = float3(tx, ty, tz);
+        r.n = n;
+        return r;
+    }
+    uint m = meet_begin();
     if (WaveIsFirstLane()) {
         g_meet[m][wave_id][0] = asuint(sx); g_meet[m][wave_id][1] = asuint(sy); g_meet[m][wave_id][2] = asuint(sz);
         g_meet[m][wave_id][3] = asuint(tx); g_meet[m][wave_id][4] = asuint(ty); g_meet[m][wave_id][5] = asuint(tz);
@@ -1726,16 +1733,43 @@ void store_slices(int lo, int hi1, float3 sumS, float3 sumT, uint count)
     }
 }
 
+static const float kSegExp2[9] = {
+    1.0f,
+    2.3784142300054422f,
+    5.656854249492381f,
+    13.454342644059432f,
+    32.0f,
+    76.10925536017415f,
+    181.01933598375618f,
+    430.5389646099018f,
+    1024.0f
+};
+
 // One copy of the program (0x1e4-0x4ba4 for the first; 0x4bb0, 0x9568, 0xdef8 the others): every thread of
 // the group calls it, `inc` says whether the thread is one of the copy's lanes.
-void run_copy(bool inc, uint lx, uint ly)
+void run_copy(bool inc, uint lx, uint ly, inout uint prev_best)
 {
-    if (!meet_any(inc)) return;                                   // s_cbranch_execz before each copy
+    uint myKey = inc ? ((f16_bits(K.dist) << 16u) | (ly << 8u) | lx) : 0u;
+    uint wAny = WaveActiveAnyTrue(inc) ? 1u : 0u;
+    uint wMax = WaveActiveMax(myKey);
+    uint copyAny = wAny;
+    uint copyMax = wMax;
+    if (wave_n != 1u) {
+        uint m = meet_begin();
+        if (WaveIsFirstLane()) { g_meet[m][wave_id][0] = wAny; g_meet[m][wave_id][1] = wMax; }
+        GroupMemoryBarrierWithGroupSync();
+        copyAny = 0u;
+        copyMax = 0u;
+        for (uint k = 0u; k < wave_n; k++) {
+            copyAny |= g_meet[m][k][0];
+            copyMax = max(copyMax, g_meet[m][k][1]);
+        }
+    }
+    if (copyAny == 0u) return;                                    // s_cbranch_execz before each copy
 
-    // 0x3ac-0x45c: the group's LDS word keeps the greatest (f16 distance, y, x) of the lanes so far.
-    if (inc) InterlockedMax(g_lds0, (f16_bits(K.dist) << 16u) | (ly << 8u) | lx);
-    GroupMemoryBarrierWithGroupSync();
-    uint best = g_lds0;                                           // written again only in the next copy, after its first meeting
+    // 0x3ac-0x45c: keep the greatest (f16 distance, y, x) of the lanes so far across copies.
+    prev_best = max(prev_best, copyMax);
+    uint best = prev_best;
     bool chosen = inc && lx == (best & 0xffu) && ly == ((best >> 8u) & 0xffu);   // 0x444, 0x45c, 0xc90
 
     Cbv b1c0 = cB_1c0;
@@ -1753,12 +1787,8 @@ void run_copy(bool inc, uint lx, uint ly)
     for (uint i = 0u; i < 8u; i++) {                              // s47, 0x13c8-0x42a0
         P float a0 = 0.0f, a1 = 0.0f, e0 = 0.0f, seg = 0.0f;
         if (alive) {
-            P float x0 = lmul(1.25f, float(int(i)));
-            P float x1 = lmul(1.25f, float(int(i + 1u)));
-            x0 = exp2(x0);
-            x1 = exp2(x1);
-            e0 = -1.0f + x0;
-            P float e1 = -1.0f + x1;
+            e0 = -1.0f + kSegExp2[i];
+            P float e1 = -1.0f + kSegExp2[i + 1u];
             a0 = lmul(asfloat(0x3e7851ebu), e0);                  // s1 (first lane 0x1410: the same in every lane)
             a1 = lmul(asfloat(0x3e7851ebu), e1);                  // s0 (first lane 0x1414)
             seg = fmin_c(a1, K.dist);                             // 0x1418
@@ -2284,14 +2314,10 @@ void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
 {
     uint lx = idx & 7u, ly = (idx >> 3u) & 7u;                    // console thread (v0, v1)
     views_init();
-    if (idx == 0u) { g_lds0 = 0u; g_count = 0u; }                // 0x60-0x68: thread (0, 0)
-    GroupMemoryBarrierWithGroupSync();
-    // Each host wave's own dword of the meetings: its number in the order the waves take one.
-    uint first = 0u;
-    if (WaveIsFirstLane()) InterlockedAdd(g_count, 1u, first);
-    wave_id = WaveReadLaneFirst(first);
+    uint lane_count = WaveGetLaneCount();
+    wave_id = idx / lane_count;
     meet_set = 0u;
-    wave_n = (64u + WaveGetLaneCount() - 1u) / WaveGetLaneCount();
+    wave_n = (64u + lane_count - 1u) / lane_count;
 
     // 0x2c-0x1e0: the near-plane mask's bits at the pixel and its neighbours pick the copy.
     Raw b40 = rB_40;
@@ -2312,16 +2338,27 @@ void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
     uint x1 = min(mx + 1u, wmax), y1 = min((my + 1u) >> 4u, hmax);
     uint bit0 = 1u << (my & 15u), bit1 = 1u << ((my + 1u) & 15u);
     uint path = 0u;
-    if ((asuint(mask.Load(int3(x0, y0, 0)).x) & bit0) != 0u) path = 4u;              // 0xe8
-    else if ((asuint(mask.Load(int3(x1, y0, 0)).x) & bit0) != 0u) path = 3u;         // 0x110
-    else if ((asuint(mask.Load(int3(x1, y1, 0)).x) & bit1) != 0u) path = 2u;         // 0x158
-    else if ((asuint(mask.Load(int3(x0, y1, 0)).x) & bit1) != 0u) path = 1u;         // 0x19c
+    uint m00 = asuint(mask.Load(int3(x0, y0, 0)).x);
+    if ((m00 & bit0) != 0u) path = 4u;                            // 0xe8
     else {
-        RWTexture2D<float4> o160 = ResourceDescriptorHeap[sB_160];
-        o160[uint2(px, py)] = 0.0f;                               // 0x1d4
+        uint m10 = asuint(mask.Load(int3(x1, y0, 0)).x);
+        if ((m10 & bit0) != 0u) path = 3u;                        // 0x110
+        else {
+            uint m11 = (y1 == y0) ? m10 : asuint(mask.Load(int3(x1, y1, 0)).x);
+            if ((m11 & bit1) != 0u) path = 2u;                    // 0x158
+            else {
+                uint m01 = (y1 == y0) ? m00 : asuint(mask.Load(int3(x0, y1, 0)).x);
+                if ((m01 & bit1) != 0u) path = 1u;                // 0x19c
+                else {
+                    RWTexture2D<float4> o160 = ResourceDescriptorHeap[sB_160];
+                    o160[uint2(px, py)] = 0.0f;                   // 0x1d4
+                }
+            }
+        }
     }
 
-    K = setup(lx, ly, gid);
+    if (path != 0u) K = setup(lx, ly, gid);
     // The four copies are the same code (the listing's instructions, register names aside), run in this order.
-    [loop] for (uint c = 1u; c <= 4u; c++) run_copy(path == c, lx, ly);
+    uint prev_best = 0u;
+    [loop] for (uint c = 1u; c <= 4u; c++) run_copy(path == c, lx, ly, prev_best);
 }

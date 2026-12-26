@@ -37,9 +37,10 @@
 //! bytes are compared on the CPU afterwards, as for any unordered access
 //! view): a dirty-page mask written by the shader would bound both.
 
-use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
+use crate::host::{FastMap, FastSet};
 use victory_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES};
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -73,21 +74,30 @@ struct Memory {
     copies: Vec<Option<Numbered>>,
     /// Numbered copies by their `Arc` (its address while numbered) and
     /// section ([`Numbered::section`]; `u64::MAX` for a whole copy).
-    by_shadow: HashMap<(usize, u64), u32>,
+    by_shadow: FastMap<(usize, u64), u32>,
     /// Numbers given back, free.
     free: Vec<u32>,
     /// Numbers handed out so far: each hand-out's id (`Numbered::id`).
     handed: u64,
+    /// Bounded delta log of `(handed_seq, slot_index)` updates so per-heap
+    /// descriptor runs sync O(delta) slots instead of scanning all `COPIES`.
+    slot_deltas: VecDeque<(u64, u32)>,
     /// Per host view heap (by address): the first slot of its run, the
     /// hand-out whose view each slot shows (0: the null view), and
     /// `handed` when the run was last brought up to date.
-    heaps: HashMap<usize, HeapRun>,
+    heaps: FastMap<usize, HeapRun>,
     /// The frame the faults were last read in.
     frame: u64,
     /// The frame now, for `Numbered::used`.
     now: u64,
     /// Pages asked for this frame that are not the title's memory.
-    refused: std::collections::HashSet<u64>,
+    refused: FastSet<u64>,
+    /// Pages confirmed to have no covering UAV-capable shadow at `shadow_epoch`.
+    no_shadow: FastSet<u64>,
+    /// `(shadow::opened_epoch(), pieces::shadows_gen())` when `no_shadow` was valid.
+    shadow_epoch: (u64, u64),
+    /// Reusable per-`ready()` deduplication set for candidate pages.
+    named_pages: FastSet<u64>,
 }
 
 /// A numbered copy.
@@ -208,13 +218,17 @@ impl Memory {
             entries: vec![0; dwords as usize],
             faults,
             copies: Vec::new(),
-            by_shadow: HashMap::new(),
+            by_shadow: FastMap::default(),
             free: Vec::new(),
             handed: 0,
-            heaps: HashMap::new(),
+            slot_deltas: VecDeque::with_capacity(256),
+            heaps: FastMap::default(),
             frame: u64::MAX,
             now: crate::frame::current(),
             refused: Default::default(),
+            no_shadow: Default::default(),
+            shadow_epoch: (crate::shadow::opened_epoch(), crate::pieces::shadows_gen()),
+            named_pages: Default::default(),
         })
     }
 
@@ -240,6 +254,9 @@ impl Memory {
         if self.refused.contains(&page) {
             return Err("not the title's memory");
         }
+        if self.no_shadow.contains(&page) {
+            return Err("no copy holds the page");
+        }
         // A piece's address is no memory of the process's (`crate::pieces`).
         if !crate::pieces::holds(start, PAGE) && !crate::texture::committed(start as *const u8, PAGE as usize) {
             self.refused.insert(page);
@@ -252,11 +269,13 @@ impl Memory {
             .filter(whole)
             .or_else(|| crate::shadow::find(start, PAGE).filter(whole))
         else {
+            self.no_shadow.insert(page);
             return Err("no copy holds the page");
         };
         // SAFETY: a live buffer.
         let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
         if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
+            self.no_shadow.insert(page);
             return Err("its copy cannot be written by shaders");
         }
         // A buffer of pieces: the section around the page.
@@ -282,6 +301,10 @@ impl Memory {
                     return Err("no number left for another copy");
                 };
                 self.handed += 1;
+                if self.slot_deltas.len() >= 256 {
+                    self.slot_deltas.pop_front();
+                }
+                self.slot_deltas.push_back((self.handed, n as u32));
                 self.by_shadow.insert(key, n as u32);
                 // Every page the copy holds whole, not only the one asked
                 // for: a structure is more than 64 KiB.
@@ -366,21 +389,6 @@ impl Memory {
         }
     }
 
-    /// Empties directory entry `page`: the number first, so that a shader
-    /// that sees no number reads no offset.
-    fn empty(&mut self, page: u64) {
-        let at = page as usize * 2;
-        self.entries[at] = 0;
-        self.entries[at + 1] = 0;
-        // SAFETY: inside the directory's mapping.
-        unsafe {
-            let entry = self.directory.1.add(at);
-            entry.write_volatile(0);
-            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-            entry.add(1).write_volatile(0);
-        }
-    }
-
     /// A free number (index into `copies`, whose entry is then None): a
     /// new one while there are, else one given back, else the one whose
     /// copy was named longest ago, if that was [`IDLE_FRAMES`] or more ago.
@@ -404,22 +412,64 @@ impl Memory {
         self.free.pop().map(|n| n as usize)
     }
 
-    /// Takes number `n` (an index) from its copy: the directory pages that
-    /// show it are emptied (a shader that reaches one notes a fault), the
-    /// view heaps' slots show the next copy given the number when they are
-    /// next brought up to date, and the copy is let go by its other holders
-    /// in their time.
+    /// Takes number `n` (an index) from its copy: clears all directory pages
+    /// showing it in two batched passes with a single `SeqCst` fence (avoiding
+    /// 1,000-8,000 per-page PCIe WC drains while holding the global `MEMORY` lock).
     fn give_back(&mut self, n: usize) {
         let Some(c) = self.copies.get_mut(n).and_then(Option::take) else {
             return;
         };
-        for &page in &c.pages {
-            if self.entry(u64::from(page)).0 == n as u32 + 1 {
-                self.empty(u64::from(page));
+        let num = n as u32 + 1;
+        let key = c.key();
+        let mut pages = c.pages;
+        // Pass 1: zero copy numbers first so concurrent shaders never observe (old_num, 0).
+        pages.retain(|&page| {
+            let idx = page as usize * 2;
+            if self.entries[idx] != num {
+                return false;
             }
+            self.entries[idx] = 0;
+            self.entries[idx + 1] = 0;
+            // SAFETY: `idx < MEMORY_PAGES * 2`, inside the directory mapping.
+            unsafe { self.directory.1.add(idx).write_volatile(0) };
+            true
+        });
+        if !pages.is_empty() {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            pages.sort_unstable();
+            let mut i = 0;
+            while i < pages.len() {
+                let start = pages[i];
+                let mut end = start + 1;
+                while i + 1 < pages.len() && pages[i + 1] == end {
+                    i += 1;
+                    end += 1;
+                }
+                let byte_count = (end - start) as usize * 8;
+                // SAFETY: `start..end` are all `< MEMORY_PAGES - 1`, so `[start*2 .. end*2]`
+                // lies inside the directory mapping; every copy number in this run was
+                // already zeroed before the fence, so coalesced zero bursts keep offsets
+                // and numbers zeroed cleanly over PCIe write-combined memory.
+                unsafe {
+                    std::ptr::write_bytes(
+                        self.directory.1.add(start as usize * 2).cast::<u8>(),
+                        0,
+                        byte_count,
+                    );
+                }
+                i += 1;
+            }
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
         }
-        self.by_shadow.remove(&c.key());
+        self.by_shadow.remove(&key);
         self.free.push(n as u32);
+        // Bump `handed` so per-heap descriptor runs replace the evicted slot
+        // with a null raw UAV on the next `ready()`.
+        self.handed += 1;
+        if self.slot_deltas.len() >= 256 {
+            self.slot_deltas.pop_front();
+        }
+        self.slot_deltas.push_back((self.handed, n as u32));
         GIVEN_BACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -427,15 +477,52 @@ impl Memory {
     /// copy now.
     fn take_faults(&mut self) {
         let mut pages = Vec::new();
-        for i in 1..MEMORY_FAULTS as usize {
+        let total = MEMORY_FAULTS as usize;
+        // Read slot 1 (odd index), then scan aligned 64-bit pairs to halve
+        // volatile loads across the 16 KiB fault ring.
+        if total > 1 {
             // SAFETY: inside the faults' mapping; the GPU may be writing, a
             // number missed now is written again next frame.
-            let at = unsafe { self.faults.1.add(i) };
-            // SAFETY: as above.
+            let at = unsafe { self.faults.1.add(1) };
+            // SAFETY: `at` points to slot 1 inside the live faults mapping.
             let page = unsafe { at.read_volatile() };
             if page != 0 {
                 pages.push(page);
-                // SAFETY: as above.
+                // SAFETY: `at` points to slot 1 inside the live faults mapping.
+                unsafe { at.write_volatile(0) };
+            }
+        }
+        let mut i = 2;
+        while i + 1 < total {
+            // SAFETY: `i` is even, so `self.faults.1.add(i)` is 8-byte aligned
+            // inside the faults mapping.
+            let pair_ptr = unsafe { self.faults.1.add(i).cast::<u64>() };
+            // SAFETY: `pair_ptr` is aligned and covers slots `i..i+2` in the faults mapping.
+            let pair = unsafe { pair_ptr.read_volatile() };
+            if pair != 0 {
+                let lo = pair as u32;
+                let hi = (pair >> 32) as u32;
+                if lo != 0 {
+                    pages.push(lo);
+                    // SAFETY: inside the faults' mapping.
+                    unsafe { self.faults.1.add(i).write_volatile(0) };
+                }
+                if hi != 0 {
+                    pages.push(hi);
+                    // SAFETY: inside the faults' mapping.
+                    unsafe { self.faults.1.add(i + 1).write_volatile(0) };
+                }
+            }
+            i += 2;
+        }
+        if i < total {
+            // SAFETY: inside the faults' mapping.
+            let at = unsafe { self.faults.1.add(i) };
+            // SAFETY: `at` points to slot `i < total` inside the live faults mapping.
+            let page = unsafe { at.read_volatile() };
+            if page != 0 {
+                pages.push(page);
+                // SAFETY: `at` points to slot `i < total` inside the live faults mapping.
                 unsafe { at.write_volatile(0) };
             }
         }
@@ -456,10 +543,30 @@ impl Memory {
     }
 
     /// What a dispatch names: the copy around `address` and the 4 MiB
-    /// after it.
+    /// after it (deduplicated per `ready()` call by 64 KiB page; bounds and
+    /// already-mapped directory hits short-circuit before touching `named_pages`).
     fn name(&mut self, address: u64) {
-        let _ = self.map(address);
-        let _ = self.map((address & !(CELL - 1)) + CELL);
+        let limit = u64::from(MEMORY_PAGES) - 1;
+        let mut probe = |addr: u64| {
+            let page = addr / PAGE;
+            if page >= limit {
+                return;
+            }
+            let n = self.entries[page as usize * 2];
+            if n != 0 {
+                if let Some(Some(c)) = self.copies.get(n as usize - 1) {
+                    c_used(c, self.now);
+                }
+                return;
+            }
+            if self.named_pages.insert(page) {
+                let _ = self.map(addr);
+            }
+        };
+        probe(address);
+        if let Some(next) = (address & !(CELL - 1)).checked_add(CELL) {
+            probe(next);
+        }
     }
 }
 
@@ -598,26 +705,39 @@ pub(crate) fn ready(
     let m = guard.as_mut()?;
     let frame = crate::frame::current();
     m.now = frame;
+    let cur_shadow_epoch = (crate::shadow::opened_epoch(), crate::pieces::shadows_gen());
+    if m.shadow_epoch != cur_shadow_epoch {
+        m.shadow_epoch = cur_shadow_epoch;
+        m.no_shadow.clear();
+    }
     if m.frame != frame {
         m.frame = frame;
         m.refused.clear();
         m.take_faults();
     }
+    m.named_pages.clear();
     for &address in addresses {
         m.name(address);
     }
     // A title address in two constants (low dword, then bits 32 to 39), or
     // in one in 256-byte units. A constant that only looks like one names
     // memory nothing reads; one that is not the title's memory is refused.
+    let limit_addr = u64::from(MEMORY_PAGES - 1) * PAGE;
     for (i, &c) in constants.iter().enumerate() {
         if let Some(&high) = constants.get(i + 1)
             && (1..=0xFF).contains(&high)
             && c >= 0x1_0000
         {
-            m.name(u64::from(c) | u64::from(high) << 32);
+            let addr = u64::from(c) | u64::from(high) << 32;
+            if addr < limit_addr {
+                m.name(addr);
+            }
         }
         if c >= 0x0100_0000 {
-            m.name(u64::from(c) << 8);
+            let addr = u64::from(c) << 8;
+            if addr < limit_addr {
+                m.name(addr);
+            }
         }
     }
     let key = std::ptr::from_ref(heap) as usize;
@@ -627,26 +747,51 @@ pub(crate) fn ready(
         heap.null_raw_uav_at(base);
         m.heaps.insert(key, HeapRun { base, shown: Vec::new(), handed: 0 });
     }
-    let (handed, copies) = (m.handed, &m.copies);
+    let (handed, copies, slot_deltas) = (m.handed, &m.copies, &m.slot_deltas);
     let run = m.heaps.get_mut(&key)?;
     if run.handed != handed {
-        // Slots of numbers handed out (or given back) since: the copy that
-        // has the number now, or the null view.
+        // Slots of numbers handed out (or given back) since: patch O(delta)
+        // slots when the bounded delta log covers `run.handed`, falling back
+        // to a full scan on first sync or >256 updates behind.
         run.shown.resize(copies.len(), 0);
-        for (n, c) in copies.iter().enumerate() {
-            let id = c.as_ref().map_or(0, |c| c.id);
-            if run.shown[n] == id {
-                continue;
-            }
-            match c {
-                Some(c) => {
-                    let (_, len) = c.span();
-                    let at = c.section.map_or(0, |s| s.0);
-                    heap.raw_uav_at(run.base + 1 + n as u32, &c.shadow.buffer, at, len);
+        let first_delta = slot_deltas.front().map_or(u64::MAX, |&(seq, _)| seq);
+        if run.handed != 0 && run.handed.saturating_add(1) >= first_delta {
+            for &(seq, slot) in slot_deltas {
+                if seq <= run.handed {
+                    continue;
                 }
-                None => heap.null_raw_uav_at(run.base + 1 + n as u32),
+                let n = slot as usize;
+                let Some(c) = copies.get(n) else { continue };
+                let id = c.as_ref().map_or(0, |c| c.id);
+                if run.shown[n] == id {
+                    continue;
+                }
+                match c {
+                    Some(c) => {
+                        let (_, len) = c.span();
+                        let at = c.section.map_or(0, |s| s.0);
+                        heap.raw_uav_at(run.base + 1 + n as u32, &c.shadow.buffer, at, len);
+                    }
+                    None => heap.null_raw_uav_at(run.base + 1 + n as u32),
+                }
+                run.shown[n] = id;
             }
-            run.shown[n] = id;
+        } else {
+            for (n, c) in copies.iter().enumerate() {
+                let id = c.as_ref().map_or(0, |c| c.id);
+                if run.shown[n] == id {
+                    continue;
+                }
+                match c {
+                    Some(c) => {
+                        let (_, len) = c.span();
+                        let at = c.section.map_or(0, |s| s.0);
+                        heap.raw_uav_at(run.base + 1 + n as u32, &c.shadow.buffer, at, len);
+                    }
+                    None => heap.null_raw_uav_at(run.base + 1 + n as u32),
+                }
+                run.shown[n] = id;
+            }
         }
         run.handed = handed;
     }
@@ -674,47 +819,76 @@ pub(crate) fn ready(
     // copy) reads it as it stands; the copy is brought up to date again once
     // something names it.
     let key = |kind: usize, value: u64| 3 << 62 | kind << 59 | (value as usize & ((1 << 59) - 1));
-    let looks = [(0, 2, true), (1, 3, writes)];
+    let do_refresh = list.first_use(key(0, m.handed));
+    let do_write = writes && list.first_use(key(1, m.handed));
     let now = m.now;
-    for (epoch, each, wanted) in looks {
-        if !wanted || !list.first_use(key(epoch, m.handed)) {
-            continue;
-        }
-        let count = |w: usize, bytes: u64| {
-            WHOLE[w].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            WHOLE[w + 1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
-        };
-        if each == 2 {
-            WHOLE[W_LISTS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut to_refresh: smallvec::SmallVec<[(Arc<Shadow>, u64, u64); 64]> = smallvec::SmallVec::new();
+    let mut to_write: smallvec::SmallVec<[(Arc<Shadow>, u64, u64); 64]> = smallvec::SmallVec::new();
+    let (mut lists, mut ref_n, mut ref_b, mut idle_n, mut idle_b) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    if do_refresh || do_write {
+        if do_refresh {
+            lists += 1;
         }
         for c in m.copies.iter().flatten() {
-            if !list.first_use(key(each, c.id)) {
-                continue;
-            }
-            let (start, len) = c.span();
-            if c.used.get() + IDLE_FRAMES <= now {
-                if each == 2 {
-                    count(W_IDLE, len);
+            let idle = c.used.get() + IDLE_FRAMES <= now;
+            if idle {
+                if do_refresh && list.first_use(key(4, c.id)) {
+                    idle_n += 1;
+                    idle_b += c.span().1;
                 }
                 continue;
             }
-            if each == 2 {
-                count(W_REFRESHED, len);
-                c.shadow.refresh(list, start, len, Ask::sizeless(Who::RtWhole));
-            } else if c.shadow.uploaded() {
-                // A buffer object the title made for the CPU to write and the
-                // GPU to read: that a program storing by address could reach
-                // its copy through the directory is not a write of it
-                // (counted).
-                crate::bufobj::directory_declared();
-            } else {
-                c.shadow.gpu_writes(list, start, len);
+            let (mut start, mut len) = (0u64, 0u64);
+            let mut have_span = false;
+            if do_refresh && list.first_use(key(2, c.id)) {
+                (start, len) = c.span();
+                have_span = true;
+                ref_n += 1;
+                ref_b += len;
+                to_refresh.push((c.shadow.clone(), start, len));
+            }
+            if do_write && list.first_use(key(3, c.id)) {
+                if c.shadow.uploaded() {
+                    // A buffer object the title made for the CPU to write and the
+                    // GPU to read: that a program storing by address could reach
+                    // its copy through the directory is not a write of it
+                    // (counted).
+                    crate::bufobj::directory_declared();
+                } else {
+                    if !have_span {
+                        (start, len) = c.span();
+                    }
+                    to_write.push((c.shadow.clone(), start, len));
+                }
             }
         }
     }
-    if first_read {
-        list.keep(&m.directory.0);
-        list.keep(&m.faults.0);
+    if lists != 0 {
+        WHOLE[W_LISTS].fetch_add(lists, std::sync::atomic::Ordering::Relaxed);
     }
-    Some(Ready { directory: m.directory.2, faults: m.faults.2, base })
+    if ref_n != 0 {
+        WHOLE[W_REFRESHED].fetch_add(ref_n, std::sync::atomic::Ordering::Relaxed);
+        WHOLE[W_REFRESHED + 1].fetch_add(ref_b, std::sync::atomic::Ordering::Relaxed);
+    }
+    if idle_n != 0 {
+        WHOLE[W_IDLE].fetch_add(idle_n, std::sync::atomic::Ordering::Relaxed);
+        WHOLE[W_IDLE + 1].fetch_add(idle_b, std::sync::atomic::Ordering::Relaxed);
+    }
+    let keep_dir = first_read.then(|| (m.directory.0.clone(), m.faults.0.clone()));
+    let ready = Ready { directory: m.directory.2, faults: m.faults.2, base };
+    // Release the global `MEMORY` lock before recording refreshes, write
+    // declarations, and resource keeps so parallel recording threads do not
+    // serialize on `Shadow` locks and command-list work.
+    drop(guard);
+    for (shadow, start, len) in to_refresh {
+        shadow.refresh(list, start, len, Ask::sizeless(Who::RtWhole));
+    }
+    for (shadow, start, len) in to_write {
+        shadow.gpu_writes(list, start, len);
+    }
+    if let Some((directory, faults)) = keep_dir {
+        list.keep(&directory);
+        list.keep(&faults);
+    }
+    Some(ready)
 }

@@ -89,8 +89,9 @@ fn spin_until(budget: Duration, mut ready: impl FnMut() -> bool) -> bool {
         return false;
     }
     let deadline = Instant::now() + budget;
+    let mut pauses = 8u32;
     loop {
-        for _ in 0..8 {
+        for _ in 0..pauses {
             if ready() {
                 return true;
             }
@@ -99,6 +100,7 @@ fn spin_until(budget: Duration, mut ready: impl FnMut() -> bool) -> bool {
         if Instant::now() >= deadline {
             return ready();
         }
+        pauses = (pauses * 2).min(64);
     }
 }
 
@@ -140,40 +142,45 @@ pub(crate) fn on() -> bool {
 enum Work {
     /// A detached title submission.
     Lists(crate::queue::Ahead),
-    /// A queue `Signal` or `Wait`.
+    /// A queued `Signal` (inline, zero heap allocation).
+    Signal { queue: usize, fence: crate::fence::FenceRef, value: u64 },
+    /// A queued `Wait` (inline, zero heap allocation).
+    Wait { queue: usize, fence: crate::fence::FenceRef, value: u64 },
+    /// A generic call (used by tests).
+    #[cfg(test)]
     Call(Box<dyn FnOnce() + Send>),
 }
 
-/// Pending calls in FIFO order, plus monotonic pushed/done counters.
+/// Pending calls in FIFO order, plus monotonic pushed counter and waiter state.
 struct Line {
     queue: VecDeque<(Work, Instant)>,
     pushed: u64,
-    done: u64,
+    space_waiters: usize,
+    worker_waiting: bool,
+    drain_min: u64,
 }
 
-static LINE: Mutex<Line> = Mutex::new(Line { queue: VecDeque::new(), pushed: 0, done: 0 });
-/// Signalled when work is pushed to [`LINE`].
+static LINE: Mutex<Line> = Mutex::new(Line {
+    queue: VecDeque::new(),
+    pushed: 0,
+    space_waiters: 0,
+    worker_waiting: false,
+    drain_min: u64::MAX,
+});
+/// Signalled when work is pushed to [`LINE`] while the worker is parked.
 static GIVEN: Condvar = Condvar::new();
-/// Signalled when the worker completes work (wakes drains and full-queue waiters).
+/// Signalled only when `worker()` frees slots below [`MOST_QUEUED`].
+static SPACE: Condvar = Condvar::new();
+/// Signalled only when [`DONE`] reaches the smallest active `wait_all()` target.
 static RAN: Condvar = Condvar::new();
-/// Active threads parked on [`RAN`] so the worker skips `WakeAllConditionVariable` when idle.
-static WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-/// Lock-free mirror of [`Line::pushed`] and [`Line::done`] for [`busy`] (updated under [`LINE`]).
-static PUSHED: AtomicU64 = AtomicU64::new(0);
-static DONE: AtomicU64 = AtomicU64::new(0);
+#[repr(align(64))]
+struct CachePadded<T>(T);
 
-struct WaiterGuard;
-impl WaiterGuard {
-    fn enter() -> Self {
-        WAITERS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        Self
-    }
-}
-impl Drop for WaiterGuard {
-    fn drop(&mut self) {
-        WAITERS.fetch_sub(1, std::sync::atomic::Ordering::Release);
-    }
-}
+/// Lock-free mirrors of [`Line::pushed`], [`DONE`], and [`Line::drain_min`],
+/// isolated on separate 64-byte cache lines to eliminate producer/consumer false sharing.
+static PUSHED: CachePadded<AtomicU64> = CachePadded(AtomicU64::new(0));
+static DONE: CachePadded<AtomicU64> = CachePadded(AtomicU64::new(0));
+static DRAIN_MIN: CachePadded<AtomicU64> = CachePadded(AtomicU64::new(u64::MAX));
 
 thread_local! {
     /// True on the `victory-submit-ahead` worker thread.
@@ -189,8 +196,8 @@ pub(crate) fn busy() -> bool {
     if !on() {
         return false;
     }
-    let done = DONE.load(Acquire);
-    PUSHED.load(Acquire) != done
+    let done = DONE.0.load(Acquire);
+    PUSHED.0.load(Acquire) != done
 }
 
 /// Reason the title thread drained the worker ([`drain`]).
@@ -250,19 +257,23 @@ fn push(work: Work) {
     let mut line = lock();
     if line.queue.len() >= MOST_QUEUED {
         let began = Instant::now();
-        let _waiter = WaiterGuard::enter();
+        line.space_waiters += 1;
         while line.queue.len() >= MOST_QUEUED {
-            line = RAN.wait(line).unwrap_or_else(|e| e.into_inner());
+            line = SPACE.wait(line).unwrap_or_else(|e| e.into_inner());
         }
+        line.space_waiters -= 1;
         add(FULL, 1);
         add(FULL_US, began.elapsed().as_micros() as u64);
     }
     line.queue.push_back((work, Instant::now()));
     line.pushed += 1;
-    PUSHED.store(line.pushed, std::sync::atomic::Ordering::Release);
+    PUSHED.0.store(line.pushed, std::sync::atomic::Ordering::Release);
     STATS[QUEUED_MOST].fetch_max(line.queue.len() as u64, Relaxed);
+    let notify_worker = line.worker_waiting;
     drop(line);
-    GIVEN.notify_one();
+    if notify_worker {
+        GIVEN.notify_one();
+    }
 }
 
 /// Enqueues a detached title submission (taken starting at `began`).
@@ -273,10 +284,16 @@ pub(crate) fn push_lists(ahead: crate::queue::Ahead, began: Instant) {
     add(TAKE_US, began.elapsed().as_micros() as u64);
 }
 
-/// Enqueues a queue `Signal` or `Wait` behind pending calls ([`busy`]).
-pub(crate) fn push_call(call: impl FnOnce() + Send + 'static) {
+/// Enqueues a queue `Signal` behind pending calls ([`busy`]) without heap allocation.
+pub(crate) fn push_signal(queue: usize, fence: crate::fence::FenceRef, value: u64) {
     add(OTHER, 1);
-    push(Work::Call(Box::new(call)));
+    push(Work::Signal { queue, fence, value });
+}
+
+/// Enqueues a queue `Wait` behind pending calls ([`busy`]) without heap allocation.
+pub(crate) fn push_wait(queue: usize, fence: crate::fence::FenceRef, value: u64) {
+    add(OTHER, 1);
+    push(Work::Wait { queue, fence, value });
 }
 
 /// Waits until every call enqueued before this point has run.
@@ -289,16 +306,25 @@ pub(crate) fn drain(why: Drain) {
 }
 
 fn wait_all(why: Drain) {
+    use std::sync::atomic::Ordering::SeqCst;
     let began = Instant::now();
-    let target = PUSHED.load(Acquire);
-    if DONE.load(Acquire) >= target {
+    let target = PUSHED.0.load(Acquire);
+    if DONE.0.load(Acquire) >= target {
         return;
     }
-    if !spin_until(spin_budget(), || DONE.load(Acquire) >= target) {
-        let _waiter = WaiterGuard::enter();
+    if !spin_until(spin_budget(), || DONE.0.load(Acquire) >= target) {
         let mut line = lock();
-        let target = line.pushed.max(target);
-        while line.done < target {
+        loop {
+            if DONE.0.load(Acquire) >= target {
+                break;
+            }
+            if target < line.drain_min {
+                line.drain_min = target;
+                DRAIN_MIN.0.store(target, SeqCst);
+                if DONE.0.load(SeqCst) >= target {
+                    break;
+                }
+            }
             line = RAN.wait(line).unwrap_or_else(|e| e.into_inner());
         }
     }
@@ -309,12 +335,16 @@ fn wait_all(why: Drain) {
 fn run(work: Work) {
     match work {
         Work::Lists(ahead) => ahead.run(),
+        Work::Signal { queue, fence, value } => crate::queue::run_signal(queue, fence, value),
+        Work::Wait { queue, fence, value } => crate::queue::run_wait(queue, fence, value),
+        #[cfg(test)]
         Work::Call(call) => call(),
     }
 }
 
 /// Worker loop for `victory-submit-ahead`: executes queued calls in strict FIFO order.
 fn worker() {
+    use std::sync::atomic::Ordering::SeqCst;
     WORKER.set(true);
     crate::host::frame_thread();
     // Match the title's submit thread priority so queued submissions are not delayed behind bulk workers.
@@ -323,18 +353,23 @@ fn worker() {
         use windows::Win32::System::Threading::*;
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
-    let spin = spin_budget();
+    let worker_spin = spin_budget().min(Duration::from_micros(10));
     let mut batch: Vec<(Work, Instant)> = Vec::with_capacity(16);
     loop {
         batch.clear();
-        {
+        let notify_space = {
             // Bounded adaptive spin before taking the mutex / parking on GIVEN
             // cuts OS thread-wakeup latency (~50-200 us -> <2 us) on back-to-back submissions.
-            let _ = spin_until(spin, || PUSHED.load(Acquire) != DONE.load(Relaxed));
+            let _ = spin_until(worker_spin, || PUSHED.0.load(Acquire) != DONE.0.load(Relaxed));
             let mut line = lock();
-            while line.queue.is_empty() {
-                line = GIVEN.wait(line).unwrap_or_else(|e| e.into_inner());
+            if line.queue.is_empty() {
+                line.worker_waiting = true;
+                while line.queue.is_empty() {
+                    line = GIVEN.wait(line).unwrap_or_else(|e| e.into_inner());
+                }
+                line.worker_waiting = false;
             }
+            let was_full = line.queue.len() >= MOST_QUEUED;
             // Drain up to 16 queued items under a single lock acquisition.
             while batch.len() < 16 {
                 let Some(item) = line.queue.pop_front() else {
@@ -342,8 +377,11 @@ fn worker() {
                 };
                 batch.push(item);
             }
+            was_full && line.queue.len() < MOST_QUEUED && line.space_waiters > 0
+        };
+        if notify_space {
+            SPACE.notify_all();
         }
-        let ran = batch.len() as u64;
         for (work, at) in batch.drain(..) {
             let delay = at.elapsed().as_micros() as u64;
             add(RUNS, 1);
@@ -359,14 +397,18 @@ fn worker() {
                 std::process::abort();
             }
             add(RUN_US, began.elapsed().as_micros() as u64);
-        }
-        {
-            let mut line = lock();
-            line.done += ran;
-            DONE.store(line.done, std::sync::atomic::Ordering::Release);
-        }
-        if WAITERS.load(Acquire) > 0 {
-            RAN.notify_all();
+            // Publish each item's completion immediately; only lock `LINE` and
+            // notify `RAN` when `done` reaches the smallest active `wait_all()` target.
+            let done = DONE.0.fetch_add(1, SeqCst) + 1;
+            if done >= DRAIN_MIN.0.load(SeqCst) {
+                let mut line = lock();
+                if done >= line.drain_min {
+                    line.drain_min = u64::MAX;
+                    DRAIN_MIN.0.store(u64::MAX, SeqCst);
+                    drop(line);
+                    RAN.notify_all();
+                }
+            }
         }
     }
 }

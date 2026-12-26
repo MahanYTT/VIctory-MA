@@ -517,24 +517,27 @@ pub fn record_mouse_counts(dx: i32, dy: i32) {
     if !active() || (dx == 0 && dy == 0) || look_locked() {
         return;
     }
+    let ts = now_ns();
     let mut tracker = POSE.lock().unwrap_or_else(|e| e.into_inner());
     let (x, y) = tracker.live_mouse;
-    tracker.push_mouse(now_ns(), x + i64::from(dx), y + i64::from(dy));
+    tracker.push_mouse(ts, x + i64::from(dx), y + i64::from(dy));
 }
 
 pub fn mark_input_consumed(scale: [f32; 2]) {
     if active() {
+        let ts = now_ns();
         let mut tracker = POSE.lock().unwrap_or_else(|e| e.into_inner());
         tracker.consumed.scale = scale.map(f64::from);
-        tracker.consume_mouse(now_ns());
+        tracker.consume_mouse(ts);
     }
 }
 
 pub fn discard_mouse() {
     if active() {
+        let ts = now_ns();
         let mut tracker = POSE.lock().unwrap_or_else(|e| e.into_inner());
         if tracker.live_mouse != (tracker.consumed.mouse_x, tracker.consumed.mouse_y) {
-            tracker.consume_mouse(now_ns());
+            tracker.consume_mouse(ts);
             GENERATION.fetch_add(1, Ordering::AcqRel);
         }
     }
@@ -568,10 +571,11 @@ pub fn record_stick(rx: f32, ry: f32) {
     if !active() || look_locked() {
         return;
     }
+    let ts = now_ns();
     let mut tracker = POSE.lock().unwrap_or_else(|e| e.into_inner());
     if active() && !look_locked() {
         let generation = GENERATION.load(Ordering::Acquire);
-        tracker.integrate_stick(now_ns(), generation, rx, ry);
+        tracker.integrate_stick(ts, generation, rx, ry);
     }
 }
 
@@ -1746,11 +1750,31 @@ impl<T, F: PartialEq> Sample<T, F> {
     }
 }
 
+/// Fast lock-free flag avoiding `ENGINE.lock()` in `finish_direct`/`finish_private`
+/// whenever no GPU timestamp sample is currently pending.
+static TIMER_PENDING: AtomicBool = AtomicBool::new(false);
+
 struct GpuTimer {
     heap: ID3D12QueryHeap,
     readback: ID3D12Resource,
+    /// Persistently mapped pointer to two `u64` timestamps in `readback`.
+    mapped: *const [u64; 2],
     freq: u64,
     pending: Option<Sample<Ticket, ID3D12Fence>>,
+}
+
+// SAFETY: `mapped` points into a permanently mapped D3D12 readback buffer owned
+// by `readback` and accessed strictly under `ENGINE` mutex after fence completion.
+unsafe impl Send for GpuTimer {}
+
+impl Drop for GpuTimer {
+    fn drop(&mut self) {
+        if !self.mapped.is_null() {
+            // SAFETY: `readback` was mapped once in `GpuTimer::new` and stays alive until here.
+            unsafe { self.readback.Unmap(0, Some(&D3D12_RANGE::default())) };
+            self.mapped = std::ptr::null();
+        }
+    }
 }
 
 fn sample_us([start, end]: [u64; 2], freq: u64) -> Option<u32> {
@@ -1774,7 +1798,17 @@ impl GpuTimer {
         unsafe { host.device.CreateQueryHeap(&qdesc, &mut heap) }.ok()?;
         let heap = heap?;
         let readback = host.read_back_buffer(crate::hostmem::Pool::FrameGen, 16)?;
-        Some(Self { heap, readback, freq, pending: None })
+        let mut ptr = std::ptr::null_mut();
+        // SAFETY: persistently map the 16-byte readback buffer (CPU read-only)
+        // to avoid per-harvest `Map`/`Unmap` kernel calls.
+        let mapped = unsafe {
+            if readback.Map(0, None, Some(&mut ptr)).is_ok() && !ptr.is_null() {
+                ptr.cast::<[u64; 2]>() as *const [u64; 2]
+            } else {
+                std::ptr::null()
+            }
+        };
+        Some(Self { heap, readback, mapped, freq, pending: None })
     }
 
     fn reserve(&mut self, serial: u64, path: WarpPath, generation: u64) -> Option<Arc<Ticket>> {
@@ -1784,6 +1818,7 @@ impl GpuTimer {
             }
             // A private recording abandoned before submission.
             self.pending = None;
+            TIMER_PENDING.store(false, Ordering::Release);
         }
         let ticket = Arc::new(Ticket {
             serial,
@@ -1801,13 +1836,18 @@ impl GpuTimer {
                 Gate::Reserved
             },
         });
+        TIMER_PENDING.store(true, Ordering::Release);
         Some(ticket)
     }
 
     // Called exactly once after the matching completion proof, before the
     // private work hold is dropped. Failure consumes the sample too.
     fn harvest(&mut self) {
-        let Some(sample) = self.pending.take() else { return };
+        let Some(sample) = self.pending.take() else {
+            TIMER_PENDING.store(false, Ordering::Release);
+            return;
+        };
+        TIMER_PENDING.store(false, Ordering::Release);
         let generation = GENERATION.load(Ordering::Acquire);
         if let Some(us) = sample.read(generation, || self.read_ticks(), self.freq) {
             let _publication = TIMING_PUBLICATION.lock().unwrap_or_else(|e| e.into_inner());
@@ -1818,6 +1858,10 @@ impl GpuTimer {
     }
 
     fn read_ticks(&self) -> Option<[u64; 2]> {
+        if !self.mapped.is_null() {
+            // SAFETY: completed resolve into persistently mapped 16-byte readback buffer.
+            return Some(unsafe { self.mapped.read_unaligned() });
+        }
         let range = D3D12_RANGE { Begin: 0, End: 16 };
         let mut ptr = std::ptr::null_mut();
         // SAFETY: completed resolve into a buffer of two timestamps.
@@ -1880,6 +1924,7 @@ impl WarpWork {
                     sample.gate = Gate::Private { owner: fence.clone(), sent };
                 } else {
                     timer.pending = None;
+                    TIMER_PENDING.store(false, Ordering::Release);
                 }
             }
         });
@@ -1896,6 +1941,9 @@ fn with_timer(f: impl FnOnce(&mut GpuTimer)) {
 }
 
 pub(crate) fn finish_private(fence: &ID3D12Fence, finished: u64) {
+    if !TIMER_PENDING.load(Ordering::Acquire) {
+        return;
+    }
     with_timer(|timer| {
         if timer.pending.as_ref().is_some_and(|s| s.gate.private_ready(fence, finished)) {
             timer.harvest();
@@ -1904,20 +1952,46 @@ pub(crate) fn finish_private(fence: &ID3D12Fence, finished: u64) {
 }
 
 pub(crate) fn finish_direct(host: &Host) {
+    if !TIMER_PENDING.load(Ordering::Acquire) {
+        return;
+    }
+    let ready = {
+        let Some(engine) = ENGINE.get() else { return };
+        let mut engine = engine.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(timer) = &mut engine.timer else { return };
+        let Some(sample) = &mut timer.pending else {
+            TIMER_PENDING.store(false, Ordering::Release);
+            return;
+        };
+        sample.gate.direct_ready(
+            sample.ticket.upgrade().is_some(),
+            crate::host::started(),
+            crate::host::finished(),
+        )
+    };
+    if !ready {
+        return;
+    }
+    // Check device removal outside `ENGINE` lock.
+    // SAFETY: a host flight number does not encode device removal.
+    if let Err(error) = unsafe { host.device.GetDeviceRemovedReason() } {
+        crate::host::fail(format_args!("frame warp direct timestamp: device removed ({error})"));
+    }
     with_timer(|timer| {
-        let Some(sample) = &mut timer.pending else { return };
-        if sample.gate.direct_ready(sample.ticket.upgrade().is_some(), crate::host::started(), crate::host::finished()) {
-            // SAFETY: a host flight number does not encode device removal.
-            if let Err(error) = unsafe { host.device.GetDeviceRemovedReason() } {
-                crate::host::fail(format_args!("frame warp direct timestamp: device removed ({error})"));
-            }
+        if timer.pending.as_ref().is_some_and(|s| matches!(s.gate, Gate::Direct { .. })) {
             timer.harvest();
         }
     });
 }
 
 pub(crate) fn discard_timing() {
-    with_timer(|timer| timer.pending = None);
+    if !TIMER_PENDING.load(Ordering::Acquire) {
+        return;
+    }
+    with_timer(|timer| {
+        timer.pending = None;
+        TIMER_PENDING.store(false, Ordering::Release);
+    });
 }
 
 struct FrameWarpEngine {

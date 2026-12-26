@@ -108,25 +108,41 @@ mod event_pool {
         debug_assert!(capacity > 0 && capacity < 64);
         let valid_bits = (1u64 << capacity) - 1;
         let mut spins = 0u32;
+        let mut cas_fails = 0u32;
+        let mut cur = mask.load(Ordering::Relaxed);
         loop {
-            let cur = mask.load(Ordering::Acquire);
             let available = cur & valid_bits;
             if available == 0 {
                 spins = spins.wrapping_add(1);
-                if spins < 64 {
+                if spins < 128 {
                     std::hint::spin_loop();
-                } else {
+                } else if spins < 512 {
                     std::thread::yield_now();
+                } else {
+                    // Genuine prolonged exhaustion: still avoid pegging 100% CPU forever.
+                    std::thread::sleep(std::time::Duration::from_millis(1));
                 }
+                cur = mask.load(Ordering::Relaxed);
                 continue;
             }
-            let idx = available.trailing_zeros();
+            // Keep lowest free bit when uncontended; scatter retries across disjoint
+            // free bits to avoid multi-core CAS herds on the same bit.
+            let idx = if cas_fails == 0 {
+                available.trailing_zeros()
+            } else {
+                let rot = (cas_fails.wrapping_mul(7)) & 63;
+                (available.rotate_right(rot).trailing_zeros() + rot) & 63
+            };
             let next = cur & !(1u64 << idx);
-            if mask
-                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return table + (idx as usize) * stride;
+            match mask.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => return table + (idx as usize) * stride,
+                Err(now) => {
+                    cas_fails = cas_fails.wrapping_add(1);
+                    for _ in 0..(1u32 << cas_fails.min(5)) {
+                        std::hint::spin_loop();
+                    }
+                    cur = if cas_fails <= 2 { now } else { mask.load(Ordering::Relaxed) };
+                }
             }
         }
     }
@@ -384,9 +400,6 @@ mod x3d_fixes {
         static CS_INIT: Once = Once::new();
         static PENDING: AtomicUsize = AtomicUsize::new(0);
         static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
-        static CALLS: AtomicU64 = AtomicU64::new(0);
-        #[cfg(windows)]
-        static WAITS: AtomicU64 = AtomicU64::new(0);
 
         pub(crate) fn critical_section() -> *mut CriticalSection {
             CS_INIT.call_once(|| {
@@ -397,6 +410,11 @@ mod x3d_fixes {
                     InitializeCriticalSectionAndSpinCount(slot, 4000);
                 }
             });
+            CS.0.get().cast::<CriticalSection>()
+        }
+
+        #[inline(always)]
+        fn cs_ptr() -> *mut CriticalSection {
             CS.0.get().cast::<CriticalSection>()
         }
 
@@ -412,17 +430,18 @@ mod x3d_fixes {
         }
 
         fn empty(slot_idx: u32) -> bool {
-            let pending = PENDING.load(Ordering::Relaxed) as *const *const u32;
+            let pending = PENDING.load(Ordering::Relaxed) as *mut usize;
             if pending.is_null() {
                 return false;
             }
-            // SAFETY: verified title bitset global (`+0x77A_CCD8`), indexed as retail code does.
+            // SAFETY: verified title bitset global (`+0x77A_CCD8`), read atomically so
+            // unsynchronized fast-path probes do not incur a formal Rust data race.
             let word = unsafe {
-                let table = pending.read();
+                let table = AtomicUsize::from_ptr(pending).load(Ordering::Acquire) as *mut u32;
                 if table.is_null() {
                     return false;
                 }
-                table.add(slot_idx as usize >> 5).read()
+                AtomicU32::from_ptr(table.add(slot_idx as usize >> 5)).load(Ordering::Acquire)
             };
             (word >> (slot_idx & 31)) & 1 == 0
         }
@@ -431,17 +450,16 @@ mod x3d_fixes {
             if empty(slot_idx) {
                 return;
             }
-            let cs = critical_section();
+            // `install()` already ran `critical_section()` before placing the detour.
+            let cs = cs_ptr();
             #[cfg(windows)]
             // SAFETY: initialized once before detour; natively recursive on the owning thread.
             unsafe {
                 if TryEnterCriticalSection(cs) == 0 {
-                    WAITS.fetch_add(1, Ordering::Relaxed);
                     EnterCriticalSection(cs);
                 }
             }
             let _guard = CsGuard(cs);
-            CALLS.fetch_add(1, Ordering::Relaxed);
             // SAFETY: `detour` published the relocated entry before patching.
             let orig: extern "system" fn(u32) =
                 unsafe { std::mem::transmute(ORIGINAL.load(Ordering::Acquire)) };
@@ -764,6 +782,26 @@ mod vehicle_lod {
         max_extra_entries(cam_count).saturating_sub(1)
     }
 
+    #[inline(always)]
+    fn key_parts(entry: &[u8; EXTRA_ENTRY_STRIDE]) -> (u64, u64, u32, u8) {
+        (
+            u64::from_ne_bytes(entry[0..8].try_into().unwrap()),
+            u64::from_ne_bytes(entry[8..16].try_into().unwrap()),
+            u32::from_ne_bytes(entry[16..20].try_into().unwrap()),
+            entry[20],
+        )
+    }
+
+    #[inline(always)]
+    fn key_hash(k: (u64, u64, u32, u8)) -> usize {
+        let mut h = k.0.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ k.1.rotate_left(17)
+            ^ u64::from(k.2).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+            ^ u64::from(k.3);
+        h ^= h >> 32;
+        (h as usize) & 63
+    }
+
     /// Deduplicates `entries` in-place by their 21-byte semantic payload, keeping at most
     /// `max_extra` most recent distinct entries in chronological order.
     pub(super) fn compact_extra_entries(
@@ -777,20 +815,42 @@ mod vehicle_lod {
         if cap == 0 {
             return 0;
         }
-        let mut kept = [[0u8; EXTRA_ENTRY_STRIDE]; MAX_SAFE_EXTRA];
+        const _: () = assert!(EXTRA_KEY_LEN == 21 && MAX_SAFE_EXTRA < 64);
+        let mut slots = [u8::MAX; 64];
+        let mut kept = [const {
+            std::mem::MaybeUninit::<[u8; EXTRA_ENTRY_STRIDE]>::uninit()
+        }; MAX_SAFE_EXTRA];
         let mut kept_len = 0usize;
         for entry in entries.iter().rev() {
-            let key = &entry[..EXTRA_KEY_LEN];
-            if !kept[..kept_len].iter().any(|k| &k[..EXTRA_KEY_LEN] == key) {
-                kept[kept_len] = *entry;
+            let key = key_parts(entry);
+            let mut pos = key_hash(key);
+            let mut found = false;
+            loop {
+                let idx = slots[pos];
+                if idx == u8::MAX {
+                    break;
+                }
+                // SAFETY: `slots[pos]` only stores indices `< kept_len`, initialized below.
+                let existing = unsafe { kept[usize::from(idx)].assume_init_ref() };
+                if key_parts(existing) == key {
+                    found = true;
+                    break;
+                }
+                pos = (pos + 1) & 63;
+            }
+            if !found {
+                slots[pos] = kept_len as u8;
+                kept[kept_len].write(*entry);
                 kept_len += 1;
                 if kept_len == cap {
                     break;
                 }
             }
         }
-        kept[..kept_len].reverse();
-        entries[..kept_len].copy_from_slice(&kept[..kept_len]);
+        for i in 0..kept_len {
+            // SAFETY: indices `0..kept_len` were initialized above.
+            entries[kept_len - 1 - i] = unsafe { kept[i].assume_init() };
+        }
         kept_len
     }
 
@@ -1008,7 +1068,6 @@ mod entity_lookup {
 
 /// 5. Linearizes all four subsystems controlling `g_bAllowImmediateTaskDelete` (`+0x6C6_FA55`).
 mod task_delete_sync {
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
     use crate::patch_util::{holds, matches_blake3, within};
@@ -1070,62 +1129,80 @@ mod task_delete_sync {
     const SCOPED_LEAVE_CALL_RVA: usize = 0x5BA_6F7F;
     const SCOPED_LEAVE_CALL_BYTES: [u8; 5] = [0xE8, 0x9C, 0x76, 0x64, 0xFF];
 
-    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-    struct GateState {
-        dag_holds: u32,
-        ped_ai_phase0: bool,
-        sim_dag_disable: bool,
-        scoped_holds: u32,
-    }
+    const LOCKED: u64 = 1 << 0;
+    const SYNCED: u64 = 1 << 1;
+    const PED_AI: u64 = 1 << 2;
+    const SIM_DAG: u64 = 1 << 3;
+    const DAG_SHIFT: u32 = 4;
+    const SCOPED_SHIFT: u32 = 34;
+    const COUNT_MAX: u32 = (1 << 30) - 1;
+    const COUNT_MASK: u64 = COUNT_MAX as u64;
+    const BLOCK_MASK: u64 =
+        PED_AI | SIM_DAG | (COUNT_MASK << DAG_SHIFT) | (COUNT_MASK << SCOPED_SHIFT);
 
-    impl GateState {
-        const fn new() -> Self {
-            Self {
-                dag_holds: 0,
-                ped_ai_phase0: false,
-                sim_dag_disable: false,
-                scoped_holds: 0,
-            }
-        }
-        #[inline]
-        const fn allows_immediate_delete(&self) -> bool {
-            self.dag_holds == 0
-                && !self.ped_ai_phase0
-                && !self.sim_dag_disable
-                && self.scoped_holds == 0
-        }
-        #[inline]
-        const fn sim_dag_disables(flags: u32) -> bool {
-            (flags & 0x3) == 0x3
-        }
-    }
+    #[repr(align(64))]
+    struct AlignedAtomicU64(AtomicU64);
 
     pub(super) struct Gate {
-        state: Mutex<GateState>,
-        underflows: AtomicU64,
+        state: AlignedAtomicU64,
+        underflows: AlignedAtomicU64,
     }
 
     impl Gate {
         pub(super) const fn new() -> Self {
             Self {
-                state: Mutex::new(GateState::new()),
-                underflows: AtomicU64::new(0),
+                state: AlignedAtomicU64(AtomicU64::new(0)),
+                underflows: AlignedAtomicU64(AtomicU64::new(0)),
             }
         }
 
+        #[inline]
+        const fn sim_dag_disables(flags: u32) -> bool {
+            (flags & 0x3) == 0x3
+        }
+
+        #[inline]
         fn update(
             &self,
             flag: &AtomicU8,
             refcount: &AtomicU32,
-            mutate: impl FnOnce(&mut GateState) -> bool,
+            mutate: impl FnOnce(u64) -> (u64, bool),
         ) {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let underflow = mutate(&mut guard);
-            refcount.store(guard.dag_holds, Ordering::Release);
-            flag.store(u8::from(guard.allows_immediate_delete()), Ordering::Release);
-            drop(guard);
+            let mut spins = 0u32;
+            let cur = loop {
+                let s = self.state.0.load(Ordering::Relaxed);
+                if s & LOCKED == 0
+                    && self
+                        .state
+                        .0
+                        .compare_exchange_weak(s, s | LOCKED, Ordering::Acquire, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    break s;
+                }
+                spins = spins.wrapping_add(1);
+                if spins < 64 {
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
+            };
+            let was_synced = cur & SYNCED != 0;
+            let prev_dag = (cur >> DAG_SHIFT) & COUNT_MASK;
+            let prev_allow = (cur & BLOCK_MASK) == 0;
+            let (mut next, underflow) = mutate(cur);
+            let new_dag = (next >> DAG_SHIFT) & COUNT_MASK;
+            let new_allow = (next & BLOCK_MASK) == 0;
+            if !was_synced || new_dag != prev_dag {
+                refcount.store(new_dag as u32, Ordering::Release);
+            }
+            if !was_synced || new_allow != prev_allow {
+                flag.store(u8::from(new_allow), Ordering::Release);
+            }
+            next = (next | SYNCED) & !LOCKED;
+            self.state.0.store(next, Ordering::Release);
             if underflow {
-                let count = self.underflows.fetch_add(1, Ordering::Relaxed) + 1;
+                let count = self.underflows.0.fetch_add(1, Ordering::Relaxed) + 1;
                 if count == 1 || count.is_power_of_two() {
                     tracing::warn!(
                         count,
@@ -1137,51 +1214,47 @@ mod task_delete_sync {
 
         pub(super) fn dag_acquire(&self, flag: &AtomicU8, refcount: &AtomicU32) {
             self.update(flag, refcount, |s| {
-                s.dag_holds = s.dag_holds.saturating_add(1);
-                false
+                let cur = ((s >> DAG_SHIFT) & COUNT_MASK) as u32;
+                let next = cur.saturating_add(1).min(COUNT_MAX);
+                ((s & !(COUNT_MASK << DAG_SHIFT)) | (u64::from(next) << DAG_SHIFT), false)
             });
         }
         pub(super) fn dag_release(&self, flag: &AtomicU8, refcount: &AtomicU32) {
             self.update(flag, refcount, |s| {
-                if let Some(next) = s.dag_holds.checked_sub(1) {
-                    s.dag_holds = next;
-                    false
+                let cur = ((s >> DAG_SHIFT) & COUNT_MASK) as u32;
+                if let Some(next) = cur.checked_sub(1) {
+                    ((s & !(COUNT_MASK << DAG_SHIFT)) | (u64::from(next) << DAG_SHIFT), false)
                 } else {
-                    true
+                    (s, true)
                 }
             });
         }
         pub(super) fn ped_ai_enter(&self, flag: &AtomicU8, refcount: &AtomicU32) {
-            self.update(flag, refcount, |s| {
-                s.ped_ai_phase0 = true;
-                false
-            });
+            self.update(flag, refcount, |s| (s | PED_AI, false));
         }
         pub(super) fn ped_ai_leave(&self, flag: &AtomicU8, refcount: &AtomicU32) {
-            self.update(flag, refcount, |s| {
-                s.ped_ai_phase0 = false;
-                false
-            });
+            self.update(flag, refcount, |s| (s & !PED_AI, false));
         }
         pub(super) fn sim_dag_set_flags(&self, flag: &AtomicU8, refcount: &AtomicU32, flags: u32) {
+            let disable = Self::sim_dag_disables(flags);
             self.update(flag, refcount, |s| {
-                s.sim_dag_disable = GateState::sim_dag_disables(flags);
-                false
+                (if disable { s | SIM_DAG } else { s & !SIM_DAG }, false)
             });
         }
         pub(super) fn scoped_acquire(&self, flag: &AtomicU8, refcount: &AtomicU32) {
             self.update(flag, refcount, |s| {
-                s.scoped_holds = s.scoped_holds.saturating_add(1);
-                false
+                let cur = ((s >> SCOPED_SHIFT) & COUNT_MASK) as u32;
+                let next = cur.saturating_add(1).min(COUNT_MAX);
+                ((s & !(COUNT_MASK << SCOPED_SHIFT)) | (u64::from(next) << SCOPED_SHIFT), false)
             });
         }
         pub(super) fn scoped_release(&self, flag: &AtomicU8, refcount: &AtomicU32) {
             self.update(flag, refcount, |s| {
-                if let Some(next) = s.scoped_holds.checked_sub(1) {
-                    s.scoped_holds = next;
-                    false
+                let cur = ((s >> SCOPED_SHIFT) & COUNT_MASK) as u32;
+                if let Some(next) = cur.checked_sub(1) {
+                    ((s & !(COUNT_MASK << SCOPED_SHIFT)) | (u64::from(next) << SCOPED_SHIFT), false)
                 } else {
-                    true
+                    (s, true)
                 }
             });
         }
@@ -1191,10 +1264,10 @@ mod task_delete_sync {
     static FLAG_ADDR: AtomicUsize = AtomicUsize::new(0);
     static REFCOUNT_ADDR: AtomicUsize = AtomicUsize::new(0);
 
-    #[inline]
+    #[inline(always)]
     fn guest_targets() -> (&'static AtomicU8, &'static AtomicU32) {
-        let flag_ptr = FLAG_ADDR.load(Ordering::Acquire) as *mut u8;
-        let refcount_ptr = REFCOUNT_ADDR.load(Ordering::Acquire) as *mut u32;
+        let flag_ptr = FLAG_ADDR.load(Ordering::Relaxed) as *mut u8;
+        let refcount_ptr = REFCOUNT_ADDR.load(Ordering::Relaxed) as *mut u32;
         // SAFETY: verified aligned globals inside mapped image published before patching.
         unsafe {
             (

@@ -266,7 +266,10 @@ fn count(queue: usize, at: usize) {
     COUNTS[queue][at].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-static LAST_COMPUTE_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+#[repr(align(64))]
+struct PaddedFrame(std::sync::atomic::AtomicU64);
+
+static LAST_COMPUTE_FRAME: PaddedFrame = PaddedFrame(std::sync::atomic::AtomicU64::new(u64::MAX));
 
 fn recent_compute(frame: u64, last: u64) -> bool {
     frame.checked_sub(last).is_some_and(|age| age <= 4)
@@ -277,7 +280,7 @@ pub(crate) fn split_async_prelude() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| async_compute() && !std::env::var("VICTORY_ASYNC_PRELUDE_SPLIT")
         .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")))
-        && recent_compute(crate::frame::current(), LAST_COMPUTE_FRAME.load(std::sync::atomic::Ordering::Relaxed))
+        && recent_compute(crate::frame::current(), LAST_COMPUTE_FRAME.0.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 #[test]
@@ -291,7 +294,10 @@ fn async_prelude_requires_recent_compute() {
 /// A submission is prepared for host queue `queue`.
 pub(crate) fn submitted(queue: usize) {
     if queue == COMPUTE {
-        LAST_COMPUTE_FRAME.store(crate::frame::current(), std::sync::atomic::Ordering::Relaxed);
+        let frame = crate::frame::current();
+        if LAST_COMPUTE_FRAME.0.load(std::sync::atomic::Ordering::Relaxed) != frame {
+            LAST_COMPUTE_FRAME.0.store(frame, std::sync::atomic::Ordering::Relaxed);
+        }
     }
     #[cfg(feature = "diagnostics")]
     count(queue, 0);

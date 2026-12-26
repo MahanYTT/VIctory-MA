@@ -1825,17 +1825,16 @@ void comp_main()
                 {
                     RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                     RayDesc rq_ray = { rq_origin, 0.0f, rq_direction, rq_tmax };
-                    rq.TraceRayInline(scene, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xC0u, rq_ray);
-                    while (rq.Proceed())
-                    {
-                    }
+                    rq.TraceRayInline(scene, 0u, 0xC0u, rq_ray);
+                    rq.Proceed();
                     rq_hit = rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
-                    rq_t = rq.CommittedRayT();
+                    if (rq_hit)
+                    {
+                        rq_t = rq.CommittedRayT();
+                    }
                 }
                 uint _5017 = rq_hit ? asuint(rq_t) : _2224;
-                uint _5018 = rq_hit ? 1u : 0u;
-                uint _5019 = 0u;
-                bool _5028 = (65534u < _5019) || (0u != ((0u != _5018) ? ((4u > (4u & _5018)) ? 1u : 2u) : 0u));
+                bool _5028 = rq_hit;
                 _6462 = _1909;
                 _6463 = (_1917 || _5028) ? 0u : 1065353216u;
                 _6464 = _5028 ? _5017 : 3296329728u;

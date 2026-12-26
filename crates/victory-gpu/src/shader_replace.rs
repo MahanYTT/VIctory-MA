@@ -537,7 +537,17 @@ fn files() -> &'static Replacements {
 /// and `.interface`), for the pipeline warm manifest (`pipeline::manifest`).
 pub(crate) fn identity() -> [u8; 32] {
     match FOLDER.get() {
-        Some(Ok(files)) => files.identity_with_sharp(crate::host::shadow_od(), sharp_sun_shadows_enabled()),
+        Some(Ok(files)) => {
+            static CACHE: [[[OnceLock<[u8; 32]>; 2]; 2]; 2] = [
+                [[OnceLock::new(), OnceLock::new()], [OnceLock::new(), OnceLock::new()]],
+                [[OnceLock::new(), OnceLock::new()], [OnceLock::new(), OnceLock::new()]],
+            ];
+            let use_od = crate::host::shadow_od();
+            let sharp = sharp_sun_shadows_enabled();
+            let promote = victory_shader::emit::promote_bindings_enabled();
+            *CACHE[usize::from(use_od)][usize::from(sharp)][usize::from(promote)]
+                .get_or_init(|| files.identity_with_sharp(use_od, sharp))
+        }
         _ => *blake3::hash(b"no shader replacements").as_bytes(),
     }
 }
@@ -556,8 +566,13 @@ impl Replacements {
 
     fn active_with_sharp(&self, key: ReplacementKey, use_od: bool, sharp_sun_shadows: bool) -> Option<&File> {
         let lookup = sharp_sun_shadow_target(key, sharp_sun_shadows);
-        let base = self.files.get(&lookup).or_else(|| (lookup != key).then(|| self.files.get(&key)).flatten())?;
-        let key = if self.files.contains_key(&lookup) { lookup } else { key };
+        let (key, base) = if let Some(found) = self.files.get(&lookup) {
+            (lookup, found)
+        } else if lookup != key {
+            (key, self.files.get(&key)?)
+        } else {
+            return None;
+        };
         if base.uses_promoted_bindings() && !victory_shader::emit::promote_bindings_enabled() {
             return None;
         }
@@ -570,7 +585,7 @@ impl Replacements {
         ) {
             return None;
         }
-        if !self.needs_sidecar(key, use_od) {
+        if !(key == SHADOW && use_od && !structured_shadow(&base.bytes)) {
             return Some(base);
         }
         self.shadow_od
@@ -920,7 +935,10 @@ fn read_embedded() -> Result<Replacements, String> {
         refused,
         "shader replacements: embedded bundle read"
     );
-    Ok(Replacements { files, shadow_od: OnceLock::new() })
+    Ok(Replacements {
+        files,
+        shadow_od: OnceLock::new(),
+    })
 }
 
 fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
@@ -932,7 +950,10 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
     for entry in entries {
         let entry = entry.map_err(|e| format!("reading {}: {e}", dir.display()))?;
         let path = entry.path();
-        if path.is_file() && !path.file_name().and_then(|n| n.to_str()).is_some_and(retired) {
+        let is_file = entry
+            .file_type()
+            .is_ok_and(|t| t.is_file() || (t.is_symlink() && path.is_file()));
+        if is_file && !path.file_name().and_then(|n| n.to_str()).is_some_and(retired) {
             paths.push(path);
         }
     }
@@ -1143,7 +1164,10 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
         refused,
         "shader replacements: folder read"
     );
-    Ok(Replacements { files, shadow_od: OnceLock::new() })
+    Ok(Replacements {
+        files,
+        shadow_od: OnceLock::new(),
+    })
 }
 
 /// The (hash, stage name, stage) a file of the folder is for, by its name:
