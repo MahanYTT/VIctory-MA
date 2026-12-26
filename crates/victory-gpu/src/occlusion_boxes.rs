@@ -1105,6 +1105,7 @@ struct ActiveReadback {
 pub(crate) struct Batcher {
     draws: Vec<BoxDraw>,
     state: Option<BatchState>,
+    open_pso: Option<ID3D12PipelineState>,
     active_list_id: u64,
     counter: Option<Arc<CounterLease>>,
     counter_used_on_list: bool,
@@ -1238,17 +1239,16 @@ impl Batcher {
             *flushed |= self.flush(list);
             return false;
         };
-        if pipes.graphics_pso(&host.device, state.pso).is_none() {
-            *flushed |= self.flush(list);
-            return false;
-        }
-        if let Some(cur) = self.state
-            && (cur != state || self.draws.len() >= MAX_BATCH)
-        {
+        let need_new_batch = self.state != Some(state) || self.draws.len() >= MAX_BATCH;
+        if need_new_batch && self.state.is_some() {
             *flushed |= self.flush(list);
         }
         if self.state.is_none() {
+            let Some(pso) = pipes.graphics_pso(&host.device, state.pso) else {
+                return false;
+            };
             self.state = Some(state);
+            self.open_pso = Some(pso);
         }
         self.draws.push(draw);
         if self.draws.len() >= MAX_BATCH {
@@ -1368,6 +1368,7 @@ impl Batcher {
     /// contract), or `false` if the batch was empty or fell back cleanly.
     #[allow(dead_code)]
     pub(crate) fn flush(&mut self, list: &HostList) -> bool {
+        let cached_pso = self.open_pso.take();
         let Some(state) = self.state.take() else {
             self.draws.clear();
             return false;
@@ -1391,7 +1392,7 @@ impl Batcher {
             Self::fail_safe_answers(list, draws);
             return false;
         };
-        let Some(pso) = pipes.graphics_pso(&host.device, state.pso) else {
+        let Some(pso) = cached_pso.or_else(|| pipes.graphics_pso(&host.device, state.pso)) else {
             Self::fail_safe_answers(list, draws);
             return false;
         };
@@ -1461,14 +1462,8 @@ impl Batcher {
             emit_buffer_barrier(
                 list,
                 &counter.resource,
-                [
-                    SYNC_COMPUTE_SHADING | SYNC_COPY,
-                    SYNC_PIXEL_SHADING | SYNC_COMPUTE_SHADING,
-                ],
-                [
-                    ACCESS_UNORDERED_ACCESS | ACCESS_COPY_SOURCE,
-                    ACCESS_UNORDERED_ACCESS,
-                ],
+                [SYNC_COPY, SYNC_PIXEL_SHADING],
+                [ACCESS_COPY_SOURCE, ACCESS_UNORDERED_ACCESS],
             );
         }
         self.counter_used_on_list = true;
@@ -1581,6 +1576,7 @@ impl Batcher {
     pub(crate) fn reset(&mut self) {
         self.draws.clear();
         self.state = None;
+        self.open_pso = None;
         self.active_list_id = 0;
         self.counter = None;
         self.counter_used_on_list = false;

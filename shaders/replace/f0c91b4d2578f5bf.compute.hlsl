@@ -445,12 +445,12 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
             depthWater = abs(altDepthTex.Load(int3(pix, 0)).x);
         }
 
-        // Load remaining GBuffer channels.
+        // Load remaining GBuffer channels (gbExt is only read by non-standard materials matching bitmask 0x248D).
         float4 gbNorm = gbNormTex.Load(int3(pix, 0));
         float4 gbSpec = gbSpecTex.Load(int3(pix, 0));
         uint   gbMetaY = asuint(gbMetaTex.Load(int3(pix, 0)).y);
         float4 gbAux  = gbAuxTex.Load(int3(pix, 0));
-        float4 gbExt  = gbExtTex.Load(int3(pix, 0));
+        float4 gbExt  = ((matFlags & 0x248Du) != 0u) ? gbExtTex.Load(int3(pix, 0)) : 0.0f;
 
         gbufBit3 = ((gbMetaY >> 3u) & 1u) != 0u;
         gbufType = gbMetaY & 7u;
@@ -462,7 +462,7 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         float3 baseAlb = specSq * (2.0f - specSq);
         float  rough0  = 1.0f - gbNorm.x;
         float3 N       = decode_oct24(gbNorm.yzw);
-        Nwet           = decode_oct24(gb1.xyz);
+        bool   nwetReady = false;
         auxInvY        = 1.0f - gbAux.y;
 
         // Underwater depth computation (only when waterMaskBit is set).
@@ -570,7 +570,8 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
                     }
                 }
 
-                Nwet       = safe_normalize(lerp(Neye, Nwet, wetRaw), Neye);
+                Nwet       = safe_normalize(lerp(Neye, decode_oct24(gb1.xyz), wetRaw), Neye);
+                nwetReady  = true;
                 wetRaw_out = lerp(cb48.x, cb48.y, wetRaw);
                 coatW      = 1.0f;
                 coatRough  = rough0;
@@ -632,7 +633,8 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
                 {
                     float cb48y = asfloat(cb5568_d[3].y);
                     wetRaw_out = cb48y * wetRaw;
-                    Nwet       = safe_normalize(lerp(N, Nwet, wetRaw), N);
+                    Nwet       = safe_normalize(lerp(N, decode_oct24(gb1.xyz), wetRaw), N);
+                    nwetReady  = true;
                     blendWetW  = wetRaw;
                 }
             }
@@ -869,6 +871,10 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         bool hasSss = ((flags2 & 8u) != 0u) & any(sssEff > 0.0f);
         lobe0      = select(hasSss & (lobeSec == -1), 1u, lobePri);
         hasSecLobe = (lobeSec != -1) | hasSss;
+        if ((lobe0 == 3u) & !nwetReady)
+        {
+            Nwet = decode_oct24(gb1.xyz);
+        }
 
         // Per-pixel contributions to half-res 2x2 quad mask.
         uint qShift = ((pix.x & 1u) << 1u) | ((pix.y & 1u) << 2u);

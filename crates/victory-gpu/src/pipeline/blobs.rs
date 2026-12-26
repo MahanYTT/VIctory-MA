@@ -68,6 +68,18 @@ static DIR: OnceLock<PathBuf> = OnceLock::new();
 pub fn use_pipeline_cache(dir: PathBuf) {
     let _ = DIR.set(dir);
     crate::host::register_tdr_recorder(record_tdr_marker);
+    // Warm `DISK_INDEX` asynchronously so the first cold gameplay PSO miss
+    // (e.g. a late emote VFX shader) never runs a 256-dir scan on a draw thread.
+    static INDEX_WARMED: AtomicBool = AtomicBool::new(false);
+    if !INDEX_WARMED.swap(true, Relaxed) {
+        let _ = std::thread::Builder::new()
+            .name("victory-blob-index".into())
+            .spawn(|| {
+                if let Some(dir) = entries() {
+                    let _ = disk_index(dir);
+                }
+            });
+    }
 }
 
 /// The folder they are kept in, if any.
@@ -663,6 +675,21 @@ fn trim_pack_working_set_async() {
     let Some(pack) = loaded_pack() else {
         return;
     };
+    // Only evict the memory-mapped pack working set when system memory is
+    // actually tight (< 2 GiB free RAM or commit). On systems with ample RAM,
+    // keeping `pack-v1.bin` warm avoids hard page faults on late gameplay/emote PSOs.
+    const TRIM_PRESSURE_BYTES: u64 = 2 << 30;
+    if let Some((avail_phys, avail_commit)) = super::make::avail_memory_headroom()
+        && avail_phys >= TRIM_PRESSURE_BYTES
+        && avail_commit >= TRIM_PRESSURE_BYTES
+    {
+        tracing::debug!(
+            avail_phys_mb = avail_phys >> 20,
+            avail_commit_mb = avail_commit >> 20,
+            "pipeline blob pack: keeping mapped working set warm (ample RAM)"
+        );
+        return;
+    }
     if !pack.claim_trim() {
         return;
     }
@@ -1109,6 +1136,14 @@ pub(super) fn pipeline(
     if DIR.get().is_none() {
         return Ok(pso);
     }
+    // On live title threads (`!WAITS_FOR_ROOM`), return the compiled PSO
+    // immediately and offload `GetCachedBlob()` + copy + disk write onto the
+    // background writer pool with a reserved live-PSO budget so late gameplay
+    // / emote VFX compiles neither stall the render thread nor get dropped by
+    // bulk-writer backpressure (`not_kept_no_room`).
+    if !WAITS_FOR_ROOM.get() && queue_extract(name, pso.clone(), replace) {
+        return Ok(pso);
+    }
     let asked = Instant::now();
     let getting = victory_tracy::zone!("pipeline blob: get from the host");
     // SAFETY: a live pipeline; the blob is copied out before it is let go.
@@ -1133,11 +1168,47 @@ pub(super) fn pipeline(
     Ok(pso)
 }
 
+/// Reserved concurrent slots for off-thread live-PSO `GetCachedBlob()` extraction.
+const LIVE_EXTRACT_CAP: u64 = 128;
+static LIVE_EXTRACTING: AtomicU64 = AtomicU64::new(0);
+
+fn queue_extract(name: &str, pso: ID3D12PipelineState, replace: bool) -> bool {
+    let cur = LIVE_EXTRACTING.load(Relaxed);
+    if cur >= LIVE_EXTRACT_CAP {
+        return false;
+    }
+    LIVE_EXTRACTING.fetch_add(1, Relaxed);
+    COUNTS
+        .queue_peak
+        .fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
+    let sent = send(Job::ExtractAndWrite {
+        name: name.to_owned(),
+        pso,
+        replace,
+    });
+    if !sent {
+        LIVE_EXTRACTING.fetch_sub(1, Relaxed);
+        finish_queue_item();
+    }
+    sent
+}
+
+fn finish_queue_item() {
+    if COUNTS.queue.fetch_sub(1, AcqRel) == 1 {
+        let (lock, done) = &FLUSH;
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        done.notify_all();
+    }
+}
+
 /// What the writer is given.
 enum Job {
     /// An entry: written unless one is there already, or over it
     /// (`replace`: the one there was refused or damaged).
     Entry { name: String, blob: Arc<[u8]>, replace: bool },
+    /// A live-compiled PSO handed off the draw thread so `GetCachedBlob()` and
+    /// disk persistence happen asynchronously without blocking gameplay.
+    ExtractAndWrite { name: String, pso: ID3D12PipelineState, replace: bool },
     /// Wakes a writer to save the list of the title's creations, and say
     /// the counts' line after it ([`CREATED_WANTED`], [`run_writer`]).
     Created,
@@ -1251,8 +1322,42 @@ fn run_writer(
         if created.swap(false, AcqRel) {
             save();
         }
-        if let Job::Entry { name, blob, replace } = job {
-            entry(name, blob, replace);
+        match job {
+            Job::Entry { name, blob, replace } => entry(name, blob, replace),
+            Job::ExtractAndWrite { name, pso, replace } => {
+                let asked = Instant::now();
+                // SAFETY: owned COM handle extracted off the draw thread before drop.
+                let blob = unsafe { pso.GetCachedBlob() }.map(|blob| {
+                    // SAFETY: the blob's own bytes, alive until it is released.
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+                    };
+                    Arc::<[u8]>::from(bytes)
+                });
+                drop(pso);
+                COUNTS.get_blob.add(asked.elapsed());
+                match blob {
+                    Ok(blob) if !blob.is_empty() => {
+                        if let Some(dir) = entries() {
+                            write(dir, disk_index(dir), &name, &blob, replace);
+                        }
+                    }
+                    Ok(_) => {
+                        COUNTS.blob_failed.fetch_add(1, Relaxed);
+                    }
+                    Err(e) => {
+                        if COUNTS.blob_failed.fetch_add(1, Relaxed) == 0 {
+                            tracing::warn!(
+                                error = %e,
+                                "pipeline blobs: the host gave none for a pipeline, it is compiled again by the next run"
+                            );
+                        }
+                    }
+                }
+                LIVE_EXTRACTING.fetch_sub(1, Relaxed);
+                finish_queue_item();
+            }
+            Job::Created => {}
         }
     }
 }
@@ -1401,7 +1506,7 @@ fn send(job: Job) -> bool {
         return false;
     }
     let index = match &job {
-        Job::Entry { name, .. } => shard(name, writers.len()),
+        Job::Entry { name, .. } | Job::ExtractAndWrite { name, .. } => shard(name, writers.len()),
         Job::Created => 0,
     };
     writers[index].send(job).is_ok()

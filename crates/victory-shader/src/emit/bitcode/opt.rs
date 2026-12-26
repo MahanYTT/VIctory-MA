@@ -1926,9 +1926,9 @@ impl Module {
                 const LOW_PRESSURE_WIDE_MAX: usize = 56;
                 if passes & DEAD != 0 && !self.blocks.is_empty() {
                     let peak = self.peak_live_scalars();
-                    let inv = self.count_invariant_heap_handles();
                     if peak >= VERY_HIGH_PRESSURE_LIVE
-                        || (peak >= HIGH_PRESSURE_LIVE && inv >= HIGH_PRESSURE_INV_HANDLES)
+                        || (peak >= HIGH_PRESSURE_LIVE
+                            && self.count_invariant_heap_handles() >= HIGH_PRESSURE_INV_HANDLES)
                     {
                         OptProfile::Balanced
                     } else if peak < LOW_PRESSURE_WIDE_MAX {
@@ -11982,7 +11982,10 @@ impl Module {
     fn fold_uniform_wave_reads(&mut self) -> bool {
         let (strict, nvidia) = self.wave_uniform_mode();
         let facts = self.wave_uniformity_impl(false);
-        let active_facts = (strict && self.pixel_stage).then(|| self.wave_uniformity_impl(true));
+        let has_helper = strict
+            && self.pixel_stage
+            && self.funcs.iter().any(|f| f.name == "dx.op.isHelperLane.i1");
+        let active_facts = has_helper.then(|| self.wave_uniformity_impl(true));
         // Keep `nonUniformIndex = true` on handles that feed `dx.op.getDimensions`
         // (directly or via `annotateHandle`) on AMD to prevent driver compiler crashes.
         let mut keep_nu = vec![false; self.insts.len()];
@@ -12290,7 +12293,11 @@ impl Module {
     /// against the lane's own pre-loop tuple over `>= 64` iterations.
     fn collapse_invariant_wave_waterfalls(&mut self) -> bool {
         let n_blocks = self.blocks.len();
-        if n_blocks < 3 {
+        if n_blocks < 3
+            || !self.blocks.iter().enumerate().skip(1).any(|(hdr, blk)| {
+                matches!(blk.term, Some(Term::CondBr(_, t, f)) if (t == hdr) ^ (f == hdr))
+            })
+        {
             return false;
         }
         let effects = self.effects();

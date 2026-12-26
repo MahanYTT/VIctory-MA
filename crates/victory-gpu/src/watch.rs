@@ -595,7 +595,21 @@ fn watchable_pages(
 }
 
 fn ask_ahead_ranges(ranges: &[(usize, usize)], allow_singletons: bool) -> Vec<(usize, usize)> {
-    let mut pieces = watchable_pages(ranges, known_view);
+    // Acquire `GUARDS.read()` lazily at most once across all spans in `ranges`
+    // instead of taking and dropping the global read lock per uncached span.
+    let mut guard = None;
+    let mut pieces = watchable_pages(ranges, |at| {
+        let block = at / BLOCK;
+        if light_refresh() && PUBLISHED.all(block, block + 1) {
+            return true;
+        }
+        let g = guard.get_or_insert_with(guards_read);
+        g.is_covered(block, block + 1)
+            || g.views.contains(&block)
+            || g.protected.contains(&block)
+            || g.absent.contains(&block)
+    });
+    drop(guard);
     if pieces.is_empty() || (!allow_singletons && pieces.len() < 2) {
         return Vec::new();
     }
@@ -2476,8 +2490,8 @@ fn open(g: &mut Guards, start: usize, end: usize) -> bool {
     }
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     // Zero-allocation fast path for single-block writes (every VEH fault in
-    // `on_write` and single-piece `writing`/`our_write`) when no aliases exist.
-    if first + 1 == last && g.alias.is_empty() {
+    // `on_write` and single-piece `writing`/`our_write`) when this block has no aliases.
+    if first + 1 == last && !g.alias.contains_key(&first) && !g.alias_of.contains_key(&first) {
         if g.protected.remove(&first) {
             PUBLISHED.clear(first);
             g.clean.remove(&first);

@@ -42,7 +42,7 @@
 
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::SeqCst};
+use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -103,16 +103,25 @@ fn spin_until(budget: Duration, mut ready: impl FnMut() -> bool) -> bool {
 }
 
 /// Whether an opt-in switch value enables the feature (`1`, `on`, `true`).
+#[cfg(test)]
 fn opted_value(v: &str) -> bool {
     let v = v.trim();
     v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
 }
 
-/// Whether `VICTORY_SUBMIT_AHEAD=1` is active (opt-in, default off).
+/// Whether `VICTORY_SUBMIT_AHEAD` is enabled (default ON; set `0`/`off`/`false` to disable).
+fn enabled_value(v: Option<&str>) -> bool {
+    v.is_none_or(|raw| {
+        let s = raw.trim();
+        s != "0" && !s.eq_ignore_ascii_case("off") && !s.eq_ignore_ascii_case("false")
+    })
+}
+
+/// Whether `VICTORY_SUBMIT_AHEAD` is active (default ON when late submission is active).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        if !std::env::var("VICTORY_SUBMIT_AHEAD").is_ok_and(|v| opted_value(&v)) {
+        if !enabled_value(std::env::var("VICTORY_SUBMIT_AHEAD").ok().as_deref()) {
             return false;
         }
         if !crate::host::late() {
@@ -120,7 +129,7 @@ pub(crate) fn on() -> bool {
             return false;
         }
         tracing::info!(
-            "submit ahead (VICTORY_SUBMIT_AHEAD=1): title queue calls run in order on victory-submit-ahead; \
+            "submit ahead (VICTORY_SUBMIT_AHEAD): title queue calls run in order on victory-submit-ahead; \
              ExecuteCommandLists returns once host lists are detached"
         );
         true
@@ -147,9 +156,24 @@ static LINE: Mutex<Line> = Mutex::new(Line { queue: VecDeque::new(), pushed: 0, 
 static GIVEN: Condvar = Condvar::new();
 /// Signalled when the worker completes work (wakes drains and full-queue waiters).
 static RAN: Condvar = Condvar::new();
+/// Active threads parked on [`RAN`] so the worker skips `WakeAllConditionVariable` when idle.
+static WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Lock-free mirror of [`Line::pushed`] and [`Line::done`] for [`busy`] (updated under [`LINE`]).
 static PUSHED: AtomicU64 = AtomicU64::new(0);
 static DONE: AtomicU64 = AtomicU64::new(0);
+
+struct WaiterGuard;
+impl WaiterGuard {
+    fn enter() -> Self {
+        WAITERS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self
+    }
+}
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        WAITERS.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
 
 thread_local! {
     /// True on the `victory-submit-ahead` worker thread.
@@ -162,7 +186,11 @@ fn lock() -> std::sync::MutexGuard<'static, Line> {
 
 /// Whether any queued calls have not yet finished running. False when off.
 pub(crate) fn busy() -> bool {
-    on() && PUSHED.load(SeqCst) != DONE.load(SeqCst)
+    if !on() {
+        return false;
+    }
+    let done = DONE.load(Acquire);
+    PUSHED.load(Acquire) != done
 }
 
 /// Reason the title thread drained the worker ([`drain`]).
@@ -222,6 +250,7 @@ fn push(work: Work) {
     let mut line = lock();
     if line.queue.len() >= MOST_QUEUED {
         let began = Instant::now();
+        let _waiter = WaiterGuard::enter();
         while line.queue.len() >= MOST_QUEUED {
             line = RAN.wait(line).unwrap_or_else(|e| e.into_inner());
         }
@@ -230,7 +259,7 @@ fn push(work: Work) {
     }
     line.queue.push_back((work, Instant::now()));
     line.pushed += 1;
-    PUSHED.store(line.pushed, SeqCst);
+    PUSHED.store(line.pushed, std::sync::atomic::Ordering::Release);
     STATS[QUEUED_MOST].fetch_max(line.queue.len() as u64, Relaxed);
     drop(line);
     GIVEN.notify_one();
@@ -261,11 +290,12 @@ pub(crate) fn drain(why: Drain) {
 
 fn wait_all(why: Drain) {
     let began = Instant::now();
-    let target = PUSHED.load(SeqCst);
+    let target = PUSHED.load(Acquire);
     if DONE.load(Acquire) >= target {
         return;
     }
     if !spin_until(spin_budget(), || DONE.load(Acquire) >= target) {
+        let _waiter = WaiterGuard::enter();
         let mut line = lock();
         let target = line.pushed.max(target);
         while line.done < target {
@@ -294,42 +324,50 @@ fn worker() {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
     let spin = spin_budget();
+    let mut batch: Vec<(Work, Instant)> = Vec::with_capacity(16);
     loop {
-        let (work, at) = loop {
+        batch.clear();
+        {
             // Bounded adaptive spin before taking the mutex / parking on GIVEN
             // cuts OS thread-wakeup latency (~50-200 us -> <2 us) on back-to-back submissions.
             let _ = spin_until(spin, || PUSHED.load(Acquire) != DONE.load(Relaxed));
             let mut line = lock();
-            if let Some(item) = line.queue.pop_front() {
-                break item;
-            }
             while line.queue.is_empty() {
                 line = GIVEN.wait(line).unwrap_or_else(|e| e.into_inner());
             }
-            if let Some(item) = line.queue.pop_front() {
-                break item;
+            // Drain up to 16 queued items under a single lock acquisition.
+            while batch.len() < 16 {
+                let Some(item) = line.queue.pop_front() else {
+                    break;
+                };
+                batch.push(item);
             }
-        };
-        let delay = at.elapsed().as_micros() as u64;
-        add(RUNS, 1);
-        add(DELAY_US, delay);
-        STATS[DELAY_MOST_US].fetch_max(delay, Relaxed);
-        if delay > LATE_US {
-            add(LATE, 1);
         }
-        let began = Instant::now();
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(work))).is_err() {
-            // Mirror the title-thread FFI boundary where unwinding is impossible.
-            tracing::error!("submit ahead (VICTORY_SUBMIT_AHEAD): a queued title call panicked on victory-submit-ahead; aborting");
-            std::process::abort();
+        let ran = batch.len() as u64;
+        for (work, at) in batch.drain(..) {
+            let delay = at.elapsed().as_micros() as u64;
+            add(RUNS, 1);
+            add(DELAY_US, delay);
+            STATS[DELAY_MOST_US].fetch_max(delay, Relaxed);
+            if delay > LATE_US {
+                add(LATE, 1);
+            }
+            let began = Instant::now();
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(work))).is_err() {
+                // Mirror the title-thread FFI boundary where unwinding is impossible.
+                tracing::error!("submit ahead (VICTORY_SUBMIT_AHEAD): a queued title call panicked on victory-submit-ahead; aborting");
+                std::process::abort();
+            }
+            add(RUN_US, began.elapsed().as_micros() as u64);
         }
-        add(RUN_US, began.elapsed().as_micros() as u64);
         {
             let mut line = lock();
-            line.done += 1;
-            DONE.store(line.done, SeqCst);
+            line.done += ran;
+            DONE.store(line.done, std::sync::atomic::Ordering::Release);
         }
-        RAN.notify_all();
+        if WAITERS.load(Acquire) > 0 {
+            RAN.notify_all();
+        }
     }
 }
 

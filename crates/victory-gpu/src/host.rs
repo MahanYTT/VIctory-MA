@@ -289,6 +289,9 @@ unsafe impl Sync for Host {}
 /// texture (a device hang).
 static RETIRED: Mutex<std::collections::VecDeque<(u64, Retired)>> =
     Mutex::new(std::collections::VecDeque::new());
+/// True only if a thread pushed an older submission tag behind a newer one in
+/// `RETIRED`; lets [`drain_completed`] skip an O(N) scan of up to 250k entries.
+static RETIRED_OOO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1296,13 +1299,23 @@ pub(super) fn bypass_retire_batch(backlog: usize) -> bool {
 /// Pops the monotonic prefix from the front in O(cap) and falls back to a
 /// single-pass filter if a concurrent thread pushed a slightly older tag behind
 /// a newer one.
+#[cfg(test)]
 fn drain_completed<T>(
     queue: &mut std::collections::VecDeque<(u64, T)>,
     finished: u64,
     cap: usize,
 ) -> Vec<T> {
+    drain_completed_ordered(queue, finished, cap, true).0
+}
+
+fn drain_completed_ordered<T>(
+    queue: &mut std::collections::VecDeque<(u64, T)>,
+    finished: u64,
+    cap: usize,
+    out_of_order: bool,
+) -> (Vec<T>, bool) {
     if cap == 0 || queue.is_empty() {
-        return Vec::new();
+        return (Vec::new(), out_of_order);
     }
     let mut done = Vec::new();
     while done.len() < cap && queue.front().is_some_and(|(at, _)| *at <= finished) {
@@ -1310,18 +1323,26 @@ fn drain_completed<T>(
             done.push(object);
         }
     }
+    if !out_of_order {
+        return (done, false);
+    }
     if done.len() < cap && queue.iter().any(|(at, _)| *at <= finished) {
         let mut keep = std::collections::VecDeque::with_capacity(queue.len());
+        let mut still_ooo = false;
+        let mut prev = 0u64;
         while let Some((at, object)) = queue.pop_front() {
             if at <= finished && done.len() < cap {
                 done.push(object);
             } else {
+                still_ooo |= !keep.is_empty() && at < prev;
+                prev = at;
                 keep.push_back((at, object));
             }
         }
         *queue = keep;
+        return (done, still_ooo);
     }
-    done
+    (done, out_of_order && !queue.is_empty())
 }
 
 /// Drops `object` once every submission running now has finished: at once
@@ -1335,6 +1356,9 @@ pub(crate) fn retire<T: 'static>(object: T) {
         // Its bury pass either sees this entry or already published FINISHED.
         if started > finished() {
             RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+            if retired.back().is_some_and(|(last, _)| started < *last) {
+                RETIRED_OOO.store(true, Ordering::Relaxed);
+            }
             retired.push_back((started, Retired(Box::new(object))));
             return;
         }
@@ -1387,7 +1411,10 @@ fn bury_retired(finished: u64, unbounded: bool) {
         } else {
             batch_cap
         };
-        drain_completed(&mut retired, finished, cap)
+        let (drained, still_ooo) =
+            drain_completed_ordered(&mut retired, finished, cap, RETIRED_OOO.load(Ordering::Relaxed));
+        RETIRED_OOO.store(still_ooo, Ordering::Relaxed);
+        drained
     };
     if !done.is_empty() {
         drop_retired(done);
@@ -12625,6 +12652,9 @@ impl Host {
     /// so far ([`Host::order`]). `None` if there are none.
     fn flights<R>(&self, of: usize, floor: u64, f: impl FnOnce(&[(u64, Option<&Touch>)], u64) -> R) -> Option<R> {
         let latest = self.signalled[of].load(Ordering::Acquire);
+        if latest <= floor {
+            return None;
+        }
         let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::other(of)];
         // SAFETY: a plain query.
         let done = unsafe { self.fences[of].GetCompletedValue() };
@@ -12894,7 +12924,7 @@ impl Host {
     /// ([`late`] lists those points); their host lists are reset and kept
     /// for reuse then, as a queue does for the lists it ran.
     pub(crate) fn execute_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, queue: usize, after: [u64; 2]) {
-        drop(self.execute_late_group(lists, order, queue, after, None));
+        drop(self.execute_late_group(lists, order, queue, after, None, false));
     }
 
     /// Split title submissions keep the submission lock across the groups
@@ -12906,6 +12936,7 @@ impl Host {
         queue: usize,
         after: [u64; 2],
         submitted: Option<std::sync::MutexGuard<'a, [u64; 2]>>,
+        keep_lock: bool,
     ) -> Option<std::sync::MutexGuard<'a, [u64; 2]>> {
         if order.is_empty() {
             crate::list::recycle(lists, &order);
@@ -12969,6 +13000,14 @@ impl Host {
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
         crate::submitzones::to(crate::submitzones::Place::Most);
+        // Drop the submission lock before blocking on GPU backpressure so
+        // `Host::present` and other queues are never stalled behind `relay_wait`.
+        let held_submitted = if keep_lock {
+            Some(submitted)
+        } else {
+            drop(submitted);
+            None
+        };
         if most {
             // Until there are fewer, not until there are none.
             relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
@@ -12978,7 +13017,7 @@ impl Host {
         // (The lists of landed flights are reset by the lander, which each
         // landing wakes: not here, on the thread the frame waits for, nor
         // on the relay, whose landings every settle waits for.)
-        Some(submitted)
+        held_submitted
     }
 
     /// Runs `list`, a closed list of frame generation's
@@ -13575,34 +13614,41 @@ impl Host {
         crate::bufobj::check::sweep();
         #[cfg(feature = "diagnostics")]
         crate::shadow::object_check_sweep();
-        // Take the pieces and their mappings alongside the other late uploads.
-        crate::submitzones::to(crate::submitzones::Place::PiecesSend);
-        if crate::ownedslab::zeros_waiting() {
-            self.flush_slab_zeros(this_submission, &mut copy_batch);
-        }
-        self.pieces_send(this_submission, &mut copy_batch);
-        // Taken buffers' and buffer objects' bytes
-        // (`crate::shadow::owned_sends`): up ahead of everything.
-        crate::submitzones::to(crate::submitzones::Place::SmallSend);
-        if crate::shadow::owned_sends_waiting() {
-            self.small_send(this_submission, prelude_sends.as_mut(), &mut copy_batch);
-        }
-        // Drain all fed-heap writes pending at the end of preparation. The
-        // submission's lists run behind both the scatter and copy queues.
-        if crate::heapfeed::queued() {
-            self.heap_send(&mut submitted, this_submission, prelude_sends.as_mut(), &mut copy_batch);
-        }
-        copy_batch.flush(self, this_submission);
-        // `VICTORY_HEAP_DIRECT` / `VICTORY_OBJECT_DIRECT`: past the last take of
-        // queued heap copies and object uploads, cut this submission so writes
-        // in place decided before it land before the GPU sees it.
-        crate::heapfeed::cut(this_submission);
-        // P0: `EXECUTED` must reach this cut on every path past it; fired
-        // after the execute below, with the drop as backstop.
-        let mut cut_executed = CutExecuted::executed(this_submission);
-        // Signal after the copy uploads so the fence can complete during
-        // tile mapping and the rest of submission preparation.
-        self.signal_copies();
+        // Only drain next-frame copy-queue uploads on title submissions (`!own`):
+        // draining them on `Host::present` (`own == true`) stalls the 0.05 ms
+        // swap-chain present copy behind next-frame DMA uploads.
+        let mut cut_executed = if !own {
+            crate::submitzones::to(crate::submitzones::Place::PiecesSend);
+            if crate::ownedslab::zeros_waiting() {
+                self.flush_slab_zeros(this_submission, &mut copy_batch);
+            }
+            self.pieces_send(this_submission, &mut copy_batch);
+            // Taken buffers' and buffer objects' bytes
+            // (`crate::shadow::owned_sends`): up ahead of everything.
+            crate::submitzones::to(crate::submitzones::Place::SmallSend);
+            if crate::shadow::owned_sends_waiting() {
+                self.small_send(this_submission, prelude_sends.as_mut(), &mut copy_batch);
+            }
+            // Drain all fed-heap writes pending at the end of preparation. The
+            // submission's lists run behind both the scatter and copy queues.
+            if crate::heapfeed::queued() {
+                self.heap_send(&mut submitted, this_submission, prelude_sends.as_mut(), &mut copy_batch);
+            }
+            copy_batch.flush(self, this_submission);
+            // `VICTORY_HEAP_DIRECT` / `VICTORY_OBJECT_DIRECT`: past the last take of
+            // queued heap copies and object uploads, cut this submission so writes
+            // in place decided before it land before the GPU sees it.
+            crate::heapfeed::cut(this_submission);
+            // P0: `EXECUTED` must reach this cut on every path past it; fired
+            // after the execute below, with the drop as backstop.
+            let cut = CutExecuted::executed(this_submission);
+            // Signal after the copy uploads so the fence can complete during
+            // tile mapping and the rest of submission preparation.
+            self.signal_copies();
+            Some(cut)
+        } else {
+            None
+        };
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
@@ -13639,15 +13685,7 @@ impl Host {
         // submission lock: the next on `queue` is this submission's first.)
         let touch = if late {
             let from = submitted[queue];
-            if own {
-                let t = Box::new(Touch::of(runs, card.as_ref(), &noted, from));
-                if queue == crate::queues::GRAPHICS {
-                    self.graphics_lists(&t, floor);
-                } else {
-                    self.compute_lists(&t, after[crate::queues::GRAPHICS], floor, setup);
-                }
-                Some(FlightTouch::Ready(t))
-            } else if queue == crate::queues::GRAPHICS {
+            if queue == crate::queues::GRAPHICS {
                 if self.has_flights(crate::queues::COMPUTE, floor) {
                     let t = Box::new(Touch::of(runs, card.as_ref(), &noted, from));
                     self.graphics_lists(&t, floor);
@@ -13708,7 +13746,9 @@ impl Host {
                 debug_assert!(runs.iter().all(|l| !matches!(*l.close_state(), closing::State::Closing(_))));
                 self.send_groups(&mut submitted, queue, &lists, &ends)
             });
-            cut_executed.fire();
+            if let Some(ref mut cut) = cut_executed {
+                cut.fire();
+            }
             lists.clear();
             SUBMIT_LISTS.set(lists);
             prelude.clear();
@@ -13906,7 +13946,9 @@ impl Host {
             }
             let _ = (i, started);
         }
-        cut_executed.fire();
+        if let Some(ref mut cut) = cut_executed {
+            cut.fire();
+        }
         crate::cardzones::layers_unread();
         FINISHED.store(this_submission, Ordering::Release);
         let gpu = prepared.elapsed();
@@ -14833,7 +14875,7 @@ impl HostList {
     /// Invalidates tracked depth/twin sync proofs touching `tex_raw` while
     /// preserving synchronized proofs of unrelated depth/twin pairs (`VICTORY_TWIN_VERSIONING`).
     pub(crate) fn invalidate_twin_for(&self, tex_raw: usize) {
-        if !self.has_dirty(DIRTY_SYNCED_TWIN) {
+        if self.gpu_work.load(Ordering::Relaxed) != GPU_TWIN_SYNCED || !self.has_dirty(DIRTY_SYNCED_TWIN) {
             return;
         }
         let mut tracker = self.synced_twin.lock().unwrap_or_else(|e| e.into_inner());

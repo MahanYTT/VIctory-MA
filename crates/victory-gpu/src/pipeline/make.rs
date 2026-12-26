@@ -961,6 +961,14 @@ pub(crate) fn peek(p: &Arc<Pending>) -> Option<&HostPipeline> {
     p.made.get().and_then(Option::as_ref)
 }
 
+/// Non-blockingly promotes a freshly bound uncompiled pipeline to the front of
+/// the worker queue (`REQUESTED`) before the title's first draw waits on it.
+pub(super) fn promote_bound(p: &Arc<Pending>) {
+    if p.made.get().is_none() {
+        start(p, REQUESTED);
+    }
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
@@ -1583,6 +1591,7 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
         make_here(p);
     } else {
         bump(p);
+        boost_pipeline_owner(p);
         until_made(p, left);
     }
     let waited = started.elapsed().min(left);
@@ -2988,9 +2997,14 @@ fn claim_without_workers(p: &Pending, priority: u8) -> bool {
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
 /// changes and worker claims happen under the same lock.
 fn start(p: &Arc<Pending>, priority: u8) {
-    // An ask looks under the lock ([`Queue::push`]): a worker may be about
-    // to release the pipeline it is making ([`Pending::make`]).
-    if priority != REQUESTED && p.queue_state.load(Ordering::Relaxed) >= priority {
+    if p.made.get().is_some() {
+        return;
+    }
+    let cur = p.queue_state.load(Ordering::Relaxed);
+    // An ask looks under the lock ([`Queue::push`]) when `MAKING` because an
+    // unasked warm-up may release and requeue it ([`Pending::make`]). When it
+    // is already `REQUESTED`, no promotion or lock is needed.
+    if (priority != REQUESTED && cur >= priority) || (priority == REQUESTED && cur == REQUESTED) {
         return;
     }
     if !workers() {
@@ -3007,6 +3021,9 @@ fn start(p: &Arc<Pending>, priority: u8) {
         for work in Work::wake_targets(priority) {
             work.signal().notify_one();
         }
+    } else if priority == REQUESTED && p.queue_state.load(Ordering::Relaxed) == MAKING {
+        drop(queue);
+        boost_pipeline_owner(p);
     }
 }
 
@@ -3032,7 +3049,10 @@ fn in_world_requested_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
         let logical = crate::host::logical_cpus().unwrap_or(4);
-        (logical / 3).clamp(2, 3).max(in_world_worker_cap())
+        let any_cap = in_world_worker_cap();
+        // Always reserve at least one dedicated `Work::Requested` worker above
+        // `any_cap` so slow background preloads can never block live draws/emotes.
+        (logical / 3).clamp(2, 4).max(any_cap + 1)
     })
 }
 
@@ -3092,6 +3112,7 @@ impl<'a> PipelineOwnerGuard<'a> {
             self.slot.if_unboosted(|| {
                 sync_worker_priority(self.bulk, current_bulk);
                 if self.requested && !self.bulk {
+                    crate::host::background_thread(false);
                     set_compile_priority(0);
                 }
             });
@@ -3120,6 +3141,7 @@ impl Drop for PipelineOwnerGuard<'_> {
         let restored = self.slot.ensure_normal_with(|_, _, _| set_compile_priority(baseline));
         if !restored && self.requested && !self.bulk {
             set_compile_priority(baseline);
+            crate::host::background_thread(true);
         }
     }
 }

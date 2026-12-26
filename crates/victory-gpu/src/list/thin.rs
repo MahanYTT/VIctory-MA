@@ -188,6 +188,7 @@ const RETAIN_SLOTS: usize = 32;
 /// a collision or overflow must not acquire a second pin.
 #[derive(Default)]
 struct Retained {
+    last: [usize; 2],
     slots: [usize; RETAIN_SLOTS],
     overflow: Option<Box<crate::host::FastSet<usize>>>,
     overflow_active: bool,
@@ -197,30 +198,45 @@ impl Retained {
     #[inline]
     fn insert(&mut self, addr: usize) -> bool {
         debug_assert_ne!(addr, 0);
-        if self.overflow_active {
-            return self.overflow.as_mut().expect("active overflow set").insert(addr);
+        if addr == self.last[0] || addr == self.last[1] {
+            return false;
         }
-        let start = addr >> 5;
-        for i in 0..RETAIN_SLOTS {
-            let slot = &mut self.slots[(start + i) & (RETAIN_SLOTS - 1)];
-            if *slot == addr {
-                return false;
+        let inserted = if self.overflow_active {
+            self.overflow.as_mut().expect("active overflow set").insert(addr)
+        } else {
+            let start = (addr >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (usize::BITS - 5);
+            let mut hit = None;
+            for i in 0..RETAIN_SLOTS {
+                let slot = &mut self.slots[(start + i) & (RETAIN_SLOTS - 1)];
+                if *slot == addr {
+                    hit = Some(false);
+                    break;
+                }
+                if *slot == 0 {
+                    *slot = addr;
+                    hit = Some(true);
+                    break;
+                }
             }
-            if *slot == 0 {
-                *slot = addr;
-                return true;
+            match hit {
+                Some(v) => v,
+                None => {
+                    let set = self.overflow.get_or_insert_with(|| Box::new(crate::host::FastSet::default()));
+                    set.clear();
+                    set.extend(self.slots);
+                    set.insert(addr);
+                    self.overflow_active = true;
+                    true
+                }
             }
-        }
-        let set = self.overflow.get_or_insert_with(|| Box::new(crate::host::FastSet::default()));
-        set.clear();
-        set.extend(self.slots);
-        set.insert(addr);
-        self.overflow_active = true;
-        true
+        };
+        self.last = [addr, self.last[0]];
+        inserted
     }
 
     #[inline]
     fn clear(&mut self) {
+        self.last = [0; 2];
         self.slots = [0; RETAIN_SLOTS];
         self.overflow_active = false;
         if let Some(set) = &mut self.overflow {
@@ -1213,10 +1229,15 @@ fn boost_owner(rec: &Recording, blocked: bool) {
 }
 
 fn wake_workers(wake_count: usize) {
-    if wake_count > 1 {
+    if wake_count == 0 {
+        return;
+    }
+    if wake_count >= threads() {
         WORK.notify_all();
-    } else if wake_count == 1 {
-        WORK.notify_one();
+    } else {
+        for _ in 0..wake_count {
+            WORK.notify_one();
+        }
     }
 }
 

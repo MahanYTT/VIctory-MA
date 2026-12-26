@@ -547,8 +547,11 @@ impl Memory {
                 None => {
                     POOL_MISSES.fetch_add(1, Relaxed);
                     let layout = std::alloc::Layout::from_size_align(cap, MEMORY_ALIGN).expect("a class's layout");
-                    // SAFETY: a layout of non-zero size.
-                    let at = unsafe { std::alloc::alloc_zeroed(layout) };
+                    // SAFETY: a layout of non-zero size. DirectStorage writes every byte
+                    // of `[0..len)` before `Memory::bytes()` exposes the slice (matching
+                    // reused pooled blocks above), avoiding OS page-faulting unused tail
+                    // bytes `[len..cap)` of the power-of-two allocation.
+                    let at = unsafe { std::alloc::alloc(layout) };
                     if at.is_null() {
                         std::alloc::handle_alloc_error(layout);
                     }
@@ -1297,7 +1300,7 @@ pub fn destination(at: usize, len: usize) -> Destination {
 /// start to end), joined with those it meets or touches: the bytes it adds
 /// to those covered, and whether it meets bytes already landed.
 fn cover(landed: &mut BTreeMap<usize, usize>, from: usize, to: usize) -> (usize, bool) {
-    let joined: Vec<(usize, usize)> =
+    let joined: smallvec::SmallVec<[(usize, usize); 4]> =
         landed.range(..=to).rev().take_while(|&(_, &end)| end >= from).map(|(&s, &e)| (s, e)).collect();
     let (mut start, mut end, mut before, mut twice) = (from, to, 0, false);
     for (s, e) in joined {
@@ -1352,8 +1355,14 @@ pub fn landed(into: Destination, ok: bool) {
             });
             return None;
         }
-        let (added, twice) = cover(&mut b.landed, from, from + len);
-        b.covered += added;
+        let twice = if b.landed.is_empty() && from == 0 && len == size {
+            b.covered = size;
+            false
+        } else {
+            let (added, twice) = cover(&mut b.landed, from, from + len);
+            b.covered += added;
+            twice
+        };
         b.failed |= !ok;
         if twice {
             let handle = b.handle;
@@ -1459,10 +1468,12 @@ pub fn landed(into: Destination, ok: bool) {
     with_mips(|m| {
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
         // Queued under the handles' lock, before a completion it allows.
-        if let Some(upload) = d.upload {
-            queue([upload]);
+        match (d.upload, d.gpu.is_empty()) {
+            (Some(upload), true) => queue([upload]),
+            (None, false) => queue(d.gpu),
+            (Some(upload), false) => queue(std::iter::once(upload).chain(d.gpu)),
+            (None, true) => {}
         }
-        queue(d.gpu);
         for (slice, image) in d.cpu {
             r.cpu_slices.insert(slice, image);
         }

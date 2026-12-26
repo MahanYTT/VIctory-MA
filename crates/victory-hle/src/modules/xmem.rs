@@ -1140,20 +1140,34 @@ fn mapped_pages(from: usize, to: usize, out: &mut Vec<(usize, [usize; 2])>) -> b
 /// Whether every page of `pages` is shown at `base` on, page after page, by
 /// the views mapped now: mapping them there again changes nothing.
 fn shown_already(physical: &Physical, base: usize, pages: &[usize]) -> bool {
-    pages.iter().enumerate().all(|(k, page)| {
+    let mut k = 0usize;
+    while k < pages.len() {
         let at = base + k * PAGE;
-        let Some(want) = physical.placed(*page) else {
-            return false;
-        };
-        physical
+        let Some((&start, &(size, ref slice))) = physical
             .views
             .range(..=at)
             .next_back()
-            .filter(|(start, (size, _))| at < *start + size)
-            .is_some_and(|(start, (_, slice))| {
-                Arc::ptr_eq(&slice.section, &want.section) && slice.index + (at - start) / PAGE == want.index
-            })
-    })
+            .filter(|(start, (size, _))| at < **start + *size)
+        else {
+            return false;
+        };
+        let run = ((start + size - at) / PAGE).min(pages.len() - k);
+        if run == 0 {
+            return false;
+        }
+        let mut expected_idx = slice.index + (at - start) / PAGE;
+        for &page in &pages[k..k + run] {
+            let Some(want) = physical.placed(page) else {
+                return false;
+            };
+            if !Arc::ptr_eq(&slice.section, &want.section) || expected_idx != want.index {
+                return false;
+            }
+            expected_idx += 1;
+        }
+        k += run;
+    }
+    true
 }
 
 /// One page at each address; null `pages`, or a page number 0, unmaps

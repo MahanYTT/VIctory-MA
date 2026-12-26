@@ -5551,36 +5551,39 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     if jobs.is_empty() {
         return false;
     }
+    // Snapshot every job's standing generation once under a single MAP read lock
+    // (reused both for kept-indices lookup below and for build resolution later).
+    let mut snapshot: Vec<Option<Arc<Generation>>> = {
+        let m = map_read();
+        jobs.iter()
+            .map(|j| m.as_ref().and_then(|map| map.get(&j.dest)).and_then(|v| v.latest().cloned()))
+            .collect()
+    };
     // An update in place of a bottom level whose full build kept its decoded
     // indices reuses them ([`Kept`]) and skips index decode dispatches.
     // `access.claim_build` already owns every `j.dest` in this batch.
-    {
-        let m = map_read();
-        for i in 0..jobs.len() {
-            let j = &jobs[i];
-            if j.decodes.is_empty()
-                || j.flags & PERFORM_UPDATE == 0
-                || (!j.reuse_slab && matches!(j.placement, Placement::Slab))
-                || jobs[..i].iter().any(|earlier| earlier.dest == j.dest)
-            {
-                continue;
-            }
-            let kept = m
-                .as_ref()
-                .and_then(|map| map.get(&j.dest))
-                .and_then(|v| v.latest())
-                .filter(|s| {
-                    update_compatible(
-                        (s.top, s.updatable, s.build_flags, s.geom_sig),
-                        j.top,
-                        j.flags,
-                        j.geom_sig,
-                    )
-                })
-                .and_then(|s| s.indices.clone())
-                .filter(|k| k.takes(&j.decodes));
-            jobs[i].kept = kept;
+    for i in 0..jobs.len() {
+        let j = &jobs[i];
+        if j.decodes.is_empty()
+            || j.flags & PERFORM_UPDATE == 0
+            || (!j.reuse_slab && matches!(j.placement, Placement::Slab))
+            || jobs[..i].iter().any(|earlier| earlier.dest == j.dest)
+        {
+            continue;
         }
+        let kept = snapshot[i]
+            .as_deref()
+            .filter(|s| {
+                update_compatible(
+                    (s.top, s.updatable, s.build_flags, s.geom_sig),
+                    j.top,
+                    j.flags,
+                    j.geom_sig,
+                )
+            })
+            .and_then(|s| s.indices.clone())
+            .filter(|k| k.takes(&j.decodes));
+        jobs[i].kept = kept;
     }
     for job in &mut jobs {
         let Some(kept) = job.kept.clone() else { continue };
@@ -5622,13 +5625,19 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let mut written: Vec<ID3D12Resource> = Vec::new();
     if decoded > 0 && out.is_none() {
         // No buffer: the structures with packed indices or quantised positions in it get none.
+        let mut keep_idx = 0usize;
+        let mut next_snap = Vec::with_capacity(snapshot.len());
         jobs.retain(|j| {
+            let s = snapshot[keep_idx].take();
+            keep_idx += 1;
             if (!in_call(j) || j.decodes.is_empty()) && j.positions.is_empty() {
+                next_snap.push(s);
                 return true;
             }
             discard(j.dest);
             false
         });
+        snapshot = next_snap;
     }
     let has_decodes = jobs.iter().any(|j| j.kept.is_none() && !j.decodes.is_empty());
     let has_positions = out.is_some() && jobs.iter().any(|j| !j.positions.is_empty());
@@ -5904,29 +5913,42 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     written.extend(out.into_iter().chain(kept_out));
     // Snapshot only earlier BLAS commands. Defer writes to persistent instance
     // arrays until every accepted build has scratch and a destination.
+    // Pack all TLAS instance descriptor outputs in this batch into a single
+    // shared UAV buffer (1 allocation + 1 transition barrier instead of N).
     struct InstanceTable {
-        out: ID3D12Resource,
         gpu: u64,
         addresses: [u64; 2],
         live: Arc<Live>,
     }
+    let total_instances_bytes: u64 = jobs
+        .iter()
+        .filter(|j| j.instances.is_some())
+        .map(|j| (u64::from(j.count) * 64).max(256).next_multiple_of(256))
+        .sum();
+    let instances_buf = (total_instances_bytes > 0)
+        .then(|| buffer(total_instances_bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing instances"))
+        .flatten();
+    let mut instances_offset = 0u64;
+    let instances_base = instances_buf.as_ref().map_or(0, |b| {
+        // SAFETY: a live buffer.
+        unsafe { b.GetGPUVirtualAddress() }
+    });
     let mut tables = Vec::new();
     let mut table_upload = None;
-    for (k, job) in jobs.iter().enumerate() {
-        if job.instances.is_none() {
-            continue;
+    if instances_buf.is_some() {
+        for (k, job) in jobs.iter().enumerate() {
+            if job.instances.is_none() {
+                continue;
+            }
+            let span = (u64::from(job.count) * 64).max(256).next_multiple_of(256);
+            let live = live(l.id());
+            let Some(addresses) = instance_table(&mut table_upload, &live, |live| upload_instance_table(l, live)) else {
+                continue;
+            };
+            let gpu = instances_base + instances_offset;
+            instances_offset += span;
+            tables.push((k, InstanceTable { gpu, addresses, live }));
         }
-        let Some(out) = buffer(u64::from(job.count) * 64, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing instances")
-        else {
-            continue;
-        };
-        let live = live(l.id());
-        let Some(addresses) = instance_table(&mut table_upload, &live, |live| upload_instance_table(l, live)) else {
-            continue;
-        };
-        // SAFETY: a live buffer.
-        let gpu = unsafe { out.GetGPUVirtualAddress() };
-        tables.push((k, InstanceTable { out, gpu, addresses, live }));
     }
     // The builds.
     let mut descs = Vec::new();
@@ -5954,11 +5976,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // lock per batch ([`publish_builds`]), not one per job.
         let mut accepted: Vec<AcceptedBuild<'_>> = Vec::with_capacity(jobs.len());
         let mut dests = DestBatch::default();
-        // Every job's standing generation, under one MAP read lock.
-        let snapshot: Vec<Option<Arc<Generation>>> = {
-            let guard = map_read();
-            jobs.iter().map(|j| guard.as_ref().and_then(|m| m.get(&j.dest)).and_then(|v| v.latest().cloned())).collect()
-        };
         let mut published_into = PublishedInto {
             list: l.id(),
             writes: &mut writes,
@@ -6276,8 +6293,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }
         POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
         passes = true;
-        transient += (u64::from(job.count) * 64).next_multiple_of(256);
-        written.push(table.out.clone());
+        transient += (u64::from(job.count) * 64).max(256).next_multiple_of(256);
+    }
+    if instances_offset > 0
+        && let Some(buf) = instances_buf
+    {
+        written.push(buf);
     }
     if !written.is_empty() {
         let barriers: Vec<_> = written

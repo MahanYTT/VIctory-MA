@@ -142,53 +142,64 @@ float4 mul_row_to_prev(float4 v) {
 
 // A raindrop moved on its own (beyond camera reprojection) and downward in the world,
 // meaning it was higher (+world_up) in the previous frame.
-bool falls(int2 p) {
-    float d = load_depth(p);
+bool falls_val(int2 p, float d, float2 m) {
     if (!(d > 0.0)) return false;
     float2 fsize = float2(render_size);
     float2 to_pixels = fsize * float2(0.5, -0.5);
-    float2 here = (float2(p) + 0.5) * float2(2.0, -2.0) / fsize + float2(-1.0, 1.0);
+    float2 here = (float2(p) + 0.5) * (float2(2.0, -2.0) * rcp(fsize)) + float2(-1.0, 1.0);
     float4 was = mul_row_to_prev(float4(here, d, 1.0));
     if (!(was.w > 0.0)) return false;
-    float2 at = was.xy / was.w;
-    float2 own = load_motion(p) - (at - here) * to_pixels;
-    float moved = length(own);
-    if (!(moved > 2.0)) return false;
+    float2 at = was.xy * rcp(was.w);
+    float2 own = m - (at - here) * to_pixels;
+    float moved2 = dot(own, own);
+    if (!(moved2 > 4.0)) return false;
     float2 up = (world_up.xy - at * world_up.w) * to_pixels;
-    float up_len = length(up);
-    if (!(up_len > 1e-5)) return false;
-    return dot(own, up) > 0.7 * moved * up_len;
+    float up2 = dot(up, up);
+    if (!(up2 > 1e-10)) return false;
+    float du = dot(own, up);
+    return du > 0.0 && (du * du) > (0.49 * moved2 * up2);
+}
+
+bool falls(int2 p) {
+    return falls_val(p, load_depth(p), load_motion(p));
 }
 
 // Little around it moves alike at the same depth (unlike a person or vehicle).
-bool thin(int2 p) {
-    float d = load_depth(p);
-    float2 m = load_motion(p);
+bool thin(int2 p, float d, float2 m) {
     float near_tol = 0.15 * max(abs(m.x), abs(m.y)) + 0.5;
+    float inv_d = rcp(d);
     int2 max_coord = int2(render_size) - 1;
     int alike = 0;
     for (int y = -8; y <= 8; y += 2) {
         for (int x = -8; x <= 8; x += 2) {
             int2 q = clamp(p + int2(x, y), int2(0, 0), max_coord);
             float2 dm = abs(load_motion(q) - m);
-            float rd = abs(load_depth(q) / d - 1.0);
-            alike += (dm.x < near_tol && dm.y < near_tol && rd < 0.05) ? 1 : 0;
+            if (dm.x < near_tol) {
+                if (dm.y < near_tol) {
+                    float rd = abs(load_depth(q) * inv_d - 1.0);
+                    if (rd < 0.05) {
+                        alike += 1;
+                        if (alike > 16) return false;
+                    }
+                }
+            }
         }
     }
-    return alike <= 16;
+    return true;
 }
 
-int2 behind(int2 p) {
+int2 behind(int2 p, float p_depth) {
     int width = (int)render_size.x;
     for (int away = 1; away <= 6; ++away) {
         int2 found = p;
-        float farthest = load_depth(p);
+        float farthest = p_depth;
         [unroll] for (int side = -1; side <= 1; side += 2) {
             int2 q = p + int2(side * away, 0);
             if (q.x < 0) continue;
             if (q.x >= width) continue;
-            [branch] if (falls(q)) continue;
             float d = load_depth(q);
+            float2 m = load_motion(q);
+            [branch] if (falls_val(q, d, m)) continue;
             // Reverse-Z: smaller depth is farther behind the raindrop.
             if (d <= farthest) {
                 found = q;
@@ -207,20 +218,26 @@ void main(uint3 tid : SV_DispatchThreadID) {
     if (tid.x >= out_w) return;
     if (tid.y >= out_h) return;
     int2 p = int2(tid.xy);
-    int2 from = p;
+    float d0 = depth_in.Load(int3(p, 0));
+    float2 m0_raw = motion_in.Load(int3(p, 0));
     // FXC cs_5_1 does not short-circuit && or ?:, so use nested [branch] ifs
     // to avoid running the 9x9 thin() + behind() searches on non-rain pixels.
     [branch] if (tid.x < render_size.x) {
         [branch] if (tid.y < render_size.y) {
-            [branch] if (falls(p)) {
-                [branch] if (thin(p)) {
-                    from = behind(p);
+            float2 m0 = m0_raw * mv_scale;
+            [branch] if (falls_val(p, d0, m0)) {
+                [branch] if (thin(p, d0, m0)) {
+                    int2 from = behind(p, d0);
+                    if (from.x != p.x) {
+                        d0 = depth_in.Load(int3(from, 0));
+                        m0_raw = motion_in.Load(int3(from, 0));
+                    }
                 }
             }
         }
     }
-    depth_out[tid.xy] = depth_in.Load(int3(from, 0));
-    motion_out[tid.xy] = motion_in.Load(int3(from, 0));
+    depth_out[tid.xy] = d0;
+    motion_out[tid.xy] = m0_raw;
 }
 "#;
 
@@ -350,13 +367,35 @@ impl Pass {
             })
         }
         .map_err(|e| format!("CreateDescriptorHeap: {e}"))?;
-        // SAFETY: plain queries on live device & heap.
+        // SAFETY: plain queries on live device & heap; pre-populate the
+        // invariant output UAV descriptors for every ring slot once up front.
         let (step, cpu_start, gpu_start) = unsafe {
-            (
-                device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize,
-                heap.GetCPUDescriptorHandleForHeapStart().ptr,
-                heap.GetGPUDescriptorHandleForHeapStart().ptr,
-            )
+            let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let cpu_start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            let gpu_start = heap.GetGPUDescriptorHandleForHeapStart().ptr;
+            let uav_desc = |format| D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: format,
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
+            };
+            let depth_uav = uav_desc(DXGI_FORMAT_R32_FLOAT);
+            let mv_uav = uav_desc(mv_format);
+            for slot in 0..RING_SLOTS {
+                let base = slot * VIEWS_PER_SLOT;
+                device.CreateUnorderedAccessView(
+                    &depth,
+                    None,
+                    Some(&depth_uav),
+                    D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu_start + (base + 2) * step },
+                );
+                device.CreateUnorderedAccessView(
+                    &vectors,
+                    None,
+                    Some(&mv_uav),
+                    D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu_start + (base + 3) * step },
+                );
+            }
+            (step, cpu_start, gpu_start)
         };
         Ok(Self { depth, vectors, size, mv_format, heap, cpu_start, gpu_start, step, slot: 0 })
     }
@@ -387,6 +426,26 @@ impl Pass {
         mv_src: &ID3D12Resource,
         params: Params,
     ) -> Option<(ID3D12Resource, ID3D12Resource)> {
+        // On cuts/resets (`params.size == [0, 0]`) when the source depth format
+        // is directly copy-compatible with `R32_FLOAT`, use hardware `CopyResource`
+        // instead of launching a full-screen compute pass.
+        if params.size == [0, 0] && depth_srv_fmt == DXGI_FORMAT_R32_FLOAT {
+            // SAFETY: open command list, sources in `INPUT_REST` (includes `COPY_SOURCE`),
+            // destinations transitioned `INPUT_REST -> COPY_DEST -> INPUT_REST`.
+            unsafe {
+                list.ResourceBarrier(&[
+                    transition(&self.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+                    transition(&self.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+                ]);
+                list.CopyResource(&self.depth, depth_src);
+                list.CopyResource(&self.vectors, mv_src);
+                list.ResourceBarrier(&[
+                    transition(&self.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
+                    transition(&self.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
+                ]);
+            }
+            return Some((self.depth.clone(), self.vectors.clone()));
+        }
         let pipe = pipeline(device)?;
         let base_idx = self.slot * VIEWS_PER_SLOT;
         self.slot = (self.slot + 1) % RING_SLOTS;
@@ -400,19 +459,17 @@ impl Pass {
                 Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
             },
         };
-        let uav_desc = |format| D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: format,
-            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
-            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
-        };
         let words = params.words();
-        // SAFETY: live device, open command list, valid descriptors in our ring slot,
-        // sources in `INPUT_REST` and destinations transitioned `INPUT_REST -> UAV -> INPUT_REST`.
+        // Only dispatch the active render sub-region when non-zero; DLSS-G/FSR-FG
+        // tags use `inputs.render` as their extent, avoiding wasted DRS border work.
+        let dispatch_w = if params.size[0] > 0 { params.size[0].min(self.size[0]) } else { self.size[0] };
+        let dispatch_h = if params.size[1] > 0 { params.size[1].min(self.size[1]) } else { self.size[1] };
+        // SAFETY: live device, open command list, valid descriptors in our ring slot
+        // (output UAVs pre-created in `Pass::new`), sources in `INPUT_REST` and
+        // destinations transitioned `INPUT_REST -> UAV -> INPUT_REST`.
         unsafe {
             device.CreateShaderResourceView(depth_src, Some(&srv_desc(depth_srv_fmt)), cpu(0));
             device.CreateShaderResourceView(mv_src, Some(&srv_desc(self.mv_format)), cpu(1));
-            device.CreateUnorderedAccessView(&self.depth, None, Some(&uav_desc(DXGI_FORMAT_R32_FLOAT)), cpu(2));
-            device.CreateUnorderedAccessView(&self.vectors, None, Some(&uav_desc(self.mv_format)), cpu(3));
 
             list.ResourceBarrier(&[
                 transition(&self.depth, INPUT_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
@@ -423,7 +480,7 @@ impl Pass {
             list.SetPipelineState(&pipe.pso);
             list.SetComputeRoot32BitConstants(0, WORDS, words.as_ptr().cast(), 0);
             list.SetComputeRootDescriptorTable(1, gpu);
-            list.Dispatch(self.size[0].div_ceil(8), self.size[1].div_ceil(8), 1);
+            list.Dispatch(dispatch_w.div_ceil(8), dispatch_h.div_ceil(8), 1);
             list.ResourceBarrier(&[
                 transition(&self.depth, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, INPUT_REST),
                 transition(&self.vectors, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, INPUT_REST),

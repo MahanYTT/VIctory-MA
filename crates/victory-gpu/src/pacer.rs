@@ -31,7 +31,8 @@ const MAX_SLEEP_NS: u64 = 100 * ONE_MS_NS;
 const RECALIBRATE_INTERVAL_NS: u64 = 500 * ONE_MS_NS;
 
 const MAX_FRAMES: usize = 4;
-const MAX_SUBMISSIONS: usize = 64;
+const MAX_SUBMISSIONS_PER_FRAME: usize = 64;
+const MAX_SUBMISSIONS: usize = MAX_FRAMES * MAX_SUBMISSIONS_PER_FRAME;
 const MAX_QUERIES: usize = MAX_SUBMISSIONS * 2;
 
 /// User configuration for `VICTORY_GPU_PACER`.
@@ -213,6 +214,7 @@ struct QuerySlot {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct FrameRecord {
+    bank: usize,
     signal_value: u64,
     pairs: usize,
     incomplete: bool,
@@ -223,9 +225,9 @@ struct PacerState {
     frames: VecDeque<FrameRecord>,
     active_frame: Option<FrameRecord>,
     queries: VecDeque<QuerySlot>,
-    next_slot: usize,
-    slot_fence: [u64; MAX_SUBMISSIONS],
-    slot_in_use: [bool; MAX_SUBMISSIONS],
+    bank_in_use: [bool; MAX_FRAMES],
+    bank_fence: [u64; MAX_FRAMES],
+    next_bank: usize,
     frame_gen: u64,
     fence_value: u64,
     calibration: Calibration,
@@ -246,8 +248,9 @@ struct GpuPacer {
     _query_heap: ID3D12QueryHeap,
     _readback: ID3D12Resource,
     readback_ptr: *const u64,
-    begin_lists: [ID3D12CommandList; MAX_SUBMISSIONS],
-    end_lists: [ID3D12CommandList; MAX_SUBMISSIONS],
+    begin_lists: Box<[ID3D12CommandList]>,
+    end_lists: Box<[ID3D12CommandList]>,
+    resolve_lists: [ID3D12CommandList; MAX_FRAMES],
     fence: ID3D12Fence,
     timestamp_period_ns: f64,
     state: Mutex<PacerState>,
@@ -332,23 +335,36 @@ impl GpuPacer {
                 begin.Close().ok()?;
                 begin_vec.push(begin.cast().ok()?);
 
+                // Omit mid-frame `ResolveQueryData` here: resolving once per
+                // frame in `end_frame` eliminates 20-32 GPU pipe drains per frame.
                 let end: ID3D12GraphicsCommandList = device
                     .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
                     .ok()?;
                 end.EndQuery(&query_heap, D3D12_QUERY_TYPE_TIMESTAMP, q1);
-                end.ResolveQueryData(
-                    &query_heap,
-                    D3D12_QUERY_TYPE_TIMESTAMP,
-                    q0,
-                    2,
-                    &readback,
-                    u64::from(q0) * 8,
-                );
                 end.Close().ok()?;
                 end_vec.push(end.cast().ok()?);
             }
-            let begin_lists: [ID3D12CommandList; MAX_SUBMISSIONS] = begin_vec.try_into().ok()?;
-            let end_lists: [ID3D12CommandList; MAX_SUBMISSIONS] = end_vec.try_into().ok()?;
+            let mut resolve_vec: Vec<ID3D12CommandList> = Vec::with_capacity(MAX_FRAMES);
+            let queries_per_bank = (MAX_SUBMISSIONS_PER_FRAME * 2) as u32;
+            for bank in 0..MAX_FRAMES {
+                let first_q = (bank * MAX_SUBMISSIONS_PER_FRAME * 2) as u32;
+                let resolve: ID3D12GraphicsCommandList = device
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+                    .ok()?;
+                resolve.ResolveQueryData(
+                    &query_heap,
+                    D3D12_QUERY_TYPE_TIMESTAMP,
+                    first_q,
+                    queries_per_bank,
+                    &readback,
+                    u64::from(first_q) * 8,
+                );
+                resolve.Close().ok()?;
+                resolve_vec.push(resolve.cast().ok()?);
+            }
+            let begin_lists = begin_vec.into_boxed_slice();
+            let end_lists = end_vec.into_boxed_slice();
+            let resolve_lists: [ID3D12CommandList; MAX_FRAMES] = resolve_vec.try_into().ok()?;
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
 
             Some(Self {
@@ -359,6 +375,7 @@ impl GpuPacer {
                 readback_ptr,
                 begin_lists,
                 end_lists,
+                resolve_lists,
                 fence,
                 timestamp_period_ns,
                 state: Mutex::new(PacerState {
@@ -366,9 +383,9 @@ impl GpuPacer {
                     frames: VecDeque::with_capacity(MAX_FRAMES),
                     active_frame: None,
                     queries: VecDeque::with_capacity(MAX_SUBMISSIONS),
-                    next_slot: 0,
-                    slot_fence: [0; MAX_SUBMISSIONS],
-                    slot_in_use: [false; MAX_SUBMISSIONS],
+                    bank_in_use: [false; MAX_FRAMES],
+                    bank_fence: [0; MAX_FRAMES],
+                    next_bank: 0,
                     frame_gen: 0,
                     fence_value: 0,
                     calibration: Calibration::new(dev_ts, host_ns, timestamp_period_ns),
@@ -385,9 +402,8 @@ impl GpuPacer {
         st.frame_gen = st.frame_gen.wrapping_add(1);
         st.active_frame = None;
         st.frames.clear();
-        for q in st.queries.drain(..) {
-            st.slot_in_use[q.slot] = false;
-        }
+        st.queries.clear();
+        st.bank_in_use = [false; MAX_FRAMES];
     }
 
     fn enable(&self) -> bool {
@@ -402,9 +418,8 @@ impl GpuPacer {
         st.calibration = Calibration::new(dev_ts, host_ns, self.timestamp_period_ns);
         st.frame_gen = st.frame_gen.wrapping_add(1);
         st.frames.clear();
-        for q in st.queries.drain(..) {
-            st.slot_in_use[q.slot] = false;
-        }
+        st.queries.clear();
+        st.bank_in_use = [false; MAX_FRAMES];
         st.active_frame = None;
         st.enabled = true;
         RECORDING.store(true, Ordering::Release);
@@ -426,19 +441,89 @@ impl GpuPacer {
         *self.stats.lock().unwrap_or_else(|e| e.into_inner()) = TelemetryWindow::default();
     }
 
+    fn claim_bank(st: &mut PacerState, completed: u64) -> Option<usize> {
+        for offset in 0..MAX_FRAMES {
+            let bank = (st.next_bank + offset) % MAX_FRAMES;
+            if !st.bank_in_use[bank] && st.bank_fence[bank] <= completed {
+                st.bank_in_use[bank] = true;
+                st.next_bank = (bank + 1) % MAX_FRAMES;
+                return Some(bank);
+            }
+        }
+        None
+    }
+
     fn end_frame(&self) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !st.enabled {
+        // SAFETY: plain fence query on live fence.
+        let completed = unsafe { self.fence.GetCompletedValue() };
+        if completed == u64::MAX {
+            self.disable();
             return;
         }
-        st.frame_gen = st.frame_gen.wrapping_add(1);
-        if let Some(finished) = st.active_frame.take()
-            && finished.pairs > 0
-        {
-            st.frames.push_back(finished);
-        }
-        if st.frames.len() < MAX_FRAMES {
-            st.active_frame = Some(FrameRecord::default());
+        let to_resolve = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.enabled {
+                return;
+            }
+            st.frame_gen = st.frame_gen.wrapping_add(1);
+            let finished = st.active_frame.take();
+            let resolve = if let Some(mut finished) = finished {
+                if finished.pairs > 0 && !finished.incomplete {
+                    let signal_value = st.fence_value + 1;
+                    st.fence_value = signal_value;
+                    finished.signal_value = signal_value;
+                    st.bank_fence[finished.bank] = signal_value;
+                    Some((finished, self.resolve_lists[finished.bank].clone()))
+                } else {
+                    let drain_n = finished.pairs.min(st.queries.len());
+                    for _ in 0..drain_n {
+                        st.queries.pop_back();
+                    }
+                    st.bank_in_use[finished.bank] = false;
+                    None
+                }
+            } else {
+                None
+            };
+            if st.frames.len() < MAX_FRAMES
+                && let Some(bank) = Self::claim_bank(&mut st, completed)
+            {
+                st.active_frame = Some(FrameRecord { bank, ..FrameRecord::default() });
+            }
+            resolve
+        };
+
+        let Some((finished, resolve_cl)) = to_resolve else {
+            return;
+        };
+        let lists = [Some(resolve_cl)];
+        // SAFETY: `resolve_cl` is a closed static list for `finished.bank` whose
+        // prior fence completed before this bank was claimed; executes once per frame.
+        let signalled = unsafe {
+            crate::residency::execute(&self.queue, &lists);
+            self.queue.Signal(&self.fence, finished.signal_value).is_ok()
+        };
+        if signalled {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.enabled {
+                st.frames.push_back(finished);
+            } else {
+                st.bank_in_use[finished.bank] = false;
+            }
+        } else {
+            {
+                let mut ctrl = self.controller.lock().unwrap_or_else(|e| e.into_inner());
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.bank_fence[finished.bank] = u64::MAX;
+                Self::disable_state(&mut st);
+                ctrl.reset();
+                *self.stats.lock().unwrap_or_else(|e| e.into_inner()) = TelemetryWindow::default();
+            }
+            tracing::warn!(
+                bank = finished.bank,
+                signal_value = finished.signal_value,
+                "GPU pacer: queue.Signal failed after end-of-frame resolve; disabling pacer"
+            );
         }
     }
 
@@ -450,37 +535,21 @@ impl GpuPacer {
         if lists.is_empty() {
             return;
         }
-        // SAFETY: plain fence query on live fence.
-        let completed = unsafe { self.fence.GetCompletedValue() };
-        if completed == u64::MAX {
-            // SAFETY: forwarded from caller.
-            unsafe { crate::residency::execute(queue, lists) };
-            return;
-        }
         let reserved = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if !st.enabled {
                 None
             } else if let Some(mut frame) = st.active_frame {
-                let slot = st.next_slot;
-                if frame.incomplete
-                    || frame.pairs >= MAX_SUBMISSIONS / 2
-                    || st.queries.len() >= MAX_SUBMISSIONS
-                    || st.slot_in_use[slot]
-                    || st.slot_fence[slot] > completed
-                {
+                if frame.incomplete || frame.pairs >= MAX_SUBMISSIONS_PER_FRAME {
                     frame.incomplete = true;
                     st.active_frame = Some(frame);
                     None
                 } else {
-                    let signal_value = st.fence_value + 1;
-                    st.fence_value = signal_value;
-                    st.next_slot = (slot + 1) % MAX_SUBMISSIONS;
-                    st.slot_in_use[slot] = true;
-                    st.slot_fence[slot] = signal_value;
+                    let slot = frame.bank * MAX_SUBMISSIONS_PER_FRAME + frame.pairs;
+                    frame.pairs += 1;
+                    st.active_frame = Some(frame);
                     Some((
                         slot,
-                        signal_value,
                         st.frame_gen,
                         self.begin_lists[slot].clone(),
                         self.end_lists[slot].clone(),
@@ -490,7 +559,7 @@ impl GpuPacer {
                 None
             }
         };
-        let Some((slot, signal_value, frame_gen, begin_cl, end_cl)) = reserved else {
+        let Some((slot, frame_gen, begin_cl, end_cl)) = reserved else {
             // SAFETY: forwarded from caller.
             unsafe { crate::residency::execute(queue, lists) };
             return;
@@ -501,51 +570,15 @@ impl GpuPacer {
         wrapped.extend(lists.iter().cloned());
         wrapped.push(Some(end_cl));
 
+        // SAFETY: `begin_cl` and `end_cl` are closed static lists belonging to
+        // this frame's disjoint bank whose prior fence completed before claim;
+        // `lists` satisfy caller contract.
+        unsafe { crate::residency::execute(queue, &wrapped) };
         let submit_ts = monotonic_ns();
-        // SAFETY: `begin_cl` and `end_cl` are closed static lists whose prior
-        // fence completed above; `lists` satisfy caller contract.
-        let signalled = unsafe {
-            crate::residency::execute(queue, &wrapped);
-            queue.Signal(&self.fence, signal_value).is_ok()
-        };
 
-        let disable_after = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if signalled
-                && st.enabled
-                && st.frame_gen == frame_gen
-                && let Some(mut frame) = st.active_frame
-            {
-                st.queries.push_back(QuerySlot { slot, submit_ts });
-                frame.signal_value = frame.signal_value.max(signal_value);
-                frame.pairs += 1;
-                st.active_frame = Some(frame);
-                false
-            } else {
-                st.slot_in_use[slot] = false;
-                if !signalled {
-                    st.slot_fence[slot] = u64::MAX;
-                    Self::disable_state(&mut st);
-                    true
-                } else {
-                    false
-                }
-            }
-        };
-        if disable_after {
-            {
-                let mut ctrl = self.controller.lock().unwrap_or_else(|e| e.into_inner());
-                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                if !st.enabled {
-                    ctrl.reset();
-                    *self.stats.lock().unwrap_or_else(|e| e.into_inner()) = TelemetryWindow::default();
-                }
-            }
-            tracing::warn!(
-                slot,
-                signal_value,
-                "GPU pacer: queue.Signal failed after ExecuteCommandLists; poisoning slot and disabling pacer"
-            );
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.enabled && st.frame_gen == frame_gen && st.active_frame.is_some() {
+            st.queries.push_back(QuerySlot { slot, submit_ts });
         }
     }
 
@@ -571,14 +604,14 @@ impl GpuPacer {
                 st.frames.pop_front();
                 let drain_n = frame.pairs.min(st.queries.len());
                 let cap = if frame.incomplete { 0 } else { drain_n };
-                let mut slots: SmallVec<[QuerySlot; 32]> = SmallVec::with_capacity(cap);
-                let mut pairs: SmallVec<[(u64, u64); 32]> = SmallVec::with_capacity(cap);
+                let mut slots: SmallVec<[QuerySlot; 64]> = SmallVec::with_capacity(cap);
+                let mut pairs: SmallVec<[(u64, u64); 64]> = SmallVec::with_capacity(cap);
                 for q in st.queries.drain(..drain_n) {
                     if !frame.incomplete {
                         let q0 = q.slot * 2;
                         // SAFETY: `fence.GetCompletedValue() >= frame.signal_value` guarantees GPU
-                        // `ResolveQueryData` for `q0..q0 + 2` has finished writing into the
-                        // persistently-mapped readback buffer, and `slot_in_use[q.slot]` remains
+                        // `ResolveQueryData` for `frame.bank` has finished writing into the
+                        // persistently-mapped readback buffer, and `bank_in_use[frame.bank]` remains
                         // `true` under `self.state` until after these reads complete.
                         let (t0, t1) = unsafe {
                             (
@@ -589,8 +622,8 @@ impl GpuPacer {
                         slots.push(q);
                         pairs.push((t0, t1));
                     }
-                    st.slot_in_use[q.slot] = false;
                 }
+                st.bank_in_use[frame.bank] = false;
                 (frame, st.calibration, slots, pairs)
             };
 

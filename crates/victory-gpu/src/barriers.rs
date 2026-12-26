@@ -404,11 +404,15 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
     (there, back)
 }
 
-/// Runtime recording only.
-/// Keep the experiment outside the pipeline manifest's VICTORY_/VKD3D_ inputs.
+/// Runtime recording only (`VICTORY_SCOPED_BARRIERS`, default ON; set `0`/`off` to disable).
+/// Keep outside the pipeline manifest's VICTORY_/VKD3D_ inputs.
 pub(crate) fn scoped_barriers() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SCOPED_BARRIERS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_SCOPED_BARRIERS")
+            .ok()
+            .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    })
 }
 
 /// Append only the required layout transitions. In particular, layouts()
@@ -544,8 +548,16 @@ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Text
             let compute = crate::queues::async_compute()
                 && unsafe { list7.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
             if compute {
-                let textures: Vec<_> = barriers.iter().map(sanitize_compute_texture).collect();
-                record(&list7, &[], &textures);
+                if barriers.len() <= 16 {
+                    let mut stack = [barriers[0]; 16];
+                    for (dst, src) in stack.iter_mut().zip(barriers.iter()) {
+                        *dst = sanitize_compute_texture(src);
+                    }
+                    record(&list7, &[], &stack[..barriers.len()]);
+                } else {
+                    let textures: Vec<_> = barriers.iter().map(sanitize_compute_texture).collect();
+                    record(&list7, &[], &textures);
+                }
             } else {
                 record(&list7, &[], barriers);
             }
@@ -1923,6 +1935,17 @@ impl Batch {
         }
         if !self.is_empty() {
             if self.full() && globals == [FULL] && textures.is_empty() {
+                return true;
+            }
+            // A trailing `FULL` global barrier with no intervening texture
+            // transitions strictly subsumes preceding non-split globals.
+            if self.textures.is_empty()
+                && textures.is_empty()
+                && globals == [FULL]
+                && !ordering_boundary(&self.globals, &[])
+            {
+                self.globals.clear();
+                self.globals.push(FULL);
                 return true;
             }
             if ordering_boundary(&self.globals, &self.textures)

@@ -287,18 +287,37 @@ impl Memory {
                 // for: a structure is more than 64 KiB.
                 // shortcut: a page of a title buffer inside this one that
                 // has a copy of its own is given this copy too.
-                let mut pages = Vec::new();
                 let (first, len) = {
                     let (first, len) = shadow.span();
                     section.map_or((first, len), |(at, n)| (first + at, n))
                 };
                 let mut at = first.next_multiple_of(PAGE);
+                let end_limit = (first + len).min((u64::from(MEMORY_PAGES) - 1) * PAGE);
+                let max_pages = end_limit.saturating_sub(at) as usize / PAGE as usize;
+                let mut pages = Vec::with_capacity(max_pages);
+                let num = n as u32 + 1;
+                // Two-pass directory fill with a single `SeqCst` fence: avoids
+                // 64–8,192 PCIe write-combining drains per mapped buffer while
+                // keeping every offset visible before its copy number.
                 while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
-                    if self.entry(at / PAGE).0 == 0 {
-                        self.fill(at / PAGE, n as u32 + 1, (at - first) as u32);
-                        pages.push((at / PAGE) as u32);
+                    let p = at / PAGE;
+                    if self.entry(p).0 == 0 {
+                        let idx = p as usize * 2;
+                        let off = (at - first) as u32;
+                        self.entries[idx + 1] = off;
+                        self.entries[idx] = num;
+                        // SAFETY: `idx + 1 < MEMORY_PAGES * 2`, inside the directory mapping.
+                        unsafe { self.directory.1.add(idx + 1).write_volatile(off) };
+                        pages.push(p as u32);
                     }
                     at += PAGE;
+                }
+                if !pages.is_empty() {
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                    for &p in &pages {
+                        // SAFETY: `p < MEMORY_PAGES - 1`, inside the directory mapping.
+                        unsafe { self.directory.1.add(p as usize * 2).write_volatile(num) };
+                    }
                 }
                 self.copies[n] = Some(Numbered {
                     shadow: shadow.clone(),

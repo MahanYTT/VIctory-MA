@@ -1854,7 +1854,7 @@ fn drop_finished(presenting: &mut Option<Presenting>) {
 fn wait_for_picture(at: Instant) {
     let remaining = at.saturating_duration_since(Instant::now());
     if !remaining.is_zero() {
-        std::thread::sleep(remaining);
+        crate::frame::sleep_for(remaining);
     }
 }
 

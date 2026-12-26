@@ -1581,12 +1581,22 @@ const WIDE_JOB: usize = 1 << 20;
 /// The snapshots noted while a submission is prepared
 /// (from, to, bytes), taken by [`take_snapshots`].
 static SNAPS: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new());
+/// Fast-path flag indicating whether `SNAPS` may be non-empty, so
+/// [`Shadow::copy_back_done`] avoids locking `SNAPS` on the common empty case.
+static SNAPS_NONEMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// When a submission's refreshes are done and before its lists go to the
 /// card: takes the snapshots [`Shadow::writing`] noted.
 pub(crate) fn take_snapshots() {
     let _zone = victory_tracy::zone!("snapshots of ranges shaders may write");
-    let snaps = std::mem::take(&mut *SNAPS.lock().unwrap_or_else(|e| e.into_inner()));
+    if !SNAPS_NONEMPTY.load(Ordering::Acquire) {
+        return;
+    }
+    let snaps = {
+        let mut guard = SNAPS.lock().unwrap_or_else(|e| e.into_inner());
+        SNAPS_NONEMPTY.store(false, Ordering::Release);
+        std::mem::take(&mut *guard)
+    };
     if snaps.is_empty() {
         return;
     }
@@ -3049,6 +3059,9 @@ impl Shadow {
         if self.mapped {
             mapped_read(0, taken);
         }
+        if taken == 0 {
+            return;
+        }
         let total = self.len as usize;
         let mut before = locked(&self.before, 4);
         #[cfg(feature = "diagnostics")]
@@ -3060,9 +3073,6 @@ impl Shadow {
         });
         #[cfg(feature = "diagnostics")]
         SNAP_STATS[7].fetch_add(made.elapsed().as_micros() as u64, Ordering::Relaxed);
-        if taken == 0 {
-            return;
-        }
         let at = snapshot.as_mut_ptr() as usize;
         // Noted, and taken with the submission's other snapshots when its
         // refreshes are done (`take_snapshots`): the range is declared from
@@ -3074,6 +3084,9 @@ impl Shadow {
         let mut snaps = SNAPS.lock().unwrap_or_else(|e| e.into_inner());
         let data = self.data as usize;
         snaps.extend(parts.into_iter().filter(|&(from, to)| from < to).map(|(from, to)| (data + from, at + from, to - from)));
+        if !snaps.is_empty() {
+            SNAPS_NONEMPTY.store(true, Ordering::Release);
+        }
     }
 
     /// After the submission ran: copies the bytes its shaders wrote back
@@ -3266,7 +3279,7 @@ impl Shadow {
             // Parts noted for the snapshot and not yet taken: none, if
             // nothing declared is released early (the lock order is
             // `pending`, `before`, `SNAPS`, as in `writing`).
-            {
+            if SNAPS_NONEMPTY.load(Ordering::Acquire) {
                 let (lo, hi) = (bytes.as_ptr() as usize, bytes.as_ptr() as usize + bytes.capacity());
                 let snaps = SNAPS.lock().unwrap_or_else(|e| e.into_inner());
                 let noted = snaps.iter().filter(|&&(_, to, _)| to >= lo && to < hi).count();
@@ -3746,8 +3759,10 @@ impl Shadow {
                         self.copy_stale(from, to, now, &written, &[], skip.then_some(marks.as_slice()));
                     if let Some(ep) = crate::watch::clean_guarded_or_journal(from, to, now, None) {
                         let mut spans = self.clean_spans.lock().unwrap_or_else(|e| e.into_inner());
-                        if spans.len() >= 8192 {
-                            spans.clear();
+                        if spans.len() >= 8192
+                            && let Some(evict) = spans.keys().next().copied()
+                        {
+                            spans.remove(&evict);
                         }
                         spans.insert((from, to), (true, now, ep));
                     }
@@ -3792,8 +3807,10 @@ impl Shadow {
                 );
                 if let Some(ep) = crate::watch::clean_ahead_or_journal(from, to, now, None) {
                     let mut spans = self.clean_spans.lock().unwrap_or_else(|e| e.into_inner());
-                    if spans.len() >= 8192 {
-                        spans.clear();
+                    if spans.len() >= 8192
+                        && let Some(evict) = spans.keys().next().copied()
+                    {
+                        spans.remove(&evict);
                     }
                     spans.insert((from, to), (false, now, ep));
                 }

@@ -327,7 +327,7 @@ fn submit_cut(this: This, lists: &[This]) {
 pub(crate) struct Ahead {
     queue: usize,
     to: usize,
-    head: Vec<(Vec<crate::list::Detached>, Vec<usize>)>,
+    head: Option<(Vec<crate::list::Detached>, Vec<usize>)>,
     tail: crate::list::Parts,
     lists: usize,
 }
@@ -339,7 +339,7 @@ unsafe impl Send for Ahead {}
 impl Ahead {
     fn take(this: This, lists: &[This]) -> Ahead {
         let cut = lists.iter().position(|&l| crate::list::cut_list(l)).unwrap_or(lists.len());
-        let head = if cut > 0 { vec![crate::list::detach(&lists[..cut])] } else { Vec::new() };
+        let head = (cut > 0).then(|| crate::list::detach(&lists[..cut]));
         let tail = if cut < lists.len() { crate::list::detach_parts(&lists[cut..]) } else { Vec::new() };
         Ahead {
             queue: this as usize,
@@ -359,22 +359,35 @@ impl Ahead {
         let Some(host) = crate::host::host() else {
             return;
         };
-        let (now, behind) = if lock(&queue(this).held).is_empty() {
-            (self.head, Vec::new())
-        } else {
-            (Vec::new(), self.head)
+        let mut pushed = false;
+        let run_now = {
+            let mut held = lock(&queue(this).held);
+            if held.is_empty() {
+                self.head
+            } else {
+                if let Some((taken, order)) = self.head {
+                    held.push_back(Held::Run(taken, order, [0; 2]));
+                    pushed = true;
+                }
+                for (waits, taken, order) in self.tail {
+                    held.extend(waits.into_iter().map(Held::Value));
+                    held.push_back(Held::Run(taken, order, [0; 2]));
+                    pushed = true;
+                }
+                drop(held);
+                if pushed {
+                    mark_waiting(this);
+                }
+                release_held(false, Releaser::Queue);
+                return;
+            }
         };
-        for (taken, order) in now {
+        if let Some((taken, order)) = run_now {
             crate::list::mark_sent(&taken, &order);
             host.execute_late(taken, order, self.to, [0; 2]);
         }
-        let mut pushed = false;
-        {
+        if !self.tail.is_empty() {
             let mut held = lock(&queue(this).held);
-            for (taken, order) in behind {
-                held.push_back(Held::Run(taken, order, [0; 2]));
-                pushed = true;
-            }
             for (waits, taken, order) in self.tail {
                 held.extend(waits.into_iter().map(Held::Value));
                 held.push_back(Held::Run(taken, order, [0; 2]));
@@ -420,9 +433,6 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
 /// [`RELEASING`].
 pub(crate) fn release_held(all: bool, by: Releaser) {
     if WAITING_LEN.load(Ordering::Acquire) == 0 {
-        return;
-    }
-    if lock(&WAITING).is_empty() {
         return;
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
@@ -490,11 +500,19 @@ fn drain_held(all: bool) {
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
     let mut at_value;
+    let mut queues: smallvec::SmallVec<[usize; 8]> = smallvec::SmallVec::new();
     loop {
         at_value = false;
-        let queues = lock(&WAITING).clone();
+        if WAITING_LEN.load(Ordering::Acquire) == 0 {
+            break;
+        }
+        {
+            let waiting = lock(&WAITING);
+            queues.clear();
+            queues.extend_from_slice(&waiting);
+        }
         let mut moved = false;
-        for q in queues {
+        for &q in &queues {
             // SAFETY: a live queue: one is freed and taken off the list
             // only with `RELEASING` held, which this pass holds
             // ([`release`]).

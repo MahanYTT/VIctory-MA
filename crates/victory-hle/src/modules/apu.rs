@@ -756,14 +756,14 @@ fn process(
         && stream.packet_index < MAX_CLIP_PACKETS
         && packet.len() <= MAX_CACHED_PACKET_BYTES;
 
-    let cached_hit = if eligible {
-        let next_hash = chain_hash(&stream.prefix_hash, packet);
+    let next_hash = eligible.then(|| chain_hash(&stream.prefix_hash, packet));
+    let cached_hit = if let Some(hash) = next_hash {
         let key = PcmKey {
             channels: channels as u8,
-            chain_hash: next_hash,
+            chain_hash: hash,
         };
         if let Some(hit) = cache.and_then(|c| c.get(&key)) {
-            stream.prefix_hash = next_hash;
+            stream.prefix_hash = hash;
             stream.packet_index += 1;
             stream.deferred.push(packet.to_vec());
             Some(hit)
@@ -798,14 +798,16 @@ fn process(
                 return;
             }
         };
-        if eligible && decoded > 0 && decoded <= MAX_CACHED_FRAMES {
-            let next_hash = chain_hash(&stream.prefix_hash, packet);
-            stream.prefix_hash = next_hash;
+        if let Some(hash) = next_hash
+            && decoded > 0
+            && decoded <= MAX_CACHED_FRAMES
+        {
+            stream.prefix_hash = hash;
             stream.packet_index += 1;
             if let Some(cache) = cache {
                 let key = PcmKey {
                     channels: channels as u8,
-                    chain_hash: next_hash,
+                    chain_hash: hash,
                 };
                 cache.insert(key, Arc::<[f32]>::from(&pcm[..decoded * channels]));
             }

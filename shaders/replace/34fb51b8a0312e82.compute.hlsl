@@ -309,8 +309,6 @@ void main(uint3 dtid : SV_DispatchThreadID)
     {
         gPrevDepthRaw = prevDepthTex.GatherRed(s0, gatherUV);
         float4 gPrevDepth = abs(gPrevDepthRaw);
-        float4 gPrevNormX = prevNormTex.GatherRed(s0, gatherUV);
-        float4 gPrevNormY = prevNormTex.GatherGreen(s0, gatherUV);
         uint4  gPrevMeta  = asuint(prevMetaTex.GatherRed(s0, gatherUV));
 
         // Reproject current position through previous view-projection to gauge parallax speed.
@@ -361,8 +359,10 @@ void main(uint3 dtid : SV_DispatchThreadID)
         // default confidence to 1.0f so temporal history is not wiped to zero age every frame.
         float accNormalConf = 1.0f;
 
-        if (normalRejParam > 0.0f)
+        if ((normalRejParam > 0.0f) & any(tapValid & (disocc < 1.0f)))
         {
+            float4 gPrevNormX = prevNormTex.GatherRed(s0, gatherUV);
+            float4 gPrevNormY = prevNormTex.GatherGreen(s0, gatherUV);
             float4 ex = mad(gPrevNormX, 2.0f, -1.0f);
             float4 ey = mad(gPrevNormY, 2.0f, -1.0f);
             float4 nz = 1.0f - abs(ex) - abs(ey);
@@ -528,18 +528,23 @@ void main(uint3 dtid : SV_DispatchThreadID)
         {
             // Previous-frame `outLinearDepth` encodes `hasSpec` in its sign bit (`-linearZ`);
             // mask out `+linearZ` (`!hasSpec`) taps so aliased `R9G9B9E5` history bytes from
-            // non-specular pixels never bleed into specular accumulation, and renormalize.
-            float4 gSpecR = prevSpecTex.GatherRed(s1, gatherUV);
-            float4 gSpecG = prevSpecTex.GatherGreen(s1, gatherUV);
-            float4 gSpecB = prevSpecTex.GatherBlue(s1, gatherUV);
-            bool4 finiteS = isfinite(gSpecR) & isfinite(gSpecG) & isfinite(gSpecB);
-            float4 sw = select((gPrevDepthRaw < 0.0f) & finiteS, reprojW, 0.0f);
-            float swSum = sw.x + sw.y + sw.z + sw.w;
-            if (swSum > 0.0f)
+            // non-specular pixels never bleed into specular accumulation, and skip all 3
+            // specular gathers when no valid bilateral tap had specular history last frame.
+            float4 specMaskW = select(gPrevDepthRaw < 0.0f, reprojW, 0.0f);
+            if (any(specMaskW > 0.0f))
             {
-                float3 prevSpec = (weighted_gather_rgb(sw, gSpecR, gSpecG, gSpecB) / swSum) * prevExp;
-                float3 tmPrevSpec = tonemap_fwd(prevSpec, tonemapScale);
-                tmSpec = lerp(tmSpec, tmPrevSpec, (blendFactor * specHistFactor) * viewAlign);
+                float4 gSpecR = prevSpecTex.GatherRed(s1, gatherUV);
+                float4 gSpecG = prevSpecTex.GatherGreen(s1, gatherUV);
+                float4 gSpecB = prevSpecTex.GatherBlue(s1, gatherUV);
+                bool4 finiteS = isfinite(gSpecR) & isfinite(gSpecG) & isfinite(gSpecB);
+                float4 sw = select(finiteS, specMaskW, 0.0f);
+                float swSum = sw.x + sw.y + sw.z + sw.w;
+                if (swSum > 0.0f)
+                {
+                    float3 prevSpec = (weighted_gather_rgb(sw, gSpecR, gSpecG, gSpecB) / swSum) * prevExp;
+                    float3 tmPrevSpec = tonemap_fwd(prevSpec, tonemapScale);
+                    tmSpec = lerp(tmSpec, tmPrevSpec, (blendFactor * specHistFactor) * viewAlign);
+                }
             }
         }
 

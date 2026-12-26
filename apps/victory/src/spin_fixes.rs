@@ -397,20 +397,27 @@ mod frameheap {
 
     #[inline(always)]
     fn rem(x: u64, align: u64) -> u64 {
-        if align.is_power_of_two() { x & (align - 1) } else { x % align }
+        if align.is_power_of_two() {
+            x & (align - 1)
+        } else if align == 0x30 {
+            // 0x30 = 48 = 16 * 3; `y = x >> 4 < 2^60`, so `(y * ceil(2^65 / 3)) >> 65`
+            // computes exact `y / 3` without a 64-bit hardware `div`.
+            let y = x >> 4;
+            let q = ((u128::from(y) * 0xAAAA_AAAA_AAAA_AAABu128) >> 65) as u64;
+            ((y - q * 3) << 4) | (x & 15)
+        } else {
+            x % align
+        }
     }
 
     /// First offset `>= off` whose address (`delta + off`) is aligned to `align`.
     #[inline(always)]
     pub(super) fn align_up(off: u64, delta: u64, align: u64) -> u64 {
-        let sum = delta.wrapping_add(off);
-        if rem(sum, align) == 0 {
+        let r = rem(delta.wrapping_add(off), align);
+        if r == 0 {
             off
         } else {
-            align
-                .wrapping_add(off)
-                .wrapping_sub(1)
-                .wrapping_sub(rem(align.wrapping_add(sum).wrapping_sub(1), align))
+            off.wrapping_add(align - r)
         }
     }
 

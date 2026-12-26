@@ -139,7 +139,7 @@ float3 view_ray(uint2 pixel) {
     return normalize(ndc.x / scale_x * right + ndc.y / scale_y * up - back);
 }
 
-void scene(uint3 id) {
+void scene(uint3 id, bool has_depth, float center_depth) {
     float4 normal_texel = normals_in[id.xy];
     float3 albedo = albedo_in[id.xy].rgb;
     float3 specular = specular_in[id.xy].rgb;
@@ -147,20 +147,25 @@ void scene(uint3 id) {
     if ((flags & 1u) != 0u) {
         // Sky / unwritten G-buffer pixels (and depth == 0 when scene depth is bound) have infinite hit distance.
         float hit_val = 65504.0;
-        bool sky = unwritten || ((flags & 32u) != 0u && depth_in[id.xy] == 0.0);
+        bool sky = unwritten || (has_depth && center_depth == 0.0);
         if (!sky) {
             uint2 hit_size;
             hit_in.GetDimensions(hit_size.x, hit_size.y);
             uint2 nearest_hp = min(id.xy * hit_size / uint2(width, height), hit_size - 1);
             hit_val = hit_in[nearest_hp];
-            if ((flags & 32u) != 0u && (hit_size.x < width || hit_size.y < height)) {
+            if (has_depth && (hit_size.x < width || hit_size.y < height)) {
                 // 4-neighbour depth-weighted upsample from half-res hit distance to full render res.
-                float center_d = depth_in[id.xy];
-                float2 fpos = (float2(id.xy) + 0.5) * float2(hit_size) / float2(width, height) - 0.5;
+                float center_d = center_depth;
+                float2 fsize = float2(width, height);
+                float2 inv_fsize = rcp(fsize);
+                float2 fhit = float2(hit_size);
+                float2 inv_fhit = rcp(fhit);
+                float2 fpos = (float2(id.xy) + 0.5) * fhit * inv_fsize - 0.5;
                 int2 base = int2(floor(fpos));
                 float2 frac_p = saturate(fpos - float2(base));
                 int2 max_hit = int2(hit_size) - 1;
                 int2 max_full = int2(width, height) - 1;
+                float inv_center_d = rcp(max(center_d, 1e-5));
                 float sum_h = 0.0;
                 float sum_w = 0.0;
                 [unroll] for (int oy = 0; oy <= 1; ++oy) {
@@ -168,11 +173,11 @@ void scene(uint3 id) {
                         int2 hp = clamp(base + int2(ox, oy), int2(0, 0), max_hit);
                         float h = hit_in[hp];
                         if (isfinite(h) && h > 0.0) {
-                            int2 fp = clamp(int2((float2(hp) + 0.5) * float2(width, height) / float2(hit_size)), int2(0, 0), max_full);
+                            int2 fp = clamp(int2((float2(hp) + 0.5) * fsize * inv_fhit), int2(0, 0), max_full);
                             float nd = depth_in[fp];
-                            float rel = abs(nd - center_d) / max(center_d, 1e-5);
+                            float rel = abs(nd - center_d) * inv_center_d;
                             float bw = (ox == 0 ? (1.0 - frac_p.x) : frac_p.x) * (oy == 0 ? (1.0 - frac_p.y) : frac_p.y);
-                            float dw = 1.0 / (1.0 + rel * 128.0);
+                            float dw = rcp(1.0 + rel * 128.0);
                             float w = bw * dw;
                             sum_h += h * w;
                             sum_w += w;
@@ -180,7 +185,7 @@ void scene(uint3 id) {
                     }
                 }
                 if (sum_w > 1e-6) {
-                    hit_val = sum_h / sum_w;
+                    hit_val = sum_h * rcp(sum_w);
                 }
             }
         }
@@ -299,13 +304,14 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= width || id.y >= height) {
         return;
     }
-    scene(id);
+    bool has_depth = (flags & 32u) != 0u;
+    float center_depth = has_depth ? depth_in[id.xy] : 0.0;
+    scene(id, has_depth, center_depth);
     [branch]
-    if ((flags & (16u | 256u)) != 0u && (flags & 32u) != 0u) {
-        float behind = depth_in[id.xy];
+    if ((flags & (16u | 256u)) != 0u && has_depth) {
         [branch]
-        if (isfinite(behind) && behind >= 0.0) {
-            float front = behind * 0.999;
+        if (isfinite(center_depth) && center_depth >= 0.0) {
+            float front = center_depth * 0.999;
             [branch]
             if ((flags & 16u) != 0u) {
                 merge_water(id.xy, front);
@@ -594,26 +600,38 @@ fn ring_slot<H: Clone, E>(
     Ok(r.take().map(|(slot, token)| (r.heap.clone(), slot, token)))
 }
 
-struct HeldRing(Option<Ring<ID3D12DescriptorHeap>>);
+#[derive(Clone)]
+struct RingHeap {
+    heap: ID3D12DescriptorHeap,
+    cpu_start: usize,
+    gpu_start: u64,
+    step: usize,
+}
+
+struct HeldRing(Option<Ring<RingHeap>>);
 // SAFETY: a D3D12 descriptor heap is free-threaded; reached under `RING`'s lock.
 unsafe impl Send for HeldRing {}
 static RING: Mutex<HeldRing> = Mutex::new(HeldRing(None));
 
-fn view_heap(device: &ID3D12Device, descriptors: u32) -> windows::core::Result<ID3D12DescriptorHeap> {
-    // SAFETY: plain creation of a shader-visible heap.
+fn view_heap(device: &ID3D12Device, descriptors: u32) -> windows::core::Result<RingHeap> {
+    // SAFETY: plain creation of a shader-visible heap and cached start/step queries.
     unsafe {
-        device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+        let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
             NumDescriptors: descriptors,
             Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
             ..Default::default()
-        })
+        })?;
+        let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+        let cpu_start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+        let gpu_start = heap.GetGPUDescriptorHandleForHeapStart().ptr;
+        Ok(RingHeap { heap, cpu_start, gpu_start, step })
     }
 }
 
 /// The heap and slot this conversion writes its views to: a slot of the
 /// ring, held by `list` until it has run.
-fn views_slot(list: &HostList, device: &ID3D12Device) -> windows::core::Result<(ID3D12DescriptorHeap, usize)> {
+fn views_slot(list: &HostList, device: &ID3D12Device) -> windows::core::Result<(RingHeap, usize)> {
     let mut ring = RING.lock().unwrap_or_else(|e| e.into_inner());
     let mut grown = None;
     let taken = ring_slot(&mut ring.0, |slots| {
@@ -732,7 +750,7 @@ pub(super) fn release_targets() {
         retire_targets(old);
     }
     if let Some(old) = ring {
-        crate::host::retire(old.heap);
+        crate::host::retire(old.heap.heap);
     }
 }
 
@@ -801,22 +819,14 @@ pub(super) struct Table {
 
 impl Table {
     pub(super) fn new(list: &HostList, device: &ID3D12Device) -> windows::core::Result<Table> {
-        let (heap, slot) = views_slot(list, device)?;
-        // SAFETY: plain reads of a live heap's descriptor starts.
-        let (step, cpu, gpu) = unsafe {
-            (
-                device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize,
-                heap.GetCPUDescriptorHandleForHeapStart().ptr,
-                heap.GetGPUDescriptorHandleForHeapStart().ptr,
-            )
-        };
-        let offset = slot_offset(slot, step);
+        let (ring, slot) = views_slot(list, device)?;
+        let offset = slot_offset(slot, ring.step);
         Ok(Table {
             device: device.clone(),
-            heap,
-            start: cpu + offset,
-            step,
-            gpu: D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu + offset as u64 },
+            heap: ring.heap,
+            start: ring.cpu_start + offset,
+            step: ring.step,
+            gpu: D3D12_GPU_DESCRIPTOR_HANDLE { ptr: ring.gpu_start + offset as u64 },
         })
     }
 
@@ -1244,12 +1254,12 @@ mod tests {
         assert!(first.hit.is_none() && first.reactive.is_none());
         assert!(second.reactive.is_some(), "a colour input makes the reactive mask");
         assert_eq!(first.albedo, second.albedo, "the guides are kept, not made again");
-        let held = |ring: &Ring<ID3D12DescriptorHeap>| ring.tokens.iter().filter(|t| Arc::strong_count(t) > 1).count();
+        let held = |ring: &Ring<RingHeap>| ring.tokens.iter().filter(|t| Arc::strong_count(t) > 1).count();
         {
             let ring = RING.lock().unwrap();
             let ring = ring.0.as_ref().expect("the ring is made");
             assert_eq!(ring.tokens.len(), RING_SLOTS, "two conversions fit the first ring");
-            assert!(list.kept_for_test(&ring.heap), "the list keeps the ring's heap");
+            assert!(list.kept_for_test(&ring.heap.heap), "the list keeps the ring's heap");
             assert_eq!(held(ring), 2, "each conversion holds its own slot");
         }
         list.close();

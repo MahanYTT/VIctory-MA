@@ -249,9 +249,12 @@ unsafe extern "system" fn on_thread(_: *mut c_void, reason: u32, _: *mut c_void)
         return; // our exit watchdog, or threads ending with the process
     }
     // A snapshot: title code may map and attach another DLL from here.
+    // Skip images that called `DisableThreadLibraryCalls` and have no TLS
+    // callbacks, avoiding no-op notifications and `Arc` refcount churn under
+    // `LdrpLoaderLock`.
     let notify: Vec<_> = images()
         .iter()
-        .filter(|m| m.attached)
+        .filter(|m| m.attached && (!m.quiet || m.image.info().tls.is_some()))
         .map(|m| (m.image.clone(), !m.quiet))
         .collect();
     if notify.is_empty() {
@@ -282,11 +285,18 @@ unsafe extern "system" fn on_thread(_: *mut c_void, reason: u32, _: *mut c_void)
     }
 }
 
+const STACK_TLS_MAX: usize = 512;
+
+enum SavedTls {
+    Stack([u8; STACK_TLS_MAX], usize),
+    Heap(Vec<u8>),
+}
+
 /// Our own image's static TLS block on this thread (Rust's std keeps its
 /// per-thread state there), as copied before title code ran.
 struct OwnTls {
     block: *mut u8,
-    saved: Vec<u8>,
+    saved: SavedTls,
 }
 
 /// The TLS directory the linker emits for our image (the CRT's symbol).
@@ -316,14 +326,27 @@ impl OwnTls {
             let block = *array.add((*dir).index.read() as usize);
             (block, (*dir).end - (*dir).start + (*dir).zero_fill as usize)
         };
+        // Avoid touching the global heap allocator inside `LdrpLoaderLock`
+        // for ordinary static TLS blocks (<= 512 B).
         // SAFETY: the block is `len` bytes, live for the thread's life.
-        let saved = unsafe { std::slice::from_raw_parts(block, len) }.to_vec();
+        let src = unsafe { std::slice::from_raw_parts(block, len) };
+        let saved = if len <= STACK_TLS_MAX {
+            let mut buf = [0u8; STACK_TLS_MAX];
+            buf[..len].copy_from_slice(src);
+            SavedTls::Stack(buf, len)
+        } else {
+            SavedTls::Heap(src.to_vec())
+        };
         OwnTls { block, saved }
     }
 
     fn restore(self) {
+        let slice = match &self.saved {
+            SavedTls::Stack(buf, len) => &buf[..*len],
+            SavedTls::Heap(vec) => vec.as_slice(),
+        };
         // SAFETY: the same block on the same thread, no reference to it held.
-        unsafe { std::ptr::copy_nonoverlapping(self.saved.as_ptr(), self.block, self.saved.len()) };
+        unsafe { std::ptr::copy_nonoverlapping(slice.as_ptr(), self.block, slice.len()) };
     }
 }
 

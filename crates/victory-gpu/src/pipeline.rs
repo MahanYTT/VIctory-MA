@@ -119,14 +119,42 @@ fn shed_dxil_enabled() -> bool {
     *ON.get_or_init(|| shed_dxil_enabled_from(std::env::var("VICTORY_SHED_DXIL").ok().as_deref()))
 }
 /// Late pipelines can translate again if the entry disappeared after shedding.
+/// Keeps a small bounded 32-entry MRU cache in RAM so a burst of sibling VFX /
+/// emote PSOs sharing a shed shader only reads the shader cache once without
+/// permanently re-pinning `Translated::dxil`.
 fn reload_dxil(container: &[u8], quad: bool) -> Option<Arc<[u8]>> {
+    const MRU_CAP: usize = 32;
+    static MRU: OnceLock<Mutex<std::collections::VecDeque<(usize, usize, bool, Arc<[u8]>)>>> = OnceLock::new();
+    let key = (container.as_ptr() as usize, container.len(), quad);
+    {
+        let mru = MRU
+            .get_or_init(|| Mutex::new(std::collections::VecDeque::with_capacity(MRU_CAP)))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((_, _, _, hit)) = mru.iter().find(|&&(p, l, q, _)| (p, l, q) == key) {
+            return Some(Arc::clone(hit));
+        }
+    }
     let reloaded = if quad {
         crate::shader_cache::host_shader_quad_masked(container)
     } else {
         crate::shader_cache::host_shader(container)
     };
     match reloaded {
-        Ok(host) => Some(Arc::from(host.dxil)),
+        Ok(host) => {
+            let bytes = Arc::<[u8]>::from(host.dxil);
+            let mut mru = MRU
+                .get_or_init(|| Mutex::new(std::collections::VecDeque::with_capacity(MRU_CAP)))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !mru.iter().any(|&(p, l, q, _)| (p, l, q) == key) {
+                if mru.len() >= MRU_CAP {
+                    mru.pop_front();
+                }
+                mru.push_back((key.0, key.1, key.2, Arc::clone(&bytes)));
+            }
+            Some(bytes)
+        }
         Err(e) => {
             tracing::warn!(error = %e, quad, "shader: shed DXIL could not be reloaded from shader cache");
             None
@@ -340,9 +368,11 @@ impl Shader {
                 }
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
-                if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
-                    let dir = std::path::PathBuf::from(dir);
-                    let _ = std::fs::create_dir_all(&dir);
+                static SHADER_SAVE_DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+                if let Some(dir) = SHADER_SAVE_DIR.get_or_init(|| {
+                    std::env::var_os("VICTORY_SHADER_SAVE").map(std::path::PathBuf::from)
+                }) {
+                    let _ = std::fs::create_dir_all(dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
                     let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
                     if let Ok(t) = &done {
@@ -476,12 +506,17 @@ impl Shader {
             return self.translated();
         }
         static UNPROMOTED: std::sync::LazyLock<
-            Mutex<HashMap<(String, &'static str, bool), &'static OnceLock<Option<Translated>>>>,
-        > = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+            std::sync::RwLock<HashMap<(usize, bool), &'static OnceLock<Option<Translated>>>>,
+        > = std::sync::LazyLock::new(|| std::sync::RwLock::new(HashMap::new()));
+        // `Shader` instances live for the process lifetime in `SHADERS`, so their address is a stable key.
+        let key = (std::ptr::from_ref(self) as usize, quad);
         let slot: &'static OnceLock<Option<Translated>> = {
-            let mut map = UNPROMOTED.lock().unwrap_or_else(|e| e.into_inner());
-            let key = (self.hash.clone(), self.stage, quad);
-            *map.entry(key).or_insert_with(|| Box::leak(Box::new(OnceLock::new())))
+            if let Some(&existing) = UNPROMOTED.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
+                existing
+            } else {
+                let mut map = UNPROMOTED.write().unwrap_or_else(|e| e.into_inner());
+                *map.entry(key).or_insert_with(|| Box::leak(Box::new(OnceLock::new())))
+            }
         };
         if let Some(t) = slot.get() {
             return t.as_ref();
@@ -1007,6 +1042,11 @@ pub(crate) fn bound(this: This) {
     // line. A racing first bind must still elect exactly one logger.
     if p.bound.load(Relaxed) || p.bound.swap(true, Relaxed) {
         return;
+    }
+    // Kick off non-blocking high-priority background compilation as soon as
+    // a cold pipeline is bound, before the first draw call waits on it.
+    if !p.builder {
+        make::promote_bound(&p.host);
     }
     let frame = crate::frame::current();
     for shader in &p.shaders {

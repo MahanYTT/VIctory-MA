@@ -382,6 +382,11 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         const float2 gridSizeF  = float2((float)gridW, (float)gridH);
         const float  invSafeZ   = 1.0f / max(9.99999975e-06f, linearZ);
         const int    layerCap   = min(maxLayers, 4096);
+        // Project ray basis onto N once outside the probe loop (saves 9 FMAs + 3 muls + 3D dot per probe and frees cam8/cam24 VGPRs).
+        const float3 rayNDot = float3(
+            dot(float3(cam8.z,  cam24.y, cam40.x), N),
+            dot(float3(cam8.w,  cam24.z, cam40.y), N),
+            dot(float3(cam24.x, cam24.w, cam40.z), N));
 
         const int2   baseCell = int2(gridPos - 0.5f);
         const int2   curCell  = int2(gridPos);
@@ -413,47 +418,53 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 }
 
                 uint pWord0 = pRaw.x;
-                float2 pUV  = (float2(pWord0 & 8191u, (pWord0 >> 13u) & 8191u) + 0.5f) * cam68.zw;
-                float2 pNdc = float2(mad(pUV.x, 2.0f, -1.0f), mad(pUV.y, -2.0f, 1.0f));
-                float3 pPos = reconstruct_ray(pNdc, cam8, cam24, cam40) * pZ;
-                float3 pN   = decode_norm8x3(pRaw.z);
+                float3 pN    = decode_norm8x3(pRaw.z);
+                float ndot   = max(0.0f, dot(pN, N));
+                float absDz  = abs(pZ - linearZ);
+                float wDepth = saturate(mad(-1.33333337f, absDz * invSafeZ, 1.0f));
 
-                float2 dGrid = mad(gridSizeF, pUV, -gridPos);
-                float wSpatial = exp2(-2.88539004f * dot(dGrid, dGrid));
-                float ndot     = max(0.0f, dot(pN, N));
-                float pPlaneD  = abs(dot(pPos, N) + negPlaneD) * invLinearZ;
-                float wPlane   = exp2(-500000.0f * (pPlaneD * pPlaneD));
-                float absDz    = abs(pZ - linearZ);
-                float wDepth   = saturate(mad(-1.33333337f, absDz * invSafeZ, 1.0f));
-                float w        = ((ndot * ndot) * wSpatial) * wPlane * wDepth;
-
-                float fbScore = max(0.5f, ndot) / (absDz + 1.0f);
-                if (fbScore > bestFallbackScore)
+                if (risWeightSum == 0.0f)
                 {
-                    bestFallbackScore = fbScore;
-                    bestFallbackIdx   = (int)probeIdx;
+                    float fbScore = max(0.5f, ndot) / (absDz + 1.0f);
+                    if (fbScore > bestFallbackScore)
+                    {
+                        bestFallbackScore = fbScore;
+                        bestFallbackIdx   = (int)probeIdx;
+                    }
                 }
 
-                if (w > 0.0f)
+                if ((wDepth > 0.0f) & (ndot > 0.0f))
                 {
-                    risWeightSum += w;
-                    float u = hash24_to_unit(probeIdx + bnZBits);
-                    if (u < (w / risWeightSum))
-                    {
-                        risIdx = (int)probeIdx;
-                    }
+                    float2 pUV     = (float2(pWord0 & 8191u, (pWord0 >> 13u) & 8191u) + 0.5f) * cam68.zw;
+                    float2 pNdc    = float2(mad(pUV.x, 2.0f, -1.0f), mad(pUV.y, -2.0f, 1.0f));
+                    float2 dGrid   = mad(gridSizeF, pUV, -gridPos);
+                    float wSpatial = exp2(-2.88539004f * dot(dGrid, dGrid));
+                    float pDotN    = mad(rayNDot.x, pNdc.x, mad(rayNDot.y, pNdc.y, rayNDot.z)) * pZ;
+                    float pPlaneD  = abs(pDotN + negPlaneD) * invLinearZ;
+                    float wPlane   = exp2(-500000.0f * (pPlaneD * pPlaneD));
+                    float w        = ((ndot * ndot) * wSpatial) * wPlane * wDepth;
 
-                    uint  minSlot = 0u;
-                    float minW    = topWeight.x;
-                    if (topWeight.y < minW) { minSlot = 1u; minW = topWeight.y; }
-                    if (topWeight.z < minW) { minSlot = 2u; minW = topWeight.z; }
-                    if (topWeight.w < minW) { minSlot = 3u; minW = topWeight.w; }
-
-                    float key = exp2(log2(u) / w);
-                    if (key > minW)
+                    if (w > 0.0f)
                     {
-                        topIdx    = select(uint4(0u, 1u, 2u, 3u) == minSlot, (int)probeIdx, topIdx);
-                        topWeight = select(uint4(0u, 1u, 2u, 3u) == minSlot, w,             topWeight);
+                        risWeightSum += w;
+                        float u = hash24_to_unit(probeIdx + bnZBits);
+                        if (u < (w / risWeightSum))
+                        {
+                            risIdx = (int)probeIdx;
+                        }
+
+                        uint  minSlot = 0u;
+                        float minW    = topWeight.x;
+                        if (topWeight.y < minW) { minSlot = 1u; minW = topWeight.y; }
+                        if (topWeight.z < minW) { minSlot = 2u; minW = topWeight.z; }
+                        if (topWeight.w < minW) { minSlot = 3u; minW = topWeight.w; }
+
+                        float key = exp2(log2(u) / w);
+                        if (key > minW)
+                        {
+                            topIdx    = select(uint4(0u, 1u, 2u, 3u) == minSlot, (int)probeIdx, topIdx);
+                            topWeight = select(uint4(0u, 1u, 2u, 3u) == minSlot, w,             topWeight);
+                        }
                     }
                 }
 
@@ -523,39 +534,27 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     shB.b7 = (0.429042757f * (shDir.x * shDir.x - shDir.y * shDir.y)) * z2;
     shB.b8 = mad(shDir.z * shDir.z, 0.743123889f, -0.247707963f) * z2;
 
-    // 6. Unified L2 SH evaluation across top-4 probes (plus single-probe fallback if sum == 0).
+    // 6. Unified L2 SH evaluation across top-4 probes (fallback evaluated only if sum == 0).
     const uint shBase = tsrv_bias(1u);
 
-    float3 shAcc      = 0.0f;
-    float  shWSum     = 0.0f;
-    float3 fallbackSh = 0.0f;
+    float3 shAcc  = 0.0f;
+    float  shWSum = 0.0f;
 
     [loop]
-    for (uint k = 0u; k < 5u; ++k)
+    for (uint k = 0u; k < 4u; ++k)
     {
-        bool isFallback = (k == 4u);
         int pid = select(k == 0u, topIdx.x,
                   select(k == 1u, topIdx.y,
-                  select(k == 2u, topIdx.z,
-                  select(k == 3u, topIdx.w, selectedProbe))));
+                  select(k == 2u, topIdx.z, topIdx.w)));
         float pw = select(k == 0u, topWeight.x,
                    select(k == 1u, topWeight.y,
-                   select(k == 2u, topWeight.z,
-                   select(k == 3u, topWeight.w, 0.0f))));
-        bool active = select(isFallback, shWSum == 0.0f, (pw > 0.0f) & (pid != -1));
-        if (active)
+                   select(k == 2u, topWeight.z, topWeight.w)));
+        if ((pw > 0.0f) & (pid != -1))
         {
             float3 rgb = eval_probe_sh(shBase, pid, shB);
-            if (isFallback)
-            {
-                fallbackSh = rgb;
-            }
-            else
-            {
-                float3 comp = select(rgb > 1.0f, sqrt(rgb), rgb);
-                shAcc  = mad(comp, pw, shAcc);
-                shWSum += pw;
-            }
+            float3 comp = select(rgb > 1.0f, sqrt(rgb), rgb);
+            shAcc  = mad(comp, pw, shAcc);
+            shWSum += pw;
         }
     }
 
@@ -570,6 +569,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     }
     else
     {
+        float3 fallbackSh = eval_probe_sh(shBase, selectedProbe, shB);
         diffIrr = (fallbackSh * INV_PI) * expCur.x;
     }
 
@@ -726,11 +726,15 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             float2 uv0 = mad(8.0f * clamp(octUV * res0, 0.5f, res0 - 0.5f), 1.0f / res0, tileXY) * invAtlasSize;
             float3 s0rgb = probeAtlasTex.SampleLevel(s0, uv0, mip0).xyz;
 
-            float res1 = (float)(8u >> ((uint)mip1 & 31u));
-            float2 uv1 = mad(8.0f * clamp(octUV * res1, 0.5f, res1 - 0.5f), 1.0f / res1, tileXY) * invAtlasSize;
-            float3 s1rgb = probeAtlasTex.SampleLevel(s0, uv1, mip1).xyz;
-
-            float3 specRGB = max(lerp(s0rgb, s1rgb, mipFrac), 0.0f);
+            float3 specRGB = s0rgb;
+            if (mipFrac > 0.0f)
+            {
+                float res1 = (float)(8u >> ((uint)mip1 & 31u));
+                float2 uv1 = mad(8.0f * clamp(octUV * res1, 0.5f, res1 - 0.5f), 1.0f / res1, tileXY) * invAtlasSize;
+                float3 s1rgb = probeAtlasTex.SampleLevel(s0, uv1, mip1).xyz;
+                specRGB = lerp(s0rgb, s1rgb, mipFrac);
+            }
+            specRGB = max(specRGB, 0.0f);
             specRGB = select(isfinite(specRGB), specRGB, 0.0f);
             if (sp == 0u)
             {

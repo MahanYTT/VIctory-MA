@@ -477,23 +477,34 @@ fn spare_list(compute: bool) -> Option<crate::host::HostList> {
 /// (their allocators with them) and kept for [`fresh_list`] and
 /// [`spare_list`].
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+    let mut ran_bits: smallvec::SmallVec<[u64; 4]> = smallvec::smallvec![0u64; lists.len().div_ceil(64).max(1)];
+    for &idx in ran {
+        if let Some(word) = ran_bits.get_mut(idx >> 6) {
+            *word |= 1u64 << (idx & 63);
+        }
+    }
+    let mut cleared: smallvec::SmallVec<[crate::draw::State; 16]> = smallvec::SmallVec::new();
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named
         // (the state cleared as dropping it did, and kept for another).
         if let Some(mut state) = _state {
             state.clear();
-            let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
-            if spare.len() < SPARE_STATES_MOST {
-                spare.push(state);
-            }
+            cleared.push(state);
         }
         drop(_uploads);
-        if !ran.contains(&i) {
+        if (ran_bits[i >> 6] & (1u64 << (i & 63))) == 0 {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
             continue;
         }
         host.ran.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    if !cleared.is_empty() {
+        let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+        let room = SPARE_STATES_MOST.saturating_sub(spare.len());
+        spare.extend(cleared.drain(..room.min(cleared.len())));
+        drop(spare);
+        drop(cleared);
     }
 }
 
@@ -689,7 +700,16 @@ fn cut(this: This, wait: ValueWait) {
 /// slot is named by the first frame's waits; a write into a slot no wait
 /// has named yet counts when its flight has run, later than its place,
 /// never earlier.
-static WAITED: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
+static WAITED: std::sync::RwLock<Option<crate::host::FastSet<u64>>> = std::sync::RwLock::new(None);
+static WAITED_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WAITED_BLOOM: [std::sync::atomic::AtomicU64; 16] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+
+#[inline(always)]
+fn waited_bloom_slot(word: u64) -> (usize, u64) {
+    let h = word.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54;
+    ((h >> 6) as usize & 15, 1u64 << (h & 63))
+}
 
 /// Notes the memory `wait` reads ([`WAITED`]).
 fn waited_at(wait: &ValueWait) {
@@ -697,21 +717,47 @@ fn waited_at(wait: &ValueWait) {
     if address == 0 {
         return;
     }
-    let mut waited = WAITED.lock().unwrap_or_else(|e| e.into_inner());
-    let words = waited.get_or_insert_with(Default::default);
-    for word in (address as u64 & !7..address as u64 + bytes as u64).step_by(8) {
-        words.insert(word);
+    let start = address as u64 & !7;
+    let end = address as u64 + bytes as u64;
+    if WAITED_ANY.load(std::sync::atomic::Ordering::Acquire) {
+        let guard = WAITED.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(words) = guard.as_ref()
+            && (start..end).step_by(8).all(|word| words.contains(&word))
+        {
+            return;
+        }
     }
+    let mut waited = WAITED.write().unwrap_or_else(|e| e.into_inner());
+    let words = waited.get_or_insert_with(Default::default);
+    for word in (start..end).step_by(8) {
+        if words.insert(word) {
+            let (slot, bit) = waited_bloom_slot(word);
+            WAITED_BLOOM[slot].fetch_or(bit, std::sync::atomic::Ordering::Release);
+        }
+    }
+    WAITED_ANY.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// Whether a value wait has named any of the `bytes` at `address`
 /// ([`WAITED`]).
 fn waited(address: u64, bytes: usize) -> bool {
-    let waited = WAITED.lock().unwrap_or_else(|e| e.into_inner());
+    if !WAITED_ANY.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
+    let start = address & !7;
+    let end = address + bytes as u64;
+    let maybe = (start..end).step_by(8).any(|word| {
+        let (slot, bit) = waited_bloom_slot(word);
+        (WAITED_BLOOM[slot].load(std::sync::atomic::Ordering::Acquire) & bit) != 0
+    });
+    if !maybe {
+        return false;
+    }
+    let waited = WAITED.read().unwrap_or_else(|e| e.into_inner());
     let Some(words) = waited.as_ref() else {
         return false;
     };
-    (address & !7..address + bytes as u64).step_by(8).any(|word| words.contains(&word))
+    (start..end).step_by(8).any(|word| words.contains(&word))
 }
 
 /// A bottom-of-pipe value write into memory a value wait has named
@@ -1289,12 +1335,21 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
         LEGACY.with_borrow_mut(|host| {
             host.clear();
-            host.extend(barriers.iter().filter_map(|b| host_barrier(list, b)));
+            let mut needs_uav = false;
+            for b in barriers {
+                if let Some(h) = host_barrier(list, b) {
+                    host.push(h);
+                } else if !needs_uav
+                    && b.kind != 1
+                    && !b.first.is_null()
+                    && crate::resource::buffer_bytes(b.first).is_some()
+                {
+                    needs_uav = true;
+                }
+            }
             // Buffers have host copies, not resources the barrier can name:
             // a barrier on one waits for every shader write before it.
-            if barriers.iter().any(|b| {
-                b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-            }) {
+            if needs_uav {
                 host.push(UAV_BARRIER);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);

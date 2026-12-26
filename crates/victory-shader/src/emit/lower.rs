@@ -8729,22 +8729,40 @@ impl<'a> Lower<'a> {
         };
         let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
         let r = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[g]);
-        let (lo, hi) = (self.s.m.extract(c, r, 0), self.s.m.extract(c, r, 1));
-        let (z, k32) = (self.s.m.i32(0), self.s.m.i32(32));
+        let lo = self.s.m.extract(c, r, 0);
+        let z = self.s.m.i32(0);
         // FirstbitLo (dx.op 32): the lowest set bit
         let flo = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[lo]);
-        let fhi = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[hi]);
-        let fhi = self.s.m.bin(c, Bin::Add, fhi, k32);
         let in_lo = self.s.m.cmp(c, pred::NE, lo, z);
-        let in_hi = self.s.m.cmp(c, pred::NE, hi, z);
-        let any = self.s.m.bin(c, Bin::Or, in_lo, in_hi);
-        let lane = self.s.m.select(c, in_lo, flo, fhi);
+        let host_wave64 = self.s.wave_size == Some(64)
+            || (self.s.wave_size.is_none()
+                && self.wave() == 64
+                && !super::host_uses_wave32()
+                && self.exchange.is_none()
+                && self.halves.is_none());
+        let (any, lane) = if host_wave64 {
+            let hi = self.s.m.extract(c, r, 1);
+            let k32 = self.s.m.i32(32);
+            let fhi = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[hi]);
+            let fhi = self.s.m.bin(c, Bin::Add, fhi, k32);
+            let in_hi = self.s.m.cmp(c, pred::NE, hi, z);
+            (
+                self.s.m.bin(c, Bin::Or, in_lo, in_hi),
+                self.s.m.select(c, in_lo, flo, fhi),
+            )
+        } else {
+            (in_lo, flo)
+        };
         // no lane in EXEC: read this lane (one that is here); the read is not used
         // (lane pairs: lane 0, which is here as every lane is, so that the lane read is one
         // value for the wave)
         let me = if LANE_PAIRS.get() { z } else { self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]) };
         let lane = self.s.m.select(c, any, lane, me);
-        let at = self.read_lane(x, lane);
+        // `lane` comes from `waveActiveBallot(g)` when `any` is true (so it is
+        // guaranteed active) and `at` is discarded by `select(any, at, first)`
+        // when `any` is false; emit `waveReadLaneAt` directly without a redundant
+        // `guard_active_lane_read` ballot.
+        let at = self.s.op(c, "waveReadLaneAt.i32", Attr::NoUnwind, i32t, 117, &[x, lane]);
         (self.s.m.select(c, any, at, first), any)
     }
 
@@ -15340,6 +15358,10 @@ impl<'a> Lower<'a> {
             let f = self.fsrc(inst, 0)?;
             return float_result(self, f);
         }
+        let skip_zero_sign = {
+            let (b, i) = self.cur_site;
+            v.clamp || self.shared.fp_clean.dst_no_zero_sign(b, i)
+        };
         if float2.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
             let r = match name {
@@ -15347,6 +15369,8 @@ impl<'a> Lower<'a> {
                 "v_sub_f16" => self.s.m.bin(c, Bin::Sub, a, b),
                 "v_subrev_f16" => self.s.m.bin(c, Bin::Sub, b, a),
                 "v_mul_f16" => self.s.m.bin(c, Bin::Mul, a, b),
+                "v_max_f16" if skip_zero_sign => self.binary(35, a, b),
+                "v_min_f16" if skip_zero_sign => self.binary(36, a, b),
                 "v_max_f16" => self.max_min(true, a, b),
                 _ => self.max_min(false, a, b),
             };
@@ -15377,6 +15401,14 @@ impl<'a> Lower<'a> {
                 // shortcut: fused f16 multiply-adds as FMad in f32 (the
                 // product is exact; the sum rounds twice).
                 "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16" => self.fmad(a, b, acc),
+                "v_max3_f16" if skip_zero_sign => {
+                    let t = self.binary(35, a, b);
+                    self.binary(35, t, acc)
+                }
+                "v_min3_f16" if skip_zero_sign => {
+                    let t = self.binary(36, a, b);
+                    self.binary(36, t, acc)
+                }
                 "v_max3_f16" => {
                     let t = self.max_min(true, a, b);
                     self.max_min(true, t, acc)
@@ -17892,9 +17924,18 @@ impl<'a> Lower<'a> {
             && u.stride >= 4
             && u.stride.is_multiple_of(4)
         {
-            let k = self.s.m.i32(u.stride);
-            let at = self.s.m.bin(c, Bin::Mul, element, k);
-            off = self.s.m.bin(c, Bin::Add, at, off);
+            let at = if u.stride.is_power_of_two() {
+                let sh = self.s.m.i32(u.stride.trailing_zeros());
+                self.s.m.bin(c, Bin::Shl, element, sh)
+            } else {
+                let k = self.s.m.i32(u.stride);
+                self.s.m.bin(c, Bin::Mul, element, k)
+            };
+            off = if self.s.m.int_value(off) == Some(0) {
+                at
+            } else {
+                self.s.m.bin(c, Bin::Add, at, off)
+            };
             index = None;
         }
         if used.is_some_and(|u| u.kind == ResourceType::Cbv) && !typed {
@@ -17903,9 +17944,13 @@ impl<'a> Lower<'a> {
             // stride, as the vector loads of whole rows suggest.
             let byte = match index {
                 Some(i) => {
-                    let sixteen = self.s.m.i32(16);
-                    let rows = self.s.m.bin(c, Bin::Mul, i, sixteen);
-                    self.s.m.bin(c, Bin::Add, rows, off)
+                    let four = self.s.m.i32(4);
+                    let rows = self.s.m.bin(c, Bin::Shl, i, four);
+                    if self.s.m.int_value(off) == Some(0) {
+                        rows
+                    } else {
+                        self.s.m.bin(c, Bin::Add, rows, off)
+                    }
                 }
                 None => off,
             };

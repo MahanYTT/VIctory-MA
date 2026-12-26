@@ -554,12 +554,11 @@ struct Learnt {
     uint2 coarse;
 };
 
-groupshared uint gs_prefix[64];
+groupshared uint gs_mask[2];
 groupshared uint gs_base;
-groupshared uint gs_hits[64];
-groupshared uint gs_skips[64];
-groupshared uint gs_compared[64];
-groupshared uint gs_apart[64];
+groupshared uint gs_cnt[2];
+groupshared uint gs_unbroken;
+groupshared uint2 gs_size;
 
 uint rem_probes()    { return (srv_rem_a >> 0u) & 0xfu; }
 uint rem_requests()  { return (srv_rem_a >> 4u) & 0xfu; }
@@ -755,17 +754,19 @@ uint4 scramble(uint4 v) {
 }
 
 uint append_workgroup(bool wanted, bool settling, uint gidx) {
-    uint v = wanted ? 1u : 0u;
-    gs_prefix[gidx] = v;
-    GroupMemoryBarrierWithGroupSync();
-    [unroll]
-    for (uint stride = 1u; stride < 64u; stride <<= 1u) {
-        uint addend = (gidx >= stride) ? gs_prefix[gidx - stride] : 0u;
-        GroupMemoryBarrierWithGroupSync();
-        gs_prefix[gidx] += addend;
-        GroupMemoryBarrierWithGroupSync();
+    if (gidx < 2u) {
+        gs_mask[gidx] = 0u;
     }
-    uint total = gs_prefix[63];
+    GroupMemoryBarrierWithGroupSync();
+    if (wanted) {
+        uint ignored;
+        InterlockedOr(gs_mask[gidx >> 5u], 1u << (gidx & 31u), ignored);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint lo = gs_mask[0];
+    uint hi = gs_mask[1];
+    uint lo_count = countbits(lo);
+    uint total = lo_count + countbits(hi);
     if (gidx == 0u) {
         uint first = 0u;
         if (total > 0u) {
@@ -784,51 +785,57 @@ uint append_workgroup(bool wanted, bool settling, uint gidx) {
         gs_base = first;
     }
     GroupMemoryBarrierWithGroupSync();
-    return gs_base + (gs_prefix[gidx] - v);
+    uint lane_mask = (1u << (gidx & 31u)) - 1u;
+    uint prefix = (gidx < 32u) ? countbits(lo & lane_mask) : (lo_count + countbits(hi & lane_mask));
+    return gs_base + prefix;
 }
 
 void report_lookup_workgroup(bool hit_cache, bool skipped, uint gidx) {
-    gs_hits[gidx] = hit_cache ? 1u : 0u;
-    gs_skips[gidx] = skipped ? 1u : 0u;
-    GroupMemoryBarrierWithGroupSync();
-    [unroll]
-    for (uint s = 32u; s > 0u; s >>= 1u) {
-        if (gidx < s) {
-            gs_hits[gidx] += gs_hits[gidx + s];
-            gs_skips[gidx] += gs_skips[gidx + s];
-        }
-        GroupMemoryBarrierWithGroupSync();
+    if (gidx < 2u) {
+        gs_cnt[gidx] = 0u;
     }
+    GroupMemoryBarrierWithGroupSync();
+    if (hit_cache) {
+        uint ignored;
+        InterlockedAdd(gs_cnt[0], 1u, ignored);
+    }
+    if (skipped) {
+        uint ignored;
+        InterlockedAdd(gs_cnt[1], 1u, ignored);
+    }
+    GroupMemoryBarrierWithGroupSync();
     if (gidx == 0u) {
         uint dummy;
-        if (gs_hits[0] != 0u) {
-            u_counters.InterlockedAdd(40u, gs_hits[0], dummy);
+        if (gs_cnt[0] != 0u) {
+            u_counters.InterlockedAdd(40u, gs_cnt[0], dummy);
         }
-        if (gs_skips[0] != 0u) {
-            u_counters.InterlockedAdd(44u, gs_skips[0], dummy);
+        if (gs_cnt[1] != 0u) {
+            u_counters.InterlockedAdd(44u, gs_cnt[1], dummy);
         }
     }
 }
 
 void vote_workgroup(bool compared, bool apart, uint gidx) {
-    gs_compared[gidx] = compared ? 1u : 0u;
-    gs_apart[gidx] = apart ? 1u : 0u;
-    GroupMemoryBarrierWithGroupSync();
-    [unroll]
-    for (uint s = 32u; s > 0u; s >>= 1u) {
-        if (gidx < s) {
-            gs_compared[gidx] += gs_compared[gidx + s];
-            gs_apart[gidx] += gs_apart[gidx + s];
-        }
-        GroupMemoryBarrierWithGroupSync();
+    if (gidx < 2u) {
+        gs_cnt[gidx] = 0u;
     }
+    GroupMemoryBarrierWithGroupSync();
+    if (compared) {
+        uint ignored;
+        InterlockedAdd(gs_cnt[0], 1u, ignored);
+    }
+    if (apart) {
+        uint ignored;
+        InterlockedAdd(gs_cnt[1], 1u, ignored);
+    }
+    GroupMemoryBarrierWithGroupSync();
     if (gidx == 0u) {
         uint dummy;
-        if (gs_compared[0] != 0u) {
-            u_counters.InterlockedAdd(32u, gs_compared[0], dummy);
+        if (gs_cnt[0] != 0u) {
+            u_counters.InterlockedAdd(32u, gs_cnt[0], dummy);
         }
-        if (gs_apart[0] != 0u) {
-            u_counters.InterlockedAdd(36u, gs_apart[0], dummy);
+        if (gs_cnt[1] != 0u) {
+            u_counters.InterlockedAdd(36u, gs_cnt[1], dummy);
         }
     }
 }
@@ -1078,7 +1085,11 @@ uint2 traced_pixel(uint2 p) {
 [numthreads(64, 1, 1)]
 void lookup_main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
     uint ray = gid.x * 128u + gid.y * 64u + gidx;
-    uint unbroken = begin_unbroken();
+    if (gidx == 0u) {
+        gs_unbroken = begin_unbroken();
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint unbroken = gs_unbroken;
     Learnt found;
     found.ray = ray;
     found.region = 0u;
@@ -1152,8 +1163,13 @@ void lookup_main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
 [numthreads(8, 8, 1)]
 void reflect_main(uint3 tid : SV_DispatchThreadID, uint gidx : SV_GroupIndex) {
     uint2 p = tid.xy;
-    uint2 size = picture_size();
-    uint unbroken = begin_unbroken();
+    if (gidx == 0u) {
+        gs_size = picture_size();
+        gs_unbroken = begin_unbroken();
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint2 size = gs_size;
+    uint unbroken = gs_unbroken;
     bool inside = (p.x < size.x) && (p.y < size.y);
     uint at = p.y * size.x + p.x;
 
