@@ -281,7 +281,7 @@ void detile_strip_bpe4(
     uint x1 = xf01 >> 16;
     uint dst = dst_base + y * row_pitch_b + x * 4u;
 
-    uint s0, s1, s2, s3;
+    uint s0 = 0u, s1 = 0u, s2 = 0u, s3 = 0u;
     [branch] if ((tail_x & 3u) == 0u && bw_log2 >= 2u) {
         uint block_base = src_base + ((row_blocks + (tx >> bw_log2)) << block_log2);
         uint off0 = y_xor ^ fold_axis_hi(tx, xf23, xf45, xf67, xf89);
@@ -580,7 +580,7 @@ void detile_strip_bpe4(
     uint x1 = xf01 >> 16;
     uint dst = dst_base + y * row_pitch_b + x * 4u;
 
-    uint s0, s1, s2, s3;
+    uint s0 = 0u, s1 = 0u, s2 = 0u, s3 = 0u;
     [branch] if ((tail_x & 3u) == 0u && bw_log2 >= 2u) {
         uint block_base = src_base + ((row_blocks + (tx >> bw_log2)) << block_log2);
         uint off0 = y_xor ^ fold_axis_hi(tx, xf23, xf45, xf67, xf89);
@@ -682,16 +682,17 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     );
 }
 
-bool multi_wg_header(uint wg, out uint first, out uint4 ma, out uint tb) {
+groupshared uint4 g_tile8[8][17];
+
+[numthreads(16, 8, 1)]
+void main_bpe8(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    uint wg = gid.x;
     [branch] if (wg >= mip_b[2].w) {
-        first = 0u;
-        ma = uint4(0u, 0u, 0u, 0u);
-        tb = 0u;
-        return false;
+        return;
     }
-    first = 0u;
-    ma = mip_a[0];
-    tb = mip_b[0].x;
+    uint first = 0u;
+    uint4 ma = mip_a[0];
+    uint tb = mip_b[0].x;
     uint e0 = mip_b[0].y;
     if (wg >= e0) { first = e0; ma = mip_a[1]; tb = mip_b[0].z; }
     uint e1 = mip_b[0].w;
@@ -702,18 +703,6 @@ bool multi_wg_header(uint wg, out uint first, out uint4 ma, out uint tb) {
     if (wg >= e3) { first = e3; ma = mip_a[4]; tb = mip_b[2].x; }
     uint e4 = mip_b[2].y;
     if (wg >= e4) { first = e4; ma = mip_a[5]; tb = mip_b[2].z; }
-    return true;
-}
-
-groupshared uint4 g_tile8[8][17];
-
-[numthreads(16, 8, 1)]
-void main_bpe8(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
-    uint first, tb;
-    uint4 ma;
-    if (!multi_wg_header(gid.x, first, ma, tb)) {
-        return;
-    }
     uint width = ma.z & 0xFFFFu;
     uint height = ma.z >> 16;
     uint cols = (width + 31u) >> 5;
@@ -833,11 +822,23 @@ groupshared uint4 g_tile16[8][33];
 
 [numthreads(32, 8, 1)]
 void main_bpe16(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
-    uint first, tb;
-    uint4 ma;
-    if (!multi_wg_header(gid.x, first, ma, tb)) {
+    uint wg = gid.x;
+    [branch] if (wg >= mip_b[2].w) {
         return;
     }
+    uint first = 0u;
+    uint4 ma = mip_a[0];
+    uint tb = mip_b[0].x;
+    uint e0 = mip_b[0].y;
+    if (wg >= e0) { first = e0; ma = mip_a[1]; tb = mip_b[0].z; }
+    uint e1 = mip_b[0].w;
+    if (wg >= e1) { first = e1; ma = mip_a[2]; tb = mip_b[1].x; }
+    uint e2 = mip_b[1].y;
+    if (wg >= e2) { first = e2; ma = mip_a[3]; tb = mip_b[1].z; }
+    uint e3 = mip_b[1].w;
+    if (wg >= e3) { first = e3; ma = mip_a[4]; tb = mip_b[2].x; }
+    uint e4 = mip_b[2].y;
+    if (wg >= e4) { first = e4; ma = mip_a[5]; tb = mip_b[2].z; }
     uint width = ma.z & 0xFFFFu;
     uint height = ma.z >> 16;
     uint cols = (width + 31u) >> 5;

@@ -32,8 +32,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{OnceLock, RwLock};
+use std::time::{Duration, SystemTime};
 
 const MAGIC: &[u8; 8] = b"VICPK001";
 const HEADER_LEN: usize = 24;
@@ -417,26 +418,29 @@ pub(super) struct BlobPack {
     rejected: RwLock<HashSet<[u8; 32]>>,
     has_rejected: AtomicBool,
     trimmed: AtomicBool,
+    pack_mtime: Option<SystemTime>,
+    reconciled: AtomicBool,
+    reconcile_started: AtomicBool,
 }
 
 impl BlobPack {
     /// Promotes any valid `pack-v1.next` -> `pack-v1.bin` before mapping,
-    /// cleans up orphaned `pack-v1.tmp`, then maps and validates `pack-v1.bin`.
+    /// cleans up orphaned `pack-v1.tmp`, then maps and validates `pack-v1.bin`
+    /// without blocking on loose-file reconciliation (which runs asynchronously
+    /// in the background via [`BlobPack::reconcile_loose_files`]).
     /// Returns `None` if no valid pack is present.
-    pub(super) fn open(entries_dir: &Path) -> Option<Self> {
+    pub(super) fn open_mapped(entries_dir: &Path) -> Option<Self> {
         let pack_path = entries_dir.join(PACK_FILE);
         let next_path = entries_dir.join(PACK_NEXT);
         let tmp_path = entries_dir.join(PACK_TMP);
 
         let _ = std::fs::remove_file(&tmp_path);
 
-        let mut promoted = false;
         let mut promoted_index: Option<(u64, [u8; HEADER_LEN], Vec<([u8; 32], PackEntry)>)> = None;
         if next_path.is_file() {
             if let Some(validated) = read_pack_index_full(&next_path) {
                 match std::fs::rename(&next_path, &pack_path) {
                     Ok(()) => {
-                        promoted = true;
                         promoted_index = Some(validated);
                         tracing::info!(
                             path = %pack_path.display(),
@@ -463,6 +467,10 @@ impl BlobPack {
         if !pack_path.is_file() {
             return None;
         }
+
+        let pack_mtime = std::fs::metadata(&pack_path)
+            .ok()
+            .and_then(|m| m.modified().ok());
 
         let mapped = match MappedFile::open(&pack_path) {
             Ok(mapped) => mapped,
@@ -505,21 +513,10 @@ impl BlobPack {
             rejected: RwLock::new(HashSet::new()),
             has_rejected: AtomicBool::new(false),
             trimmed: AtomicBool::new(false),
+            pack_mtime,
+            reconciled: AtomicBool::new(false),
+            reconcile_started: AtomicBool::new(false),
         };
-
-        // Always reconcile loose files against the mapped pack so newer loose
-        // replacement blobs written after driver refusals are never shadowed by
-        // stale entries in `pack-v1.bin` across launches; only prune exact
-        // duplicate loose files when `pack-v1.next` was just promoted.
-        let (removed, overridden) = reconcile_loose_files(entries_dir, &pack, promoted);
-        if removed > 0 || overridden > 0 {
-            tracing::debug!(
-                removed,
-                overridden,
-                promoted,
-                "pipeline blob pack: reconciled loose files against pack-v1.bin"
-            );
-        }
 
         tracing::info!(
             entries = pack.len(),
@@ -528,6 +525,190 @@ impl BlobPack {
             "pipeline blob pack: memory-mapped read-only pack"
         );
         Some(pack)
+    }
+
+    /// Synchronous open + reconcile helper used by unit tests.
+    #[cfg(test)]
+    pub(super) fn open(entries_dir: &Path) -> Option<Self> {
+        let pack = Self::open_mapped(entries_dir)?;
+        let _ = pack.reconcile_loose_files(entries_dir, 1, |_| {});
+        Some(pack)
+    }
+
+    pub(super) fn is_reconciled(&self) -> bool {
+        self.reconciled.load(Ordering::Acquire)
+    }
+
+    pub(super) fn claim_reconcile(&self) -> bool {
+        !self.reconcile_started.swap(true, Ordering::AcqRel)
+    }
+
+    /// On-demand override check used ONLY while background reconciliation is
+    /// still running: ensures a newer replacement loose file written after a
+    /// driver refusal always shadows its stale pack entry immediately, without
+    /// opening older duplicate loose files folded into `pack-v1.bin`.
+    pub(super) fn loose_overrides_entry(&self, entries_dir: &Path, name: &str) -> bool {
+        let Some(key) = name_key(name) else {
+            return false;
+        };
+        if self.is_rejected(&key) {
+            return true;
+        }
+        let Some(&entry) = self.index.get(&key) else {
+            return false;
+        };
+        let path = super::path_of(entries_dir, name);
+        let Ok(meta) = std::fs::metadata(&path) else {
+            return false;
+        };
+        let expected_file_len = u64::from(entry.len) + super::HEADER as u64;
+        if meta.len() == expected_file_len
+            && let (Some(pack_t), Ok(loose_t)) = (self.pack_mtime, meta.modified())
+            && loose_t
+                .checked_add(Duration::from_secs(2))
+                .is_some_and(|t| t < pack_t)
+        {
+            return false;
+        }
+        if inspect_loose_header(&path, u64::from(entry.len), &entry.blake3)
+            == LooseHeaderStatus::ValidOther
+        {
+            self.invalidate_key(key);
+            return true;
+        }
+        false
+    }
+
+    /// Reconciles loose `blobs/<xx>/<rest>` files against this mapped pack in
+    /// streaming per-bucket passes: exact duplicate loose files already stored
+    /// in `pack-v1.bin` are pruned (even across interrupted promotions), while
+    /// newer differing replacement loose files shadow their stale pack entry.
+    pub(super) fn reconcile_loose_files(
+        &self,
+        entries_dir: &Path,
+        max_threads: usize,
+        on_removed: impl Fn(&[u8; 32]) + Sync,
+    ) -> (usize, usize) {
+        let Ok(dir_entries) = std::fs::read_dir(entries_dir) else {
+            self.reconciled.store(true, Ordering::Release);
+            return (0, 0);
+        };
+        let mut buckets: Vec<([u8; 2], PathBuf)> = Vec::new();
+        for bucket in dir_entries.flatten() {
+            if !bucket.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let prefix_os = bucket.file_name();
+            let Some(prefix) = prefix_os.to_str() else {
+                continue;
+            };
+            let pb = prefix.as_bytes();
+            if pb.len() != 2 || !pb.iter().all(u8::is_ascii_hexdigit) {
+                continue;
+            }
+            buckets.push((
+                [pb[0].to_ascii_lowercase(), pb[1].to_ascii_lowercase()],
+                bucket.path(),
+            ));
+        }
+
+        let next = AtomicUsize::new(0);
+        let removed = AtomicUsize::new(0);
+        let overridden = AtomicUsize::new(0);
+        let run_worker = || {
+            #[cfg(windows)]
+            struct BgIoGuard(bool);
+            #[cfg(windows)]
+            impl Drop for BgIoGuard {
+                fn drop(&mut self) {
+                    if self.0 {
+                        use windows_sys::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_END,
+                        };
+                        // SAFETY: current thread handle is always valid; balances `THREAD_MODE_BACKGROUND_BEGIN`.
+                        unsafe {
+                            let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+                        }
+                    }
+                }
+            }
+            #[cfg(windows)]
+            let _bg = {
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+                };
+                // Drop both CPU and I/O priority when running asynchronously so
+                // background loose-file pruning never contends with DirectStorage
+                // or shader compilation.
+                // SAFETY: current thread handle is always valid.
+                let ok = max_threads > 1 && unsafe {
+                    SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) != 0
+                };
+                BgIoGuard(ok)
+            };
+
+            let mut local_removed = 0usize;
+            let mut local_overridden = 0usize;
+            while let Some((prefix, bucket_path)) = buckets.get(next.fetch_add(1, Ordering::Relaxed)) {
+                let Ok(files) = std::fs::read_dir(bucket_path) else {
+                    continue;
+                };
+                for file in files.flatten() {
+                    if !file.file_type().is_ok_and(|t| t.is_file()) {
+                        continue;
+                    }
+                    let suffix_os = file.file_name();
+                    let Some(suffix) = suffix_os.to_str() else {
+                        continue;
+                    };
+                    let sb = suffix.as_bytes();
+                    if sb.len() != 30 || !sb.iter().all(u8::is_ascii_hexdigit) {
+                        continue;
+                    }
+                    let mut key = [0u8; 32];
+                    key[0] = prefix[0];
+                    key[1] = prefix[1];
+                    for (dst, &src) in key[2..].iter_mut().zip(sb) {
+                        *dst = src.to_ascii_lowercase();
+                    }
+                    let Some(&entry) = self.index.get(&key) else {
+                        continue;
+                    };
+                    let path = file.path();
+                    match inspect_loose_header(&path, u64::from(entry.len), &entry.blake3) {
+                        LooseHeaderStatus::Matches => {
+                            if std::fs::remove_file(&path).is_ok() {
+                                local_removed += 1;
+                                on_removed(&key);
+                            }
+                        }
+                        LooseHeaderStatus::ValidOther => {
+                            self.invalidate_key(key);
+                            local_overridden += 1;
+                        }
+                        LooseHeaderStatus::Invalid => {}
+                    }
+                }
+            }
+            removed.fetch_add(local_removed, Ordering::Relaxed);
+            overridden.fetch_add(local_overridden, Ordering::Relaxed);
+        };
+
+        let threads = max_threads.clamp(1, 4).min(buckets.len().max(1));
+        if threads <= 1 {
+            run_worker();
+        } else {
+            std::thread::scope(|scope| {
+                for _ in 1..threads {
+                    let _ = std::thread::Builder::new()
+                        .name("victory-pack-reconcile".into())
+                        .spawn_scoped(scope, &run_worker);
+                }
+                run_worker();
+            });
+        }
+        self.reconciled.store(true, Ordering::Release);
+        (removed.load(Ordering::Relaxed), overridden.load(Ordering::Relaxed))
     }
 
     pub(super) fn len(&self) -> usize {
@@ -707,31 +888,6 @@ fn inspect_loose_header(path: &Path, expected_len: u64, expected_blake3: &[u8; 3
 
 fn loose_header_matches(path: &Path, expected_len: u64, expected_blake3: &[u8; 32]) -> bool {
     inspect_loose_header(path, expected_len, expected_blake3) == LooseHeaderStatus::Matches
-}
-
-fn reconcile_loose_files(entries_dir: &Path, pack: &BlobPack, prune_matching: bool) -> (usize, usize) {
-    let mut removed = 0usize;
-    let mut overridden = 0usize;
-    for (key, path) in scan_loose_files(entries_dir) {
-        let Some(entry) = pack.index.get(&key) else {
-            continue;
-        };
-        match inspect_loose_header(&path, u64::from(entry.len), &entry.blake3) {
-            LooseHeaderStatus::Matches => {
-                if prune_matching && std::fs::remove_file(&path).is_ok() {
-                    removed += 1;
-                }
-            }
-            LooseHeaderStatus::ValidOther => {
-                // A newer replacement loose blob was written after this pack was
-                // built; preserve it and shadow the stale pack record.
-                pack.invalidate_key(key);
-                overridden += 1;
-            }
-            LooseHeaderStatus::Invalid => {}
-        }
-    }
-    (removed, overridden)
 }
 
 /// Folds loose `blobs/<xx>/<rest>` files and existing valid pack entries into
@@ -1164,6 +1320,45 @@ mod tests {
             assert_eq!(next_pack.lookup(k3).as_deref(), Some(b"blob-three".as_slice()));
             assert_eq!(next_pack.lookup(k4).as_deref(), Some(b"blob-four".as_slice()));
         }
+
+        std::fs::remove_dir_all(&dir)
+    }
+
+    #[test]
+    fn open_mapped_defers_reconcile_while_detecting_overrides_immediately() -> io::Result<()> {
+        let dir = temp_entries_dir("open-mapped")?;
+        let k_same = "1a000000000000000000000000000001";
+        let k_new = "1b000000000000000000000000000002";
+        write_pack(
+            &dir.join(PACK_FILE),
+            &[(k_same, b"identical-payload"), (k_new, b"stale-payload")],
+        )?;
+        let p_same = write_loose_blob(&dir, k_same, b"identical-payload")?;
+        let p_new = write_loose_blob(&dir, k_new, b"fresh-replacement")?;
+
+        let pack = BlobPack::open_mapped(&dir).expect("pack maps immediately");
+        assert!(!pack.is_reconciled());
+        assert!(p_same.exists() && p_new.exists(), "open_mapped must not block pruning loose files");
+
+        // Before background reconcile runs, on-demand override detection shadows stale entries
+        // while keeping exact-matching duplicates on the fast mapped path.
+        assert!(!pack.loose_overrides_entry(&dir, k_same));
+        assert_eq!(pack.lookup(k_same).as_deref(), Some(b"identical-payload".as_slice()));
+        assert!(pack.loose_overrides_entry(&dir, k_new));
+        assert_eq!(pack.lookup(k_new), None);
+
+        // Background reconcile prunes exact duplicates and marks the pack reconciled.
+        let removed_keys = AtomicUsize::new(0);
+        let (removed, overridden) = pack.reconcile_loose_files(&dir, 2, |_| {
+            removed_keys.fetch_add(1, Ordering::Relaxed);
+        });
+        assert!(pack.is_reconciled());
+        assert_eq!(removed, 1);
+        assert_eq!(removed_keys.load(Ordering::Relaxed), 1);
+        assert_eq!(overridden, 1);
+        assert!(!p_same.exists());
+        assert!(p_new.exists());
+        drop(pack);
 
         std::fs::remove_dir_all(&dir)
     }

@@ -716,11 +716,35 @@ fn disk_index(dir: &Path) -> &'static DiskIndex {
     DISK_INDEX.get_or_init(|| DiskIndex::scan(dir))
 }
 
-fn pack_store(dir: &Path) -> Option<&'static pack::BlobPack> {
+fn pack_store(dir: &'static Path) -> Option<&'static pack::BlobPack> {
     if !pack::enabled() {
         return None;
     }
-    PACK.get_or_init(|| pack::BlobPack::open(dir)).as_ref()
+    let pack = PACK.get_or_init(|| pack::BlobPack::open_mapped(dir)).as_ref()?;
+    if pack.claim_reconcile() {
+        let _ = std::thread::Builder::new()
+            .name("victory-pack-reconcile".into())
+            .spawn(move || {
+                let began = Instant::now();
+                let (removed, overridden) = pack.reconcile_loose_files(dir, 2, |key| {
+                    if let Some(index) = DISK_INDEX.get()
+                        && let Ok(name) = std::str::from_utf8(key)
+                        && let Some(k16) = parse_hex(name)
+                    {
+                        index.remove(&k16);
+                    }
+                });
+                if removed > 0 || overridden > 0 {
+                    tracing::info!(
+                        removed,
+                        overridden,
+                        elapsed_ms = began.elapsed().as_millis(),
+                        "pipeline blob pack: reconciled loose files in background"
+                    );
+                }
+            });
+    }
+    Some(pack)
 }
 
 fn loaded_pack() -> Option<&'static pack::BlobPack> {
@@ -768,6 +792,13 @@ fn maybe_compact_pack() {
     let Some(dir) = entries() else {
         return;
     };
+    if let Some(pack) = loaded_pack()
+        && !pack.is_reconciled()
+    {
+        // Wait until background loose-file reconciliation has pruned already-packed
+        // duplicates so `DISK_INDEX` does not trigger a redundant re-compaction.
+        return;
+    }
     let written = COUNTS.written.load(Relaxed);
     let last = COMPACTED_AT_WRITTEN.load(Relaxed);
     let delta = written.saturating_sub(last);
@@ -776,10 +807,14 @@ fn maybe_compact_pack() {
     // explicit threshold, gate live compaction on ~10% churn (at least 512) so
     // writing a handful of new loose blobs does not trigger multi-GB NVMe
     // rewrites and evict mapped pack/asset pages mid-gameplay.
-    if std::env::var_os("VICTORY_BLOB_PACK_THRESHOLD").is_none()
-        && let Some(pack) = PACK.get().and_then(Option::as_ref)
-    {
-        threshold = threshold.max((pack.len() as u64 / 10).max(512));
+    if std::env::var_os("VICTORY_BLOB_PACK_THRESHOLD").is_none() {
+        if let Some(pack) = PACK.get().and_then(Option::as_ref) {
+            threshold = threshold.max((pack.len() as u64 / 10).max(512));
+        } else if COMPACT_COUNT.load(Relaxed) > 0 {
+            // Once an initial pack-v1.next has already been staged in this run,
+            // avoid re-compacting the full loose cache on every few hundred PSOs.
+            threshold = threshold.max(4096);
+        }
     }
     let loose_unpacked = if COMPACT_COUNT.load(Relaxed) == 0 && !dir.join(pack::PACK_NEXT).exists() {
         DISK_INDEX.get().map_or(0, DiskIndex::len) as u64
@@ -1024,9 +1059,12 @@ fn read(name: &str) -> Found {
     let _zone = victory_tracy::zone!("pipeline blob: read");
     let began = Instant::now();
     let verify = pack_verify_read();
-    if let Some(slice) = pack_store(dir).and_then(|pack| pack.lookup_mapped(name, verify)) {
-        COUNTS.read.add(began.elapsed());
-        return Found::Mapped(slice, BlobSource::Disk);
+    if let Some(pack) = pack_store(dir) {
+        let overridden = !pack.is_reconciled() && pack.loose_overrides_entry(dir, name);
+        if !overridden && let Some(slice) = pack.lookup_mapped(name, verify) {
+            COUNTS.read.add(began.elapsed());
+            return Found::Mapped(slice, BlobSource::Disk);
+        }
     }
     // Fast negative lookup against the scanned loose-file directory index so
     // cold gameplay/emote PSO misses skip NTFS `CreateFileW` entirely.
@@ -1069,8 +1107,11 @@ pub(super) fn valid_payload(name: &str) -> bool {
     // Check the pack or loose file in place without building a second, resident PSO.
     use std::io::Read;
     let Some(dir) = entries() else { return false };
-    if pack_store(dir).is_some_and(|pack| pack.valid_entry(name)) {
-        return true;
+    if let Some(pack) = pack_store(dir) {
+        let overridden = !pack.is_reconciled() && pack.loose_overrides_entry(dir, name);
+        if !overridden && pack.valid_entry(name) {
+            return true;
+        }
     }
     if let (Some(index), Some(key)) = (DISK_INDEX.get(), parse_hex(name))
         && !index.contains(&key)
