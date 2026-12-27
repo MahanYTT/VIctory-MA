@@ -1699,9 +1699,10 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                     if !needs_uav && !has_global_uav && !b.first.is_null() {
                         let before = (b.second >> 32) as u32;
                         let after = b.last as u32;
-                        // UAV | STREAM_OUT | COPY_DEST | RAYTRACING_ACCELERATION_STRUCTURE
-                        let touches_write =
-                            ((before | after) & (0x8 | 0x100 | 0x400 | 0x400000)) != 0;
+                        // COMMON (0) | UAV | STREAM_OUT | COPY_DEST | RAYTRACING_ACCELERATION_STRUCTURE
+                        let touches_write = before == 0
+                            || after == 0
+                            || ((before | after) & (0x8 | 0x100 | 0x400 | 0x400000)) != 0;
                         if touches_write && crate::resource::buffer_bytes(b.first).is_some() {
                             needs_uav = true;
                         }

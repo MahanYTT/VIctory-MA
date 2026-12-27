@@ -1822,6 +1822,8 @@ struct Lower<'a> {
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,
     wave_base: Option<V>,
+    /// True only while `Lower::inputs()` runs before block lowering captures `self.cur`.
+    in_inputs: bool,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword, and the row packed after it.
     half_outputs: HashMap<u8, (bool, Option<u8>)>,
@@ -4741,6 +4743,7 @@ impl<'a> Lower<'a> {
             exchange_sites: Vec::new(),
             halves,
             wave_base: None,
+            in_inputs: false,
             flat: None,
             no_barrier,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
@@ -5525,7 +5528,10 @@ impl<'a> Lower<'a> {
         }
         self.cur = self.s.entry;
         self.find_sections();
-        self.inputs()?;
+        self.in_inputs = true;
+        let inputs_res = self.inputs();
+        self.in_inputs = false;
+        inputs_res?;
         if self.block[order[0]] != Some(self.cur) {
             self.block[order[0]] = Some(self.cur);
         }
@@ -7977,11 +7983,14 @@ impl<'a> Lower<'a> {
         let ptr = self.s.m.element(e, lds, k);
         let zero = self.s.m.i32(0);
         let k32 = self.s.m.i32(32);
-        // When invoked in an unterminated, non-loop-header entry block, guard the
-        // LDS zero store to thread 0 (up to 1024x fewer stores) and the atomicAdd
-        // to wave lane 0 (32x fewer atomics), advancing `self.s.entry` + `self.cur`
-        // to `add_join` so all subsequent entry hoists remain dominated by `base`.
-        let base = if self.cur == e
+        // When invoked during `inputs()` in an unterminated, non-loop-header
+        // entry block (before block lowering can hold a local copy of `self.cur`),
+        // guard the LDS zero store to thread 0 (up to 1024x fewer stores) and
+        // the atomicAdd to wave lane 0 (32x fewer atomics), advancing
+        // `self.s.entry` + `self.cur` to `add_join` so all subsequent entry
+        // hoists remain dominated by `base`.
+        let base = if self.in_inputs
+            && self.cur == e
             && self.s.m.term(e).is_none()
             && self.x.p.blocks.first().is_some_and(|b| b.preds.is_empty())
         {
@@ -8053,9 +8062,10 @@ impl<'a> Lower<'a> {
         if let Some(v) = self.clane {
             return v;
         }
-        let (e, i32t) = (self.s.entry, self.s.t.i32);
+        // Resolve `console_thread()` before capturing `self.s.entry`, since
+        // `wave_base()` may split entry and advance `self.s.entry` to `add_join`.
         let f = self.console_thread();
-        let _ = i32t;
+        let e = self.s.entry;
         let k63 = self.s.m.i32(63);
         let cl = self.s.m.bin(e, Bin::And, f, k63);
         self.s.flags |= flags::WAVE_OPS;
@@ -8280,8 +8290,8 @@ impl<'a> Lower<'a> {
         if let Some(v) = self.pair {
             return v;
         }
-        let e = self.s.entry;
         let thread = self.console_thread();
+        let e = self.s.entry;
         let six = self.s.m.i32(6);
         let wave = self.s.m.bin(e, Bin::LShr, thread, six);
         let shift = self.s.m.i32(match self.exchange_bank_pairs {
@@ -8531,8 +8541,8 @@ impl<'a> Lower<'a> {
                 Some(v) => v,
                 None => {
                     // (host waves of 32 hold threads 32k..32k+31 of the group, `wave_base`)
-                    let e = self.s.entry;
                     let thread = self.console_thread();
+                    let e = self.s.entry;
                     let five = self.s.m.i32(5);
                     let v = self.s.m.bin(e, Bin::LShr, thread, five);
                     self.gone_wave = Some(v);
@@ -8572,7 +8582,7 @@ impl<'a> Lower<'a> {
                 // Parallel wave-wide LDS reduction: every host wave (including any partial
                 // tail wave) has at least `n_waves` active lanes, so each lane loads one
                 // wave slot (`min(lane, n_waves - 1)`) and `waveAnyTrue` combines all waves.
-                let lane = self.lane_index();
+                let lane = self.lane_index_at(at);
                 let last = self.s.m.i32(n_waves - 1);
                 let clamped = self.s.op(at, "binary.i32", Attr::ReadNone, i32t, 40, &[lane, last]);
                 let k = self.s.m.bin(at, Bin::Add, base, clamped);
@@ -9073,7 +9083,6 @@ impl<'a> Lower<'a> {
             return self.compute_id("threadIdInGroup.i32", 95, c);
         }
         let [x, y, z] = self.s.threads.expect("compute");
-        let e = self.s.entry;
         let dim = match c {
             0 => x,
             1 => y,
@@ -9086,11 +9095,15 @@ impl<'a> Lower<'a> {
         let f = if !self.console_lanes {
             // The group is declared as one row (`Shader::host_threads`): the
             // thread's place in the console's group is its flat index's.
+            let e = self.s.entry;
             self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[])
         } else {
             self.s.flags |= flags::WAVE_OPS;
             self.console_thread()
         };
+        // Read `self.s.entry` AFTER `console_thread()` so any `wave_base()` entry
+        // split places `udiv_k`/`urem_k` in the post-split entry block.
+        let e = self.s.entry;
         let udiv_k = |s: &mut Shader, v: V, d: u32| -> V {
             if d <= 1 {
                 v
@@ -9280,6 +9293,10 @@ impl<'a> Lower<'a> {
     }
 
     fn lane_index(&mut self) -> V {
+        self.lane_index_at(self.cur)
+    }
+
+    fn lane_index_at(&mut self, at: usize) -> V {
         if self.s.mesh.is_some() {
             // The console's lane: mesh code reads no other lanes, so host
             // waves need not match the console's.
@@ -9288,7 +9305,7 @@ impl<'a> Lower<'a> {
             return self.s.m.bin(self.s.entry, Bin::And, f, m);
         }
         self.s.op(
-            self.cur,
+            at,
             "waveGetLaneIndex",
             Attr::ReadOnly,
             self.s.t.i32,
@@ -9764,18 +9781,18 @@ impl<'a> Lower<'a> {
         if batch.len() < 2 {
             return None;
         }
-        let c = self.cur;
         let i32t = self.s.t.i32;
-        let e = self.s.entry;
         let stride = 2 * (1 + max_run);
         let thread = self.console_thread();
+        let cl = self.console_lane();
+        let e = self.s.entry;
+        let c = self.cur;
         let six = self.s.m.i32(6);
         let wave = self.s.m.bin(e, Bin::LShr, thread, six);
         let stride_v = self.s.m.i32(stride);
         let wave_off = self.s.m.bin(e, Bin::Mul, wave, stride_v);
         let slot0 = self.s.m.i32(first_slot);
         let base = self.s.m.bin(e, Bin::Add, slot0, wave_off);
-        let cl = self.console_lane();
         let five = self.s.m.i32(5);
         let half = self.s.m.bin(c, Bin::LShr, cl, five);
         let half_stride = self.s.m.i32(1 + max_run);
@@ -9897,8 +9914,8 @@ impl<'a> Lower<'a> {
         }
         self.src0 = src0;
         // this console wave's dwords
-        let e = self.s.entry;
         let thread = self.console_thread();
+        let e = self.s.entry;
         let six = self.s.m.i32(6);
         let wave = self.s.m.bin(e, Bin::LShr, thread, six);
         let n = self.s.m.i32(per);
@@ -22304,5 +22321,130 @@ mod s_buffer_load_tests {
             loads.iter().all(|l| l.mask != 15),
             "wrapping address must not emit a single mask=15 load: {loads:?}"
         );
+    }
+
+    const fn v_readfirstlane_b32(sdst: u8, vsrc: u8) -> u32 {
+        0x7E00_0000 | (sdst as u32) << 17 | 0x002 << 9 | (256 + vsrc as u32)
+    }
+
+    const fn v_add_nc_u32(vdst: u8, vsrc1: u8, src0: u16) -> u32 {
+        0x25 << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+
+    const fn v_cmp_ne_u32_vcc(src0: u16, vsrc1: u8) -> u32 {
+        0x7C00_0000 | 0x0C5 << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+
+    const fn s_and_saveexec_b64(sdst: u8, src0: u8) -> u32 {
+        0xBE80_0000 | (sdst as u32) << 16 | 0x24 << 8 | src0 as u32
+    }
+
+    const fn s_mov_b64(sdst: u8, src0: u8) -> u32 {
+        0xBE80_0000 | (sdst as u32) << 16 | 0x04 << 8 | src0 as u32
+    }
+
+    const fn s_cbranch_execz(simm16: i16) -> u32 {
+        0xBF88_0000 | (simm16 as u16) as u32
+    }
+
+    const S_BARRIER: u32 = 0xBF8A_0000;
+
+    fn emit_wave64_on_wave32_cs(threads: [u32; 3], rsrc2: u32, words: &[u32]) {
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 4,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo { rsrc2, threads }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+
+        super::with_forced_wave32(|| {
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+                .expect("resource::track");
+            let stage_io = io::raise(&p, &native).expect("io::raise");
+            let c = crate::dxbc::Container {
+                digest: [0; 16],
+                version: (0, 0),
+                size: 0,
+                parts: Vec::new(),
+                raw: &[],
+            };
+            let shader = super::super::emit(&c, &native, &p, &st, &stage_io, &res).expect("emit");
+            if let Ok(mut v) = super::super::validator::Validator::load(
+                super::super::validator::Validator::default_path().as_deref(),
+            ) {
+                let mut copy = shader.dxil.clone();
+                v.validate(&mut copy).expect("DXIL validation failed");
+            }
+        });
+    }
+
+    #[test]
+    fn wave64_on_wave32_entry_split_dominates_thread_id_and_exchange() {
+        // 8x8 wave64 group lowered on wave32: `inputs()` calls `thread_id(0)` and
+        // `thread_id(1)`, whose `console_thread()` -> `wave_base()` splits entry
+        // to `add_join`; `v_readfirstlane_b32` exercises `console_lane`/`exchange_pair`.
+        // Before resolving `self.s.entry` after `console_thread()`, `thread_id` emitted
+        // its `And`/`LShr` back into pre-split block 0, panicking with
+        // "forward reference outside a phi".
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.push(v_add_nc_u32(2, 1, 256)); // v2 = v0 + v1
+        words.push(v_readfirstlane_b32(12, 2)); // s12 = readfirstlane(v2)
+        words.push(v_add_nc_u32(2, 2, 12)); // v2 = v2 + s12
+        words.extend_from_slice(&buffer_store_dword(2, 8, 0));
+        words.push(S_ENDPGM);
+        emit_wave64_on_wave32_cs([8, 8, 1], (1 << 11) | (7 << 1), &words);
+    }
+
+    #[test]
+    fn wave64_on_wave32_gone_parallel_reduction_places_lane_index_at_site() {
+        // 96-thread wave64 group (`96 % 64 != 0` so `console == false`, `n_waves = 3 <= 32`,
+        // `96 % 32 == 0`) on wave32 with a left-out divergent branch enclosing `s_barrier`
+        // plus a post-join UAV store. `gone()` runs from the later body block (`self.cur`)
+        // while emitting the parallel wave-wide LDS reduction into the earlier branch site
+        // block `at`, so `waveGetLaneIndex` must be emitted into `at` (`lane_index_at(at)`).
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.push(v_cmp_ne_u32_vcc(0x80, 0)); // vcc = (0 != v0)
+        words.push(s_and_saveexec_b64(20, 106)); // s[20:21] = exec; exec &= vcc
+        words.push(s_cbranch_execz(4)); // skip 4 dwords (store[2] + barrier[1] + add[1])
+        words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        words.push(S_BARRIER);
+        words.push(v_add_nc_u32(0, 0, 0x81)); // v0 = v0 + 1
+        words.push(s_mov_b64(126, 20)); // exec = s[20:21]
+        words.extend_from_slice(&buffer_store_dword(0, 8, 4));
+        words.push(S_ENDPGM);
+        emit_wave64_on_wave32_cs([96, 1, 1], 7 << 1, &words);
     }
 }

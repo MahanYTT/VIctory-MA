@@ -591,6 +591,8 @@ fn mark_card_dirty(
     }
     if !has_dirty.load(Ordering::Relaxed) {
         has_dirty.store(true, Ordering::Release);
+    }
+    if !any_dirty.load(Ordering::Relaxed) {
         any_dirty.store(true, Ordering::Release);
     }
 }
