@@ -2328,14 +2328,19 @@ fn persistent_tables_unchanged(tables: &[PromotedTableSnapshot]) -> bool {
 }
 
 impl PromotedStageCache {
+    #[inline]
+    fn begin_stage_with(&mut self, epoch: PromotedStageEpoch) -> PromotedStageEpoch {
+        self.sync_epoch(epoch);
+        epoch
+    }
+
     /// Resolving even one earlier stage (or this stage's standing tables)
     /// can replace a staged view. Sample immediately before lookup.
     #[inline]
     fn begin_stage(&mut self, mut epoch: PromotedStageEpoch) -> PromotedStageEpoch {
         epoch.stage_moved = crate::descriptor::stage::moved();
         epoch.published = crate::descriptor::stage::published();
-        self.sync_epoch(epoch);
-        epoch
+        self.begin_stage_with(epoch)
     }
 
     #[inline]
@@ -7435,7 +7440,7 @@ impl State {
                 self.prepare_srv_cache(refresh_key, indirect_epoch, stage_seq);
             }
             let need_stage_epochs = any_promoted_views || matches!(list_ctx, Some((_, _, _, Some(_), _, _)));
-            if need_stage_epochs {
+            let hoisted_stage_epochs = if need_stage_epochs {
                 let moved = crate::descriptor::stage::moved();
                 let published = crate::descriptor::stage::published();
                 if let Some((_, _, heap_key, Some(_), list_id, live_serial)) = list_ctx {
@@ -7451,11 +7456,14 @@ impl State {
                 if any_promoted_views {
                     self.prepare_table_srv_cache_with(refresh_key, stage_seq, moved, published);
                 }
-            }
+                Some((moved, published))
+            } else {
+                None
+            };
             if any_promoted_cbvs {
                 self.prepare_cbv_cache(refresh_key, indirect_epoch, stage_seq);
             }
-            Some((refresh_key, indirect_epoch, stage_seq))
+            Some((refresh_key, indirect_epoch, stage_seq, hoisted_stage_epochs))
         } else {
             None
         };
@@ -7556,14 +7564,15 @@ impl State {
             let mut cached_promoted_slot: Option<(usize, usize)> = None;
             let mut pending_cache: Option<PendingStage> = None;
             if stage_cache_eligible
-                && let Some((refresh_key, indirect_epoch, stage_seq)) = hoisted_epochs
+                && let Some((refresh_key, indirect_epoch, stage_seq, hoisted_stage_epochs)) = hoisted_epochs
             {
-                let texture_writes = if stage_idx == 0 && !plan.lists && !plan.memory {
+                let fresh_stage0 = stage_idx == 0 && !plan.lists && !plan.memory;
+                let texture_writes = if fresh_stage0 {
                     sent_epochs.2
                 } else {
                     list.texture_writes()
                 };
-                let epoch = self.promoted_stage_cache.begin_stage(PromotedStageEpoch {
+                let base_epoch = PromotedStageEpoch {
                     list_id: refresh_key.0,
                     refresh_epoch: refresh_key.1,
                     indirect_epoch,
@@ -7573,7 +7582,16 @@ impl State {
                     live_serial: list_ctx.map_or(0, |c| c.5),
                     heap_key: list_ctx.map_or(self.heaps[0], |c| c.2),
                     ..Default::default()
-                });
+                };
+                let epoch = if fresh_stage0 && let Some((stage_moved, published)) = hoisted_stage_epochs {
+                    self.promoted_stage_cache.begin_stage_with(PromotedStageEpoch {
+                        stage_moved,
+                        published,
+                        ..base_epoch
+                    })
+                } else {
+                    self.promoted_stage_cache.begin_stage(base_epoch)
+                };
                 let roots = if compute { &self.compute } else { &self.graphics };
                 let table_slots = &self.table_slots[usize::from(compute)];
                 if let Some((set_idx, way_idx)) =
@@ -7623,7 +7641,7 @@ impl State {
                     };
                     if stage_idx > 0 || plan.lists {
                         self.seen.textures_now(list);
-                        if let Some((refresh_key, _, stage_seq)) = hoisted_epochs {
+                        if let Some((refresh_key, _, stage_seq, _)) = hoisted_epochs {
                             let moved = crate::descriptor::stage::moved();
                             self.staged_memo.observe_move(moved);
                             self.prepare_table_srv_cache(refresh_key, stage_seq, moved);

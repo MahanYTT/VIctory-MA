@@ -3384,6 +3384,7 @@ const DIRTY_AT_CLOSE: u32 = 1 << 17;
 const DIRTY_WRITES: u32 = 1 << 18;
 const DIRTY_ENDS_AT_WRITE: u32 = 1 << 19;
 const DIRTY_BACKS: u32 = 1 << 20;
+const DIRTY_COPIES_HELD: u32 = 1 << 21;
 
 /// A mask can add a second field to one already marked by this recording.
 /// Only skip the atomic update when *all* the requested fields are dirty.
@@ -3477,6 +3478,9 @@ pub(crate) struct HostList {
     /// is opened again, given back ([`HostList::release`]) or dropped. The
     /// list's is `None` once given back: it holds nothing to run then.
     leases: Mutex<[Option<crate::allocators::Lease>; 2]>,
+    /// Lock-free mirror of `self.leases[LEASE_LIST].is_none()` so submission
+    /// loops (`Host::execute_late` / `fold_barriers`) skip locking `leases`.
+    released_flag: std::sync::atomic::AtomicBool,
     /// The pipelines the list binds, for reports of slow submissions.
     /// Stored as `Vec<Arc<str>>` (deduplicated lazily on slow/crash logs) to
     /// avoid `BTreeSet<String>` balancing and heap allocation on pipeline switches.
@@ -7133,6 +7137,7 @@ impl DeferredRefreshBatch<'_> {
         let first = match self.deferred.copies_held.entry(copy) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert(shadow.clone());
+                mark_fields(self.dirty, DIRTY_COPIES_HELD);
                 true
             }
             std::collections::hash_map::Entry::Occupied(_) => false,
@@ -8003,7 +8008,7 @@ impl Touch {
                     t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).write |= n.write;
                 }
             }
-            {
+            if list.has_dirty(DIRTY_COPIES | DIRTY_COPIES_HELD) {
                 let deferred = list.deferred();
                 for step in &deferred.copies {
                     match step {
@@ -10858,6 +10863,7 @@ impl Host {
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
                 behind: OnceLock::new(),
                 leases: Mutex::new([lease, None]),
+                released_flag: std::sync::atomic::AtomicBool::new(!open),
                 pipelines: Mutex::default(),
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
@@ -15728,14 +15734,17 @@ impl HostList {
     pub(crate) fn release(&self) {
         self.finish_pending_close();
         self.clear();
-        *self.leases.lock().unwrap_or_else(|e| e.into_inner()) = [None, None];
+        let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
+        *leases = [None, None];
+        self.released_flag.store(true, Ordering::Release);
     }
 
     /// Whether the list was given back ([`HostList::release`]) and not
     /// opened since: it holds nothing, and its allocator may have been
     /// reset, so it is not to be run.
+    #[inline]
     pub(crate) fn released(&self) -> bool {
-        self.leases.lock().unwrap_or_else(|e| e.into_inner())[LEASE_LIST].is_none()
+        self.released_flag.load(Ordering::Acquire)
     }
 
     /// Opens `list` (this list or its list behind: `side`, a
@@ -15748,9 +15757,15 @@ impl HostList {
         }
         let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
         leases[side] = None;
+        if side == LEASE_LIST {
+            self.released_flag.store(true, Ordering::Release);
+        }
         let kind = if self.compute { crate::allocators::COMPUTE } else { crate::allocators::DIRECT };
         let lease = crate::submitzones::host(|| crate::allocators::open(kind, list))?;
         leases[side] = Some(lease);
+        if side == LEASE_LIST {
+            self.released_flag.store(false, Ordering::Release);
+        }
         drop(leases);
         if side == LEASE_LIST {
             self.set_close_state(closing::State::Open);
@@ -17462,6 +17477,7 @@ impl HostList {
             let first = match deferred.copies_held.entry(copy) {
                 std::collections::hash_map::Entry::Vacant(v) => {
                     v.insert(shadow.clone());
+                    self.mark_dirty(DIRTY_COPIES_HELD);
                     true
                 }
                 std::collections::hash_map::Entry::Occupied(_) => false,
