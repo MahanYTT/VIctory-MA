@@ -66,6 +66,11 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
+    /// Precomputed index in `victory_shader::emit::sites::program`, avoiding
+    /// per-bind hex parsing on RT structure binds.
+    pub(crate) sites_program: Option<usize>,
+    /// Precomputed `RT_PART_*` bitmask (`crate::draw::classify_rt_part`).
+    pub(crate) rt_part_mask: u32,
     /// Builds or consumes data in the title's culling chain.
     cull: bool,
     container: Vec<u8>,
@@ -80,6 +85,12 @@ pub(crate) struct Shader {
     unreplaced: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// Unpromoted fallback translations (normal and quad-masked), stored
+    /// directly on `Shader` for zero-lock `OnceLock` reads during `bind()`.
+    unpromoted: OnceLock<Option<Translated>>,
+    unpromoted_quad: OnceLock<Option<Translated>>,
+    /// Lazily computed 32-bit FNV-1a program ID of native GFX10 code.
+    program_id: OnceLock<Option<u32>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -397,9 +408,16 @@ fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) 
     }
     // Build container copy & cull-first probe outside the shard write lock.
     let byte_len = bytes.len() as u64;
+    let hash = full.to_hex()[..16].to_owned();
+    let sites_program = u64::from_str_radix(&hash, 16)
+        .ok()
+        .and_then(victory_shader::emit::sites::program);
+    let rt_part_mask = crate::draw::classify_rt_part(&hash);
     let built = Arc::new(Shader {
         stage,
-        hash: full.to_hex()[..16].to_owned(),
+        hash,
+        sites_program,
+        rt_part_mask,
         cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, &bytes),
         container: bytes.into_owned(),
         builder_spilled: OnceLock::new(),
@@ -407,6 +425,9 @@ fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) 
         compile_started: Default::default(),
         unreplaced: OnceLock::new(),
         quad: OnceLock::new(),
+        unpromoted: OnceLock::new(),
+        unpromoted_quad: OnceLock::new(),
+        program_id: OnceLock::new(),
     });
     let mut shaders = shard.write().unwrap_or_else(|e| e.into_inner());
     match shaders.get_or_insert_with(Default::default).entry(key) {
@@ -709,26 +730,13 @@ impl Shader {
 
     /// The translation with no binding promoted out of its tables
     /// (`victory_shader::emit::with_promote_cbvs_disabled`) and no replacement:
-    /// the stage's smallest set of root parameters. Stored in a side table so
-    /// `struct Shader`'s layout stays unchanged across parallel workers.
+    /// the stage's smallest set of root parameters.
     #[inline(always)]
     pub(crate) fn unpromoted_translated(&self, quad: bool) -> Option<&Translated> {
         if self.container.is_empty() {
             return self.translated();
         }
-        static UNPROMOTED: std::sync::LazyLock<
-            std::sync::RwLock<HashMap<(usize, bool), &'static OnceLock<Option<Translated>>>>,
-        > = std::sync::LazyLock::new(|| std::sync::RwLock::new(HashMap::new()));
-        // `Shader` instances live for the process lifetime in `SHADERS`, so their address is a stable key.
-        let key = (std::ptr::from_ref(self) as usize, quad);
-        let slot: &'static OnceLock<Option<Translated>> = {
-            if let Some(&existing) = UNPROMOTED.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
-                existing
-            } else {
-                let mut map = UNPROMOTED.write().unwrap_or_else(|e| e.into_inner());
-                *map.entry(key).or_insert_with(|| Box::leak(Box::new(OnceLock::new())))
-            }
-        };
+        let slot = if quad { &self.unpromoted_quad } else { &self.unpromoted };
         if let Some(t) = slot.get() {
             return t.as_ref();
         }
@@ -737,11 +745,11 @@ impl Shader {
 
     #[cold]
     #[inline(never)]
-    fn unpromoted_translated_slow(
+    fn unpromoted_translated_slow<'a>(
         &self,
-        slot: &'static OnceLock<Option<Translated>>,
+        slot: &'a OnceLock<Option<Translated>>,
         quad: bool,
-    ) -> Option<&'static Translated> {
+    ) -> Option<&'a Translated> {
         timed(slot, || {
             let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
             let zone = victory_tracy::zone!(
@@ -784,39 +792,13 @@ impl Shader {
 
     /// Lazily computes and caches the 32-bit FNV-1a program ID of this
     /// shader's native GFX10 machine code (for `crate::light_cache` and
-    /// `crate::occlusion_boxes`). Stored in a side table so `struct Shader`'s
-    /// layout stays unchanged, and never computed while both features are off.
+    /// `crate::occlusion_boxes`), never computed while both features are off.
+    #[inline]
     pub(crate) fn program_id(&self) -> Option<u32> {
         if self.container.is_empty() {
             return None;
         }
-        type Key = (usize, usize, usize, u64, u64);
-        static PROGRAM_IDS: std::sync::LazyLock<
-            std::sync::RwLock<crate::host::FastMap<Key, Option<u32>>>,
-        > = std::sync::LazyLock::new(|| std::sync::RwLock::new(crate::host::FastMap::default()));
-        let len = self.container.len();
-        let edge = |slice: &[u8]| -> u64 {
-            let mut buf = [0u8; 8];
-            let n = slice.len().min(8);
-            buf[..n].copy_from_slice(&slice[..n]);
-            u64::from_le_bytes(buf)
-        };
-        let key: Key = (
-            std::ptr::from_ref(self) as usize,
-            self.container.as_ptr() as usize,
-            len,
-            edge(&self.container),
-            edge(&self.container[len.saturating_sub(8)..]),
-        );
-        if let Some(&cached) = PROGRAM_IDS.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
-            return cached;
-        }
-        let computed = compute_program_id(self.stage, &self.container);
-        PROGRAM_IDS
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, computed);
-        computed
+        *self.program_id.get_or_init(|| compute_program_id(self.stage, &self.container))
     }
 
     /// A pixel program's quad mask variant, made on first use: its translation
@@ -1030,6 +1012,8 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
+        sites_program: None,
+        rt_part_mask: 0,
         cull: false,
         container: Vec::new(),
         builder_spilled: OnceLock::new(),
@@ -1037,6 +1021,9 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         compile_started: Default::default(),
         unreplaced: OnceLock::new(),
         quad: OnceLock::new(),
+        unpromoted: OnceLock::new(),
+        unpromoted_quad: OnceLock::new(),
+        program_id: OnceLock::new(),
     }))
 }
 
@@ -2017,7 +2004,7 @@ mod shed_tests {
         let _ = translated.set(normal);
         let quad_lock = OnceLock::new();
         let _ = quad_lock.set(quad);
-        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock }
+        Shader { stage, hash: "0123456789abcdef".to_owned(), sites_program: None, rt_part_mask: 0, cull: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock, unpromoted: OnceLock::new(), unpromoted_quad: OnceLock::new(), program_id: OnceLock::new() }
     }
     fn rebalance(t: &Translated) {
         if let Some(bytes) = t.dxil.lock().unwrap().take() {

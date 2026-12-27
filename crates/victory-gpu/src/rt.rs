@@ -923,15 +923,18 @@ static P: [[AtomicU64; 4]; victory_shader::emit::sites::PROGRAMS] =
 #[cfg(feature = "diagnostics")]
 static DECLARED: Mutex<Vec<(String, [u64; 3])>> = Mutex::new(Vec::new());
 
-/// Counts `what` for the program with this hash (as logs name it): in [`P`] if it is in the
-/// table, else (diagnostics builds) in [`DECLARED`]: a structure slot outside the table is
-/// one a replacement declares.
-fn count(hash: &str, what: usize) {
-    if let Some(k) = u64::from_str_radix(hash, 16).ok().and_then(victory_shader::emit::sites::program) {
+/// Counts `what` for the program with precomputed `sites::program` index
+/// `program` (or `hash` for diagnostics-only declared replacements), avoiding
+/// per-bind hex parsing on the hot RT draw/dispatch path.
+#[inline]
+fn count_program(program: Option<usize>, hash: &str, what: usize) {
+    if let Some(k) = program {
         P[k][what].fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         return;
     }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = hash;
     #[cfg(feature = "diagnostics")]
     if what < 3 {
         let mut d = DECLARED.lock().unwrap_or_else(|e| e.into_inner());
@@ -2840,16 +2843,22 @@ pub(crate) fn released(at: usize, len: usize) {
 /// Beside it, from the same look-up, the address of that top level's instance array
 /// ([`SLOT_INSTANCES`]): for the empty top level, or one with no instances, the pool's start
 /// (a top level with no instances has no hit, so it is not read).
-pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u32) -> Option<(u64, u64)> {
+pub(crate) fn structure(
+    list: &HostList,
+    title: Option<u64>,
+    hash: &str,
+    program: Option<usize>,
+    view: u32,
+) -> Option<(u64, u64)> {
     #[cfg(feature = "diagnostics")]
-    if let (Some(t), Some(k)) = (title, u64::from_str_radix(hash, 16).ok().and_then(victory_shader::emit::sites::program)) {
+    if let (Some(t), Some(k)) = (title, program) {
         with(&BOUND_TOPS, |m| m.insert((k, view), t));
     }
     #[cfg(not(feature = "diagnostics"))]
     let _ = view;
     let ready = made();
     let Some(ready) = ready else {
-        count(hash, P_DROPPED);
+        count_program(program, hash, P_DROPPED);
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             tracing::warn!(
@@ -2868,7 +2877,7 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
             for g in held {
                 keep_generation(list, g);
             }
-            count(hash, P_BOUND_HOST);
+            count_program(program, hash, P_BOUND_HOST);
             return Some(binding);
         }
     }
@@ -2884,12 +2893,12 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     if drop_unbuilt()
         && let Some(t) = title.filter(|&t| t != 0 && in_structure_memory(t))
     {
-        count(hash, P_DROPPED);
+        count_program(program, hash, P_DROPPED);
         dropped_unbuilt(hash, t, "a top level in the title's structure memory not built yet");
         return None;
     }
     list.keep(&ready.empty);
-    count(hash, P_BOUND_EMPTY);
+    count_program(program, hash, P_BOUND_EMPTY);
     Some((ready.empty_gpu, pool))
 }
 
@@ -3757,9 +3766,9 @@ fn slot_owners(
 /// made, and the list keeps what every slot shows and the structure at its title address now
 /// (an in-place rebuild changes what a top level holds). False before [`Ready`] is made: the
 /// dispatch is dropped (counted for `hash`).
-pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
+pub(crate) fn heap_structures(list: &HostList, hash: &str, program: Option<usize>) -> bool {
     if made().is_none() {
-        count(hash, P_DROPPED);
+        count_program(program, hash, P_DROPPED);
         return false;
     }
     list.note_rt_read();
@@ -3850,8 +3859,8 @@ pub(crate) fn counters() -> Option<u64> {
 }
 
 /// A listed program bound with its walks (its translation without queries).
-pub(crate) fn walks_bound(hash: &str) {
-    count(hash, P_WALKS_BOUND);
+pub(crate) fn walks_bound(hash: &str, program: Option<usize>) {
+    count_program(program, hash, P_WALKS_BOUND);
     static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if !said.iter().any(|h| h == hash) {

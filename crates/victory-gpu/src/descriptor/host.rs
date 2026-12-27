@@ -1847,18 +1847,18 @@ impl DynamicSlots {
         given
     }
 
-    /// Takes resources from slots that are still allocated. The caller holds
-    /// the allocator lock until it also clears the range.
-    fn take_kept<T>(
+    /// Takes resources from slots that are still allocated, appending them to
+    /// `old`. The caller holds the allocator lock until it also clears the range.
+    fn take_kept_into<T>(
         &self,
         start: usize,
         end: usize,
         base: usize,
         kept_bits: &[std::sync::atomic::AtomicU64],
         kept: &[Mutex<Option<T>>],
-    ) -> Vec<T> {
+        old: &mut Vec<T>,
+    ) {
         use std::sync::atomic::Ordering::{Acquire, AcqRel};
-        let mut old = Vec::new();
         let mut pos = start;
         while pos < end {
             let w = pos / 64;
@@ -1879,6 +1879,19 @@ impl DynamicSlots {
             }
             pos = w * 64 + hi;
         }
+    }
+
+    #[cfg(test)]
+    fn take_kept<T>(
+        &self,
+        start: usize,
+        end: usize,
+        base: usize,
+        kept_bits: &[std::sync::atomic::AtomicU64],
+        kept: &[Mutex<Option<T>>],
+    ) -> Vec<T> {
+        let mut old = Vec::new();
+        self.take_kept_into(start, end, base, kept_bits, kept, &mut old);
         old
     }
 }
@@ -2418,20 +2431,41 @@ impl HostHeap {
     ///
     /// [`dynamic`]: HostHeap::dynamic
     pub(crate) fn release(&self, first: u32, n: u32) {
-        let Some(at) = first.checked_sub(self.dynamic_base) else {
-            return;
-        };
-        let start = at as usize;
-        let end = at.saturating_add(n).min(self.dynamic) as usize;
-        if start >= end {
+        self.release_batch(&[(first, n)]);
+    }
+
+    /// Gives back a batch of `(first, n)` dynamic slot runs under a single
+    /// allocator lock acquisition, retiring any kept host resources after the
+    /// lock drops.
+    pub(crate) fn release_batch(&self, runs: &[(u32, u32)]) {
+        if runs.is_empty() {
             return;
         }
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        // Keep extraction and recycling under the same allocator lock so
-        // the next owner can install its resource as soon as it takes the slot.
-        let old = guard.take_kept(start, end, self.dynamic_base as usize, &self.kept_dynamic, &self.kept);
-        guard.clear_range_count(start, end);
-        drop(guard);
+        let mut old = Vec::new();
+        {
+            let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            for &(first, n) in runs {
+                let Some(at) = first.checked_sub(self.dynamic_base) else {
+                    continue;
+                };
+                let start = at as usize;
+                let end = at.saturating_add(n).min(self.dynamic) as usize;
+                if start >= end {
+                    continue;
+                }
+                // Keep extraction and recycling under the same allocator lock so
+                // the next owner can install its resource as soon as it takes the slot.
+                guard.take_kept_into(
+                    start,
+                    end,
+                    self.dynamic_base as usize,
+                    &self.kept_dynamic,
+                    &self.kept,
+                    &mut old,
+                );
+                guard.clear_range_count(start, end);
+            }
+        }
         for resource in old {
             crate::host::retire(resource);
         }
@@ -6769,6 +6803,30 @@ mod tests {
         assert_eq!(s.take(10), Some(60));
         assert_eq!(s.next, 70);
         assert_eq!(s.take(1), None);
+    }
+
+    #[test]
+    fn dynamic_slots_batch_take_kept_into_reclaims_every_disjoint_run() {
+        use std::sync::atomic::AtomicU64;
+        let mut s = DynamicSlots::new(128, 0);
+        assert_eq!(s.take(128), Some(0));
+        let kept_bits = [AtomicU64::new((1u64 << 5) | (1u64 << 63)), AtomicU64::new((1u64 << 0) | (1u64 << 20))];
+        let kept: Vec<Mutex<Option<u32>>> = (0..128)
+            .map(|i| Mutex::new(matches!(i, 5 | 63 | 64 | 84).then_some(i as u32)))
+            .collect();
+        let mut reclaimed = Vec::new();
+        for (start, end) in [(0, 10), (60, 68), (80, 90)] {
+            s.take_kept_into(start, end, 0, &kept_bits, &kept, &mut reclaimed);
+            s.clear_range_count(start, end);
+        }
+        assert_eq!(reclaimed, [5, 63, 64, 84]);
+        assert_eq!(s.free, 28);
+        assert_eq!(kept_bits[0].load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(kept_bits[1].load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(s.take(10), Some(0));
+        assert_eq!(s.take(10), Some(80));
+        assert_eq!(s.take(8), Some(60));
+        assert_eq!(s.free, 0);
     }
 
     #[test]

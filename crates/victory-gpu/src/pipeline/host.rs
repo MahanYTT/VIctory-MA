@@ -648,6 +648,11 @@ pub(crate) struct Stage {
     pub(crate) lean: bool,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Arc<Plan>,
+    /// Precomputed promoted-binding summary fields populated once in
+    /// [`HostPipeline::new`] so `State::bind` skips recomputing them per stage.
+    pub(crate) has_promoted_views: bool,
+    pub(crate) promoted_read_only: bool,
+    pub(crate) promoted_total_args: u16,
 }
 
 /// A stage's bundle of promoted table SRVs or UAVs: one root descriptor table
@@ -1544,6 +1549,10 @@ pub(crate) struct HostPipeline {
     pub(crate) rtas_params: u64,
     /// Bitmask of `BIND_*` flags aggregated across `built.stages`.
     pub(crate) bind_flags: u8,
+    /// Precomputed compute-dispatch write summaries for `State::dispatch`.
+    pub(crate) dispatch_writes_any: bool,
+    pub(crate) dispatch_pure_reads_twin: bool,
+    pub(crate) dispatch_pure_reads_strict: bool,
 }
 
 impl std::ops::Deref for HostPipeline {
@@ -1720,9 +1729,10 @@ impl HostPipeline {
             });
         }
         let lean = if guarded { LeanStages::All } else { LeanStages::None };
-        let built = BuiltPipeline::build(shaders, g, quad, false, lean)?;
+        let mut built = BuiltPipeline::build(shaders, g, quad, false, lean)?;
         // Derive bind-only metadata after all root-budget and fallback retries.
-        for stage in &built.stages {
+        let mut bind_flags = 0u8;
+        for stage in &mut built.stages {
             stage.plan.promoted_slots.get_or_init(|| {
                 promoted_slots(
                     &stage.promoted_srvs,
@@ -1731,26 +1741,38 @@ impl HostPipeline {
                     &stage.promoted_cbvs,
                 )
             });
-        }
-        let mut bind_flags = 0u8;
-        for stage in &built.stages {
+            stage.has_promoted_views = !stage.promoted_table_srvs.is_empty()
+                || stage.promoted_bundle.is_some()
+                || !stage.promoted_table_uavs.is_empty()
+                || stage.promoted_uav_bundle.is_some();
+            stage.promoted_read_only =
+                stage.promoted_table_uavs.is_empty() && stage.promoted_uav_bundle.is_none();
+            stage.promoted_total_args = (stage.promoted_srvs.len()
+                + stage.promoted_table_srvs.len()
+                + usize::from(stage.promoted_bundle.is_some())
+                + stage.promoted_cbvs.len()) as u16;
             if stage.plan.lists {
                 bind_flags |= BIND_LISTS;
             }
             if !stage.promoted_srvs.is_empty() {
                 bind_flags |= BIND_PROMOTED_SRVS;
             }
-            if !stage.promoted_table_srvs.is_empty()
-                || stage.promoted_bundle.is_some()
-                || !stage.promoted_table_uavs.is_empty()
-                || stage.promoted_uav_bundle.is_some()
-            {
+            if stage.has_promoted_views {
                 bind_flags |= BIND_PROMOTED_VIEWS;
             }
             if !stage.promoted_cbvs.is_empty() {
                 bind_flags |= BIND_PROMOTED_CBVS;
             }
         }
+        let (dispatch_writes_any, dispatch_pure_reads_twin, dispatch_pure_reads_strict) =
+            built.stages.first().map_or((false, false, false), |stage| {
+                let t = stage.translated();
+                (
+                    t.stores || t.stores_images || t.replaced,
+                    !(t.replaced || t.stores_images),
+                    !(t.replaced || t.stores || t.stores_images),
+                )
+            });
         let (static_data_params, rtas_params) = derive_static_param_masks(&built.stages);
         let indirect = crate::indirect::PipelineFlags::new(&built.stages);
         Some(HostPipeline {
@@ -1760,6 +1782,9 @@ impl HostPipeline {
             static_data_params,
             rtas_params,
             bind_flags,
+            dispatch_writes_any,
+            dispatch_pure_reads_twin,
+            dispatch_pure_reads_strict,
         })
     }
 }
@@ -1949,7 +1974,7 @@ impl HostPipeline {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 walks_listed: !t.root_srvs.iter().any(|&s| victory_shader::emit::sites::is_rtas_slot(s))
-                    && u64::from_str_radix(&shader.hash, 16).is_ok_and(victory_shader::emit::sites::listed),
+                    && shader.sites_program.is_some(),
                 heap_structures: !stage_fallback
                     && !stage_lean
                     && crate::shader_replace::heap_structures(&shader.hash),
@@ -1957,6 +1982,9 @@ impl HostPipeline {
                 fallback: stage_fallback,
                 lean: stage_lean,
                 plan: translated.plan(),
+                has_promoted_views: false,
+                promoted_read_only: true,
+                promoted_total_args: 0,
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {
@@ -3243,6 +3271,8 @@ mod tests {
         Arc::new(Shader {
             stage,
             hash: hash.to_owned(),
+            sites_program: None,
+            rt_part_mask: 0,
             cull: false,
             container: Vec::new(),
             builder_spilled: OnceLock::new(),
@@ -3250,6 +3280,9 @@ mod tests {
             translated: OnceLock::new(),
             unreplaced: OnceLock::new(),
             quad: OnceLock::new(),
+            unpromoted: OnceLock::new(),
+            unpromoted_quad: OnceLock::new(),
+            program_id: OnceLock::new(),
         })
     }
 
@@ -3314,6 +3347,9 @@ mod tests {
             fallback: false,
             lean: false,
             plan,
+            has_promoted_views: true,
+            promoted_read_only: false,
+            promoted_total_args: 4,
         }
     }
 

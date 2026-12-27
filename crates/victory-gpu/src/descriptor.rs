@@ -464,6 +464,7 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
 
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
     let heaps = SHADER_HEAPS.read();
     if heaps.iter().any(|&(_, _, h)| h == heap)
@@ -471,6 +472,54 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
     {
         host.release(first, n);
+    }
+}
+
+/// Gives back a list's accumulated `(heap, first, n)` dynamic slot runs under
+/// one `SHADER_HEAPS` read lock and one `HostHeap` allocator lock per distinct
+/// live heap, sorting and coalescing adjacent runs first and clearing `entries`.
+pub(crate) fn release_dynamic_batch(entries: &mut Vec<(usize, u32, u32)>) {
+    if entries.is_empty() {
+        return;
+    }
+    if entries.len() == 1 {
+        let (heap, first, n) = entries.pop().unwrap();
+        release_dynamic(heap, first, n);
+        return;
+    }
+    entries.sort_unstable_by_key(|&(heap, first, _)| (heap, first));
+    let heaps = SHADER_HEAPS.read();
+    let mut runs: smallvec::SmallVec<[(u32, u32); 32]> = smallvec::SmallVec::new();
+    let flush_heap = |heap: usize, runs: &mut smallvec::SmallVec<[(u32, u32); 32]>| {
+        if !runs.is_empty()
+            && heaps.iter().any(|&(_, _, h)| h == heap)
+            // SAFETY: registered heaps are live while `SHADER_HEAPS` read lock is held.
+            && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        {
+            host.release_batch(runs);
+        }
+        runs.clear();
+    };
+    let mut it = entries.drain(..);
+    if let Some((mut cur_heap, mut cur_first, mut cur_n)) = it.next() {
+        for (heap, first, n) in it {
+            if heap == cur_heap {
+                if cur_first.checked_add(cur_n) == Some(first)
+                    && let Some(sum) = cur_n.checked_add(n)
+                {
+                    cur_n = sum;
+                } else {
+                    runs.push((cur_first, cur_n));
+                    (cur_first, cur_n) = (first, n);
+                }
+            } else {
+                runs.push((cur_first, cur_n));
+                flush_heap(cur_heap, &mut runs);
+                (cur_heap, cur_first, cur_n) = (heap, first, n);
+            }
+        }
+        runs.push((cur_first, cur_n));
+        flush_heap(cur_heap, &mut runs);
     }
 }
 
@@ -2062,6 +2111,17 @@ pub(crate) fn read_records_handles(handles: &[u64], out: &mut [[u64; 4]]) {
     read_records_batch(handles, out, |&handle| handle, read_words::<8>);
 }
 
+/// Like [`read_records_handles`], writing directly into uninitialized stack
+/// storage so small promoted batches avoid zero-initializing unused slots.
+#[inline]
+pub(crate) fn read_records_handles_uninit<'a>(
+    handles: &[u64],
+    out: &'a mut [std::mem::MaybeUninit<[u64; 4]>],
+) -> &'a mut [[u64; 4]] {
+    assert_eq!(handles.len(), out.len());
+    read_records_batch_uninit(handles, out, |&handle| handle, read_words::<8>)
+}
+
 /// Share one acquire fence across up to 32 independent snapshots. As in
 /// `read_striped`, each record is coherent, not necessarily from one instant
 /// across the table. Keep the load injectable for atomic writer-race tests.
@@ -2070,40 +2130,64 @@ fn read_records_batch<T>(
     entries: &[T],
     out: &mut [[u64; 4]],
     handle_of: impl Fn(&T) -> u64,
-    mut read: impl FnMut(u64) -> [u32; 8],
+    read: impl FnMut(u64) -> [u32; 8],
 ) {
-    use std::sync::atomic::Ordering;
+    debug_assert_eq!(entries.len(), out.len());
+    // SAFETY: `[u64; 4]` and `MaybeUninit<[u64; 4]>` have identical layout,
+    // and `read_records_batch_uninit` initializes every element before return.
+    let uninit = unsafe {
+        std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<std::mem::MaybeUninit<[u64; 4]>>(), out.len())
+    };
+    let _ = read_records_batch_uninit(entries, uninit, handle_of, read);
+}
+
+#[inline]
+fn read_records_batch_uninit<'a, T>(
+    entries: &[T],
+    out: &'a mut [std::mem::MaybeUninit<[u64; 4]>],
+    handle_of: impl Fn(&T) -> u64,
+    mut read: impl FnMut(u64) -> [u32; 8],
+) -> &'a mut [[u64; 4]] {
+    use std::mem::MaybeUninit;
+    use std::sync::atomic::{AtomicU64, Ordering};
     const CHUNK: usize = 32;
     debug_assert_eq!(entries.len(), out.len());
-    let mut pending = [(0, &STRIPE[0].0, 0); CHUNK];
+    let mut pending = [MaybeUninit::<(u64, &'static AtomicU64, u64)>::uninit(); CHUNK];
     for (entries, out) in entries.chunks(CHUNK).zip(out.chunks_mut(CHUNK)) {
-        let batch = &mut pending[..entries.len()];
-        for (slot, entry) in batch.iter_mut().zip(entries) {
+        let len = entries.len();
+        for (slot, entry) in pending[..len].iter_mut().zip(entries) {
             let handle = handle_of(entry);
             let counter = stripe(handle);
-            *slot = (handle, counter, counter.load(Ordering::Acquire));
+            slot.write((handle, counter, counter.load(Ordering::Acquire)));
         }
+        // SAFETY: `pending[..len]` was initialized immediately above.
+        let batch = unsafe {
+            std::slice::from_raw_parts(pending.as_ptr().cast::<(u64, &'static AtomicU64, u64)>(), len)
+        };
         for (&(handle, _, before), words) in batch.iter().zip(out.iter_mut()) {
             if handle == 0 || handle > u64::MAX - 31 {
-                *words = [0; 4];
+                words.write([0; 4]);
             } else if before & STRIPE_WRITERS == 0 {
                 // SAFETY: eight u32s and four u64s have identical size and validity.
-                *words = unsafe { std::mem::transmute(read(handle)) };
+                words.write(unsafe { std::mem::transmute::<[u32; 8], [u64; 4]>(read(handle)) });
             }
         }
         // Pair with writing()'s release fence before validating every counter.
         std::sync::atomic::fence(Ordering::Acquire);
-        for (&(handle, counter, before), words) in batch.iter().zip(out) {
+        for (&(handle, counter, before), words) in batch.iter().zip(out.iter_mut()) {
             if (before & STRIPE_WRITERS != 0 || counter.load(Ordering::Relaxed) != before)
                 && handle != 0
                 && handle <= u64::MAX - 31
             {
                 // Reuse the single-record reader's spin, yield and park policy.
                 // SAFETY: same array conversion as above.
-                *words = unsafe { std::mem::transmute(read_striped(handle, || read(handle))) };
+                words.write(unsafe { std::mem::transmute::<[u32; 8], [u64; 4]>(read_striped(handle, || read(handle))) });
             }
         }
     }
+    // SAFETY: every element of `out` was initialized (zeroed when invalid,
+    // read when uncontended, or read via `read_striped` when contended/retried).
+    unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<[u64; 4]>(), out.len()) }
 }
 
 /// Decodes a valid view slot record from 4 pre-read `u64` words.

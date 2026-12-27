@@ -5127,6 +5127,8 @@ mod tests {
         Arc::new(Shader {
             stage,
             hash: hash.to_owned(),
+            sites_program: None,
+            rt_part_mask: 0,
             cull: false,
             container: Vec::new(),
             builder_spilled: OnceLock::new(),
@@ -5134,6 +5136,9 @@ mod tests {
             translated: OnceLock::new(),
             unreplaced: OnceLock::new(),
             quad: OnceLock::new(),
+            unpromoted: OnceLock::new(),
+            unpromoted_quad: OnceLock::new(),
+            program_id: OnceLock::new(),
         })
     }
 

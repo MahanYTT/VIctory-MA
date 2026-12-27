@@ -199,7 +199,7 @@ pub(crate) fn set_rt_parts_off(mask: u32) {
 /// Classifies known RT replacement shader hashes into reflections, GI, or shadows.
 /// Deliberately excludes `02737aba304c298a` (`ComputeClosestDepth`) and `caf96a3229145fa6`
 /// (`CollisionRaytraced`) so gameplay physics and camera depth probes are never suppressed.
-fn classify_rt_part(hash: &str) -> u32 {
+pub(crate) fn classify_rt_part(hash: &str) -> u32 {
     match hash {
         // Reflections (V-buffer primary/alpha/binning/deferred gather/PPR)
         "08e50a381bf0a55d"
@@ -2848,9 +2848,7 @@ static UPLOAD_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 impl Drop for State {
     fn drop(&mut self) {
-        for &(heap, first, n) in &self.dynamic {
-            crate::descriptor::release_dynamic(heap, first, n);
-        }
+        crate::descriptor::release_dynamic_batch(&mut self.dynamic);
     }
 }
 
@@ -2877,26 +2875,7 @@ impl State {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("descriptor tables: a list ran again after they were given back"));
         }
-        if !self.dynamic.is_empty() {
-            if self.dynamic.len() > 1 {
-                self.dynamic.sort_unstable_by_key(|&(heap, first, _)| (heap, first));
-            }
-            let mut it = self.dynamic.drain(..);
-            if let Some((mut cur_heap, mut cur_first, mut cur_n)) = it.next() {
-                for (heap, first, n) in it {
-                    if heap == cur_heap
-                        && cur_first.checked_add(cur_n) == Some(first)
-                        && let Some(sum) = cur_n.checked_add(n)
-                    {
-                        cur_n = sum;
-                    } else {
-                        crate::descriptor::release_dynamic(cur_heap, cur_first, cur_n);
-                        (cur_heap, cur_first, cur_n) = (heap, first, n);
-                    }
-                }
-                crate::descriptor::release_dynamic(cur_heap, cur_first, cur_n);
-            }
-        }
+        crate::descriptor::release_dynamic_batch(&mut self.dynamic);
         self.held.clear();
         self.root_uav_slots.clear();
         // The lists name the slots given back: built again at their next
@@ -3152,8 +3131,9 @@ impl SlotTable {
     fn forget(&mut self) {
         self.table = 0;
         self.described = Described::None;
-        self.used = false;
-        self.built.reuse();
+        if std::mem::take(&mut self.used) {
+            self.built.reuse();
+        }
     }
 }
 
@@ -6001,9 +5981,7 @@ impl State {
             heap_use_notes,
             box_vb_cache,
         } = self;
-        for &(heap, first, n) in dynamic.iter() {
-            crate::descriptor::release_dynamic(heap, first, n);
-        }
+        crate::descriptor::release_dynamic_batch(dynamic);
         *pipeline = 0;
         *heaps = [0; 2];
         graphics.reuse();
@@ -7484,11 +7462,13 @@ impl State {
                 crate::bvh::walker_bound(&stage.shader.hash);
             }
             if stage.walks_listed {
-                crate::rt::walks_bound(&stage.shader.hash);
+                crate::rt::walks_bound(&stage.shader.hash, stage.shader.sites_program);
             }
             // Structures it picks from the view heap: kept for the list, or the dispatch is
             // dropped before the host side is ready.
-            if stage.heap_structures && !crate::rt::heap_structures(list, &stage.shader.hash) {
+            if stage.heap_structures
+                && !crate::rt::heap_structures(list, &stage.shader.hash, stage.shader.sites_program)
+            {
                 return false;
             }
             // A program that reads title memory by address and traces no host structure walks
@@ -7544,18 +7524,17 @@ impl State {
             } else {
                 None
             };
-            self.sent.sync_epochs(compute, epochs(), p.static_data_params, p.rtas_params);
-            let has_promoted_views = !stage.promoted_table_srvs.is_empty()
-                || stage.promoted_bundle.is_some()
-                || !stage.promoted_table_uavs.is_empty()
-                || stage.promoted_uav_bundle.is_some();
-            let promoted_read_only = stage.promoted_table_uavs.is_empty() && stage.promoted_uav_bundle.is_none();
-            let promoted_total_args = stage.promoted_srvs.len()
-                + stage.promoted_table_srvs.len()
-                + usize::from(stage.promoted_bundle.is_some())
-                + stage.promoted_cbvs.len();
+            let fresh_stage0 = stage_idx == 0 && !plan.lists && !plan.memory;
+            self.sent.sync_epochs(
+                compute,
+                if fresh_stage0 { sent_epochs } else { epochs() },
+                p.static_data_params,
+                p.rtas_params,
+            );
+            let has_promoted_views = stage.has_promoted_views;
+            let promoted_total_args = usize::from(stage.promoted_total_args);
             let stage_cache_eligible = promoted_cache_on
-                && promoted_read_only
+                && stage.promoted_read_only
                 && promoted_total_args > 0
                 && promoted_total_args <= PROMOTED_STAGE_MAX_ARGS
                 && (!has_promoted_views || list_ctx.is_some());
@@ -7566,7 +7545,6 @@ impl State {
             if stage_cache_eligible
                 && let Some((refresh_key, indirect_epoch, stage_seq, hoisted_stage_epochs)) = hoisted_epochs
             {
-                let fresh_stage0 = stage_idx == 0 && !plan.lists && !plan.memory;
                 let texture_writes = if fresh_stage0 {
                     sent_epochs.2
                 } else {
@@ -7647,7 +7625,42 @@ impl State {
                             self.prepare_table_srv_cache(refresh_key, stage_seq, moved);
                         }
                     }
-                    for &(shift_idx, table_slot, entry, encoded_shape, param) in &stage.promoted_table_srvs {
+                    let mut srv_pre_buf = [std::mem::MaybeUninit::<[u64; 4]>::uninit(); BUNDLE_RECORDS];
+                    let mut srv_pre_map = [u8::MAX; BUNDLE_RECORDS];
+                    let srv_pre_len = if stage.promoted_table_srvs.len() >= 2
+                        && stage.promoted_table_srvs.len() <= BUNDLE_RECORDS
+                    {
+                        let roots = self.roots_ref(compute);
+                        let mut handles = [0u64; BUNDLE_RECORDS];
+                        let mut count = 0usize;
+                        for (i, &(_, table_slot, entry, _, _)) in stage.promoted_table_srvs.iter().enumerate() {
+                            if let Some(&Root::Table(table)) = roots.get(usize::from(table_slot))
+                                && heap.index(table).is_some()
+                                && entry < view_records_in(heap, table)
+                            {
+                                handles[count] = table + u64::from(entry) * 32;
+                                srv_pre_map[i] = count as u8;
+                                count += 1;
+                            }
+                        }
+                        if count >= 2 {
+                            crate::descriptor::read_records_handles_uninit(&handles[..count], &mut srv_pre_buf[..count]);
+                            count
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
+                    for (i, &(shift_idx, table_slot, entry, encoded_shape, param)) in
+                        stage.promoted_table_srvs.iter().enumerate()
+                    {
+                        let pre_read = if srv_pre_len > 0 && srv_pre_map[i] != u8::MAX {
+                            // SAFETY: `srv_pre_buf[..srv_pre_len]` was initialized by `read_records_handles_uninit`.
+                            Some(unsafe { srv_pre_buf[usize::from(srv_pre_map[i])].assume_init() })
+                        } else {
+                            None
+                        };
                         let mut steady = true;
                         let Some((handle, bias)) = self
                             .promoted_table_view_slot(
@@ -7662,7 +7675,7 @@ impl State {
                                 encoded_shape,
                                 ResourceType::Srv,
                                 false,
-                                None,
+                                pre_read,
                                 &mut steady,
                             )
                             .map(|(slot, bias)| (host.gpu_handle(slot), bias))
@@ -7819,7 +7832,7 @@ impl State {
                             self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
                         continue;
                     }
-                    let listed = if u.root == RootType::Table {
+                    let listed = if !made.is_empty() && u.root == RootType::Table {
                         made.iter().find(|m| m.0 == u.slot)
                     } else {
                         None
@@ -7855,14 +7868,20 @@ impl State {
                         // this shader's RT subsystem, pass `title = None` so `crate::rt::structure`
                         // binds the process-lifetime empty TLAS cleanly.
                         let k = u32::from(slot - victory_shader::emit::sites::SLOT_RTAS);
-                        let part_off = (rt_parts_off_mask() & classify_rt_part(&stage.shader.hash)) != 0;
+                        let part_off = (rt_parts_off_mask() & stage.shader.rt_part_mask) != 0;
                         let title = if part_off {
                             None
                         } else {
                             plan.structure_user[k as usize]
                                 .and_then(|(slot, dword)| self.structure_view_address(compute, slot, dword))
                         };
-                        let Some((gpu, array)) = crate::rt::structure(list, title, &stage.shader.hash, k) else {
+                        let Some((gpu, array)) = crate::rt::structure(
+                            list,
+                            title,
+                            &stage.shader.hash,
+                            stage.shader.sites_program,
+                            k,
+                        ) else {
                             return false;
                         };
                         // (its instance array, from the same look-up, for `u<SLOT_INSTANCES + k>`)
@@ -8730,23 +8749,13 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
         list.note_gpu_commands(|| {
-            p.stages.first().is_some_and(|stage| {
-                let shader = stage.translated();
-                if crate::host::twin_versioning() {
-                    // Non-replaced compute shaders that write only buffers (`!stores_images`)
-                    // cannot alter any depth texture or colour twin (`RWTexture2D`).
-                    !(shader.replaced || shader.stores_images)
-                } else {
-                    !(shader.replaced || shader.stores || shader.stores_images)
-                }
-            })
+            if crate::host::twin_versioning() {
+                p.dispatch_pure_reads_twin
+            } else {
+                p.dispatch_pure_reads_strict
+            }
         });
-        let writes_any = lc_step.is_some()
-            || p.stages.first().is_some_and(|stage| {
-                let t = stage.translated();
-                t.stores || t.stores_images || t.replaced
-            });
-        if writes_any {
+        if lc_step.is_some() || p.dispatch_writes_any {
             list.bump_indirect_epoch();
         }
         match p.group_base {
@@ -11014,6 +11023,16 @@ impl State {
             },
             None => return Ok(crate::shadow::zeros().unwrap_or(0)),
         };
+        self.promoted_cbv_resolved(list, address, size, steady_out)
+    }
+
+    fn promoted_cbv_resolved(
+        &mut self,
+        list: &HostList,
+        address: u64,
+        size: u32,
+        steady_out: &mut bool,
+    ) -> Result<u64, UploadUnavailable> {
         if address == 0 || size == 0 {
             return Ok(crate::shadow::zeros().unwrap_or(0));
         }
@@ -11191,7 +11210,7 @@ impl State {
                 if u64::from(size) >= need {
                     self.prepare_cbv_cache(list.refresh_key(), list.indirect_epoch(), crate::descriptor::stage::seq());
                     inc_promoted_srv(7);
-                    return Ok((self.promoted_cbv_gpu_tracked(list, compute, table_slot, entry, steady_out)?, 0));
+                    return Ok((self.promoted_cbv_resolved(list, address, size, steady_out)?, 0));
                 }
                 if let Some(shadow) = self.promoted_constant_shadow(list, address, u64::from(size))? {
                     let gpu = list.card_srv_padded(shadow, address, u64::from(size), need).ok_or(UploadUnavailable)?;
@@ -11504,13 +11523,13 @@ impl State {
 
     /// Only a single valid view table can use the batched read. Always
     /// resample the bytes, even on a ring refill at the very same address.
-    fn read_bundle_records(
+    fn read_bundle_records<'a>(
         &self,
         compute: bool,
         heap: &crate::descriptor::Heap,
         bundle: &crate::pipeline::host::BundlePlan,
-        records: &mut [[u64; 4]; BUNDLE_RECORDS],
-    ) -> Option<()> {
+        records: &'a mut [std::mem::MaybeUninit<[u64; 4]>; BUNDLE_RECORDS],
+    ) -> Option<&'a [[u64; 4]]> {
         let n = bundle.entries.len();
         if n > BUNDLE_RECORDS || usize::from(bundle.count) > BUNDLE_RECORDS {
             return None;
@@ -11520,14 +11539,13 @@ impl State {
         heap.index(table)?;
         let in_heap = view_records_in(heap, table);
         let mut handles = [0; BUNDLE_RECORDS];
-        for (handle, &(_, _, slot, entry, _)) in handles.iter_mut().zip(&bundle.entries) {
+        for (handle, &(_, _, slot, entry, _)) in handles[..n].iter_mut().zip(&bundle.entries) {
             if root != slot || entry >= in_heap {
                 return None;
             }
             *handle = table + u64::from(entry) * 32;
         }
-        crate::descriptor::read_records_handles(&handles[..n], &mut records[..n]);
-        Some(())
+        Some(crate::descriptor::read_records_handles_uninit(&handles[..n], &mut records[..n]))
     }
 
     /// Resolve each view (including readability and ownership) unless an
@@ -11546,11 +11564,13 @@ impl State {
         shifts_out: &mut u32,
         steady_out: &mut bool,
     ) -> Option<u32> {
-        let mut records = [[0; 4]; BUNDLE_RECORDS];
+        let mut records_uninit = [std::mem::MaybeUninit::<[u64; 4]>::uninit(); BUNDLE_RECORDS];
         // Decouple batch descriptor reads from `bundle_records` caching so UAV
         // bundles and non-staged heaps also read all descriptor records in one batch.
-        let batch = self.read_bundle_records(compute, heap, bundle, &mut records).is_some();
-        let records = if batch { &records[..bundle.entries.len()] } else { &[][..] };
+        let records = self
+            .read_bundle_records(compute, heap, bundle, &mut records_uninit)
+            .unwrap_or(&[]);
+        let batch = !records.is_empty();
         let mut pending = None;
         if batch
             && kind == ResourceType::Srv
@@ -18243,12 +18263,12 @@ mod promoted_stage_cache_tests {
         let mut plan = crate::pipeline::host::BundlePlan {
             param: 3, count: 2, entries: vec![(0, 0, 0, 2, 11), (1, 0xFF, 0, 1, 2)],
         };
-        let mut records = [[0; 4]; BUNDLE_RECORDS];
+        let mut records = [std::mem::MaybeUninit::<[u64; 4]>::uninit(); BUNDLE_RECORDS];
         for value in [7, 8, 7] {
             data[2] = [value; 4];
             state.set_table_noted(false, 0, heap.start, Some(1));
-            assert!(state.read_bundle_records(false, &heap, &plan, &mut records).is_some());
-            assert_eq!(records[..2], [data[2], data[1]]);
+            let got = state.read_bundle_records(false, &heap, &plan, &mut records).unwrap();
+            assert_eq!(got, &[data[2], data[1]]);
         }
         plan.entries[1].2 = 1;
         assert!(state.read_bundle_records(false, &heap, &plan, &mut records).is_none());
