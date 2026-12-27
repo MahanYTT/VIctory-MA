@@ -2466,9 +2466,7 @@ impl HostHeap {
                 guard.clear_range_count(start, end);
             }
         }
-        for resource in old {
-            crate::host::retire(resource);
-        }
+        crate::host::retire_resources(old);
     }
 
     /// Why slot `index` reads nothing although made from a placed texture
@@ -5834,6 +5832,186 @@ fn null_for_shaped(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> u8 {
     write_null(view, at, |r| crate::resource::buffer_bytes(*r as crate::object::This).is_some())
 }
 
+/// Classifies `view` into its `(template_slot, encoded_shape, uav_dim)` in
+/// [`NullTemplates`], matching [`write_null`] without issuing any D3D12 call.
+fn classify_null_template(
+    view: &View,
+    is_buffer: impl Fn(&usize) -> bool,
+    like_shapes: &[u8; 9],
+) -> (usize, u8, Option<D3D12_UAV_DIMENSION>) {
+    let (buffer, dimension) = match view {
+        View::Unordered(r, _, desc) => (
+            desc.is_some_and(|d| d[1] == 1) || is_buffer(r),
+            desc.map(|d| d[1]),
+        ),
+        View::Placed(true, resource, desc) => (resource[0] == 1, Some(desc[1])),
+        View::Shader(r, desc) if desc.is_some_and(|d| d[1] == 1) || is_buffer(r) => {
+            return (NULL_TPL_BUF_SRV, 11, None);
+        }
+        View::Placed(false, resource, _) if resource[0] == 1 => {
+            return (NULL_TPL_BUF_SRV, 11, None);
+        }
+        View::Shader(_, Some(desc)) => {
+            return classify_null_like(desc[1], like_shapes);
+        }
+        View::Placed(false, _, desc) => {
+            return classify_null_like(desc[1], like_shapes);
+        }
+        View::Constant(..) => return (NULL_TPL_CBV, 0, None),
+        _ => return (NULL_TPL_LIKE_BASE + (4 - 2), 2, None),
+    };
+    let (uav_dim, tpl_slot) = if buffer {
+        (D3D12_UAV_DIMENSION_BUFFER, NULL_TPL_UAV_BUF)
+    } else {
+        match dimension.map(|d| D3D12_UAV_DIMENSION(d as i32)) {
+            Some(D3D12_UAV_DIMENSION_TEXTURE1D) => (D3D12_UAV_DIMENSION_TEXTURE1D, NULL_TPL_UAV_TEX1D),
+            Some(D3D12_UAV_DIMENSION_TEXTURE1DARRAY) => {
+                (D3D12_UAV_DIMENSION_TEXTURE1DARRAY, NULL_TPL_UAV_TEX1D_ARRAY)
+            }
+            Some(D3D12_UAV_DIMENSION_TEXTURE2DARRAY) => {
+                (D3D12_UAV_DIMENSION_TEXTURE2DARRAY, NULL_TPL_UAV_TEX2D_ARRAY)
+            }
+            Some(D3D12_UAV_DIMENSION_TEXTURE3D) => (D3D12_UAV_DIMENSION_TEXTURE3D, NULL_TPL_UAV_TEX3D),
+            _ => (D3D12_UAV_DIMENSION_TEXTURE2D, NULL_TPL_UAV_TEX2D),
+        }
+    };
+    (tpl_slot, 0, Some(uav_dim))
+}
+
+#[inline]
+fn classify_null_like(dim: u32, like_shapes: &[u8; 9]) -> (usize, u8, Option<D3D12_UAV_DIMENSION>) {
+    if (2..=10).contains(&dim) {
+        let idx = (dim - 2) as usize;
+        (NULL_TPL_LIKE_BASE + idx, like_shapes[idx], None)
+    } else {
+        (NULL_TPL_LIKE_BASE + (4 - 2), 2, None)
+    }
+}
+
+const NULL_BATCH_CAP: usize = 256;
+
+/// Batches staged-slot nullification across up to [`NULL_BATCH_CAP`] slots per
+/// pair of `ID3D12Device::CopyDescriptors` calls (shadow + shader-visible)
+/// instead of issuing 2 individual `CopyDescriptorsSimple(1)` calls per slot.
+pub(super) struct NullBatch {
+    host: Option<&'static crate::host::Host>,
+    tpl: Option<&'static NullTemplates>,
+    len: usize,
+    shadow_dsts: [D3D12_CPU_DESCRIPTOR_HANDLE; NULL_BATCH_CAP],
+    vis_dsts: [D3D12_CPU_DESCRIPTOR_HANDLE; NULL_BATCH_CAP],
+    tpl_srcs: [D3D12_CPU_DESCRIPTOR_HANDLE; NULL_BATCH_CAP],
+}
+
+impl NullBatch {
+    pub(super) fn new() -> Self {
+        let host = host();
+        let tpl = host.and_then(null_templates);
+        Self {
+            host,
+            tpl,
+            len: 0,
+            shadow_dsts: [D3D12_CPU_DESCRIPTOR_HANDLE::default(); NULL_BATCH_CAP],
+            vis_dsts: [D3D12_CPU_DESCRIPTOR_HANDLE::default(); NULL_BATCH_CAP],
+            tpl_srcs: [D3D12_CPU_DESCRIPTOR_HANDLE::default(); NULL_BATCH_CAP],
+        }
+    }
+
+    pub(super) fn push(&mut self, view: &View, at: StagedTarget<'_>) {
+        if let Some(tpl) = self.tpl {
+            let (tpl_slot, shape, uav_dim) = classify_null_template(
+                view,
+                |r| crate::resource::buffer_bytes(*r as crate::object::This).is_some(),
+                &tpl.like_shapes,
+            );
+            self.push_classified(tpl, tpl_slot, shape, uav_dim, at);
+        } else {
+            null_for(view, at);
+        }
+    }
+
+    pub(super) fn push_retired(&mut self, view: &View, at: StagedTarget<'_>, resource: &ID3D12Resource) {
+        if let Some(tpl) = self.tpl {
+            let (tpl_slot, shape, uav_dim) = classify_null_template(
+                view,
+                |_| {
+                    // SAFETY: the staging slot retains this host reference through classification.
+                    unsafe { resource.GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER }
+                },
+                &tpl.like_shapes,
+            );
+            self.push_classified(tpl, tpl_slot, shape, uav_dim, at);
+        } else {
+            null_for_retired(view, at, resource);
+        }
+    }
+
+    #[inline]
+    fn push_classified(
+        &mut self,
+        tpl: &'static NullTemplates,
+        tpl_slot: usize,
+        shape: u8,
+        uav_dim: Option<D3D12_UAV_DIMENSION>,
+        at: StagedTarget<'_>,
+    ) {
+        let shadow_dst = at.shadow.at(at.index);
+        self.shadow_dsts[self.len] = shadow_dst;
+        self.vis_dsts[self.len] = at.visible;
+        self.tpl_srcs[self.len] = tpl.at(tpl_slot);
+        self.len += 1;
+        write_slot_shape(at.shifts, at.index, shape);
+        crate::shows::wrote(shadow_dst, None, "null");
+        #[cfg(test)]
+        if let Some(dim) = uav_dim {
+            LAST_NULL_UAV.set(Some((at.visible.ptr, dim)));
+        }
+        #[cfg(not(test))]
+        let _ = uav_dim;
+        if self.len == NULL_BATCH_CAP {
+            self.flush();
+        }
+    }
+
+    pub(super) fn flush(&mut self) {
+        if self.len == 0 {
+            return;
+        }
+        let n = self.len as u32;
+        self.len = 0;
+        let Some(host) = self.host else { return };
+        // SAFETY: `tpl_srcs[..n]` point into our live CPU-only `NullTemplates`
+        // heap; `shadow_dsts[..n]` and `vis_dsts[..n]` are pairwise-distinct
+        // live destination slots in the shadow and shader-visible heaps; `None`
+        // range sizes specify single-descriptor ranges per D3D12 spec.
+        unsafe {
+            host.device.CopyDescriptors(
+                n,
+                self.shadow_dsts.as_ptr(),
+                None,
+                n,
+                self.tpl_srcs.as_ptr(),
+                None,
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            );
+            host.device.CopyDescriptors(
+                n,
+                self.vis_dsts.as_ptr(),
+                None,
+                n,
+                self.tpl_srcs.as_ptr(),
+                None,
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            );
+        }
+    }
+}
+
+impl Drop for NullBatch {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
 /// A null view of the kind `view` is, for a slot whose view the host
 /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
 /// view. Writes to it are dropped, reads give zeros.
@@ -6971,5 +7149,67 @@ mod tests {
         assert_eq!(buffers.collect_from(4096, 16), expected_live.iter().copied().filter(|&s| s >= 4096).take(16).collect::<Vec<_>>());
         assert!(changed.is_empty());
         assert!(drain_buffer_changes(&changed).is_empty());
+    }
+
+    #[test]
+    fn classify_null_template_matches_every_view_variant() {
+        let like_shapes = [1u8, 6, 2, 7, 0, 0, 4, 5, 9];
+        let mut tex_desc = [0u32; 10];
+        tex_desc[1] = 4; // Texture2D
+        let mut buf_desc = [0u32; 10];
+        buf_desc[1] = 1; // Buffer
+        let mut tex3d_desc = [0u32; 10];
+        tex3d_desc[1] = 8; // Texture3D (dim 8 -> idx 6 -> shape 4)
+        let mut placed_buf_res = [0u32; 14];
+        placed_buf_res[0] = 1;
+        let mut placed_tex_res = [0u32; 14];
+        placed_tex_res[0] = 3;
+        let mut placed_desc = [0u32; 16];
+        placed_desc[1] = 8;
+
+        assert_eq!(
+            classify_null_template(&View::Constant(0x1000, 256), |_| false, &like_shapes),
+            (NULL_TPL_CBV, 0, None)
+        );
+        assert_eq!(
+            classify_null_template(&View::Shader(1, Some(buf_desc)), |_| false, &like_shapes),
+            (NULL_TPL_BUF_SRV, 11, None)
+        );
+        assert_eq!(
+            classify_null_template(&View::Shader(1, Some(tex_desc)), |_| true, &like_shapes),
+            (NULL_TPL_BUF_SRV, 11, None)
+        );
+        assert_eq!(
+            classify_null_template(&View::Shader(1, Some(tex3d_desc)), |_| false, &like_shapes),
+            (NULL_TPL_LIKE_BASE + 6, 4, None)
+        );
+        assert_eq!(
+            classify_null_template(&View::Shader(1, None), |_| false, &like_shapes),
+            (NULL_TPL_LIKE_BASE + 2, 2, None)
+        );
+        assert_eq!(
+            classify_null_template(&View::Placed(false, placed_buf_res, placed_desc), |_| false, &like_shapes),
+            (NULL_TPL_BUF_SRV, 11, None)
+        );
+        assert_eq!(
+            classify_null_template(&View::Placed(false, placed_tex_res, placed_desc), |_| false, &like_shapes),
+            (NULL_TPL_LIKE_BASE + 6, 4, None)
+        );
+        assert_eq!(
+            classify_null_template(&View::Placed(true, placed_buf_res, placed_desc), |_| false, &like_shapes),
+            (NULL_TPL_UAV_BUF, 0, Some(D3D12_UAV_DIMENSION_BUFFER))
+        );
+        assert_eq!(
+            classify_null_template(&View::Placed(true, placed_tex_res, placed_desc), |_| false, &like_shapes),
+            (NULL_TPL_UAV_TEX3D, 0, Some(D3D12_UAV_DIMENSION_TEXTURE3D))
+        );
+        assert_eq!(
+            classify_null_template(&View::Unordered(1, 0, Some(tex3d_desc)), |_| false, &like_shapes),
+            (NULL_TPL_UAV_TEX3D, 0, Some(D3D12_UAV_DIMENSION_TEXTURE3D))
+        );
+        assert_eq!(
+            classify_null_template(&View::Unordered(1, 0, Some(tex_desc)), |_| true, &like_shapes),
+            (NULL_TPL_UAV_BUF, 0, Some(D3D12_UAV_DIMENSION_BUFFER))
+        );
     }
 }

@@ -552,7 +552,7 @@ impl Drop for FrameSet {
         // queuing one empty record per exited thread behind a live list.
         if inner.slots.is_empty() {
             count(N::EndedSets);
-            drop(Ended::Set(inner));
+            drop(Ended::Set(Some(inner)));
             return;
         }
         if let Some(heap) = heap() {
@@ -560,7 +560,7 @@ impl Drop for FrameSet {
                 heap.owner[slot as usize].store(0, Release);
             }
         }
-        retire(Ended::Set(inner));
+        retire(Ended::Set(Some(inner)));
     }
 }
 
@@ -624,14 +624,15 @@ impl Order {
 /// resources let go then.
 enum Ended {
     Kept(#[allow(dead_code)] Arc<Kept>),
-    Set(SetInner),
+    Set(Option<SetInner>),
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Ended {}
 
 impl Drop for Ended {
     fn drop(&mut self) {
-        let Ended::Set(inner) = self else { return };
+        let Ended::Set(slot) = self else { return };
+        let Some(inner) = slot.take() else { return };
         let SetInner {
             slots,
             resources,
@@ -641,32 +642,34 @@ impl Drop for Ended {
             wide_ranges: _,
             last_resource: _,
             resource_ptrs: _,
-        } = std::mem::take(inner);
+        } = inner;
         SETS[2].fetch_add(1, Relaxed);
         SETS[3].fetch_add(slots.len() as u64, Relaxed);
         if let Some(heap) = heap()
             && !slots.is_empty()
         {
-            for f in &framed {
-                // Per-frame views describe placed memory inline. Their title object is never needed.
-                super::host::null_for(&f.view, target(heap, f.slot));
-                super::host::write_shift(heap.shifts.as_deref(), f.index, 0);
-                heap.framed[f.slot as usize].store(std::ptr::null_mut(), Relaxed);
+            {
+                let mut nulls = super::host::NullBatch::new();
+                for f in &framed {
+                    // Per-frame views describe placed memory inline. Their title object is never needed.
+                    nulls.push(&f.view, target(heap, f.slot));
+                    super::host::write_shift(heap.shifts.as_deref(), f.index, 0);
+                    heap.framed[f.slot as usize].store(std::ptr::null_mut(), Relaxed);
+                }
             }
             heap.free.lock().unwrap_or_else(|e| e.into_inner()).extend(slots);
         }
         drop(framed);
         // A running submission may still read them.
-        for resource in resources {
-            crate::host::retire(resource);
-        }
+        crate::host::retire_resources(resources);
     }
 }
 
 /// Releases retired staged views and frame sets outside `ORDER`, batching
-/// uniquely-owned `Ended::Kept` slot returns under a single `heap.free` lock
-/// while preserving the invariant that every slot is nulled before it is
-/// returned to `heap.free` and before its resource is retired.
+/// descriptor nullification (`NullBatch`), slot returns (`heap.free`), and
+/// host resource retirements (`retire_resources`) across the whole ready
+/// batch while preserving the invariant that every slot is nulled before it
+/// is returned to `heap.free` and before its resource is retired.
 fn finish_ready(ready: Vec<Ended>) {
     if ready.is_empty() {
         return;
@@ -676,24 +679,60 @@ fn finish_ready(ready: Vec<Ended>) {
         return;
     };
     let mut freed_slots = Vec::new();
+    let mut retired_resources = Vec::new();
+    let mut nulls = super::host::NullBatch::new();
     for mut ended in ready {
-        if let Ended::Kept(kept) = &mut ended
-            && let Some(kept) = Arc::get_mut(kept)
-        {
-            if let Some(resource) = &kept.staged.resource {
-                super::host::null_for_retired(&kept.view, target(heap, kept.staged.slot), resource);
-                super::host::write_shift(heap.shifts.as_deref(), kept.staged.index, 0);
+        match &mut ended {
+            Ended::Kept(kept) => {
+                if let Some(kept) = Arc::get_mut(kept) {
+                    if let Some(resource) = kept.staged.resource.take() {
+                        nulls.push_retired(&kept.view, target(heap, kept.staged.slot), &resource);
+                        super::host::write_shift(heap.shifts.as_deref(), kept.staged.index, 0);
+                        retired_resources.push(resource);
+                    }
+                    freed_slots.push(kept.staged.slot);
+                    kept.staged.slot = u32::MAX;
+                    // `kept` drops below: `Kept::drop` and `Staged::drop` skip
+                    // re-nulling, per-slot `heap.free.lock()`, and per-resource `retire`.
+                }
             }
-            freed_slots.push(kept.staged.slot);
-            kept.staged.slot = u32::MAX;
-            // `kept` drops below: `Kept::drop` and `Staged::drop` skip
-            // re-nulling and per-slot `heap.free.lock()`, while
-            // `Staged::drop` still retires `kept.staged.resource`.
+            Ended::Set(inner_opt) => {
+                if let Some(inner) = inner_opt.take() {
+                    let SetInner {
+                        slots,
+                        resources,
+                        framed,
+                        block_ranges: _,
+                        ranges: _,
+                        wide_ranges: _,
+                        last_resource: _,
+                        resource_ptrs: _,
+                    } = inner;
+                    SETS[2].fetch_add(1, Relaxed);
+                    SETS[3].fetch_add(slots.len() as u64, Relaxed);
+                    if !slots.is_empty() {
+                        for f in &framed {
+                            nulls.push(&f.view, target(heap, f.slot));
+                            super::host::write_shift(heap.shifts.as_deref(), f.index, 0);
+                            heap.framed[f.slot as usize].store(std::ptr::null_mut(), Relaxed);
+                        }
+                        freed_slots.extend(slots);
+                    }
+                    drop(framed);
+                    retired_resources.extend(resources);
+                }
+            }
         }
         drop(ended);
     }
+    // Flush all batched null descriptors BEFORE handing slots back to `heap.free`
+    // and BEFORE retiring or dropping any host resource.
+    nulls.flush();
     if !freed_slots.is_empty() {
         heap.free.lock().unwrap_or_else(|e| e.into_inner()).extend(freed_slots);
+    }
+    if !retired_resources.is_empty() {
+        crate::host::retire_resources(retired_resources);
     }
 }
 
@@ -802,6 +841,14 @@ impl Live {
         self.0
     }
 
+    /// Detaches and returns this guard's live serial (0 if not live) so a
+    /// caller recycling many lists can end them under one [`ORDER`] lock via
+    /// [`end_live_batch`].
+    #[inline]
+    pub(crate) fn take_serial(&mut self) -> u64 {
+        std::mem::replace(&mut self.0, 0)
+    }
+
     /// It is live no more: what ended and waited only for it is given back.
     pub(crate) fn end(&mut self) {
         if self.0 == 0 {
@@ -815,6 +862,25 @@ impl Live {
         self.0 = 0;
         finish_ready(ready);
     }
+}
+
+/// Ends a batch of live list serials detached via [`Live::take_serial`] under
+/// one [`ORDER`] lock acquisition, letting [`finish_ready`] coalesce all newly
+/// released descriptor nulls, slot returns, and host resource retirements.
+pub(crate) fn end_live_batch(serials: &[u64]) {
+    if serials.is_empty() {
+        return;
+    }
+    let ready = {
+        let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+        for &serial in serials {
+            if serial != 0 {
+                order.live.remove(&serial);
+            }
+        }
+        order.ready()
+    };
+    finish_ready(ready);
 }
 
 impl Drop for Live {
@@ -3568,7 +3634,7 @@ mod tests {
             .unwrap()
             .ended
             .iter()
-            .any(|(_, ended)| matches!(ended, Ended::Set(inner) if inner.slots.is_empty()));
+            .any(|(_, ended)| matches!(ended, Ended::Set(Some(inner)) if inner.slots.is_empty()));
         assert!(!waiting);
         live.end();
     }
@@ -4103,7 +4169,7 @@ mod tests {
         {
             let order = ORDER.lock().unwrap();
             assert_eq!(order.ended.len(), 1);
-            assert!(matches!(&order.ended[0].1, Ended::Set(inner) if inner.slots == [3]));
+            assert!(matches!(&order.ended[0].1, Ended::Set(Some(inner)) if inner.slots == [3]));
         }
         assert_eq!(SETS[3].load(Relaxed), 0);
         live.end();
@@ -4364,5 +4430,22 @@ mod tests {
             dt_new_hit.as_secs_f64() * 1e6 / iters as f64,
             dt_old_hit.as_secs_f64() / dt_new_hit.as_secs_f64(),
         );
+    }
+
+    #[test]
+    fn end_live_batch_releases_ended_views_under_one_order_pass() {
+        let mut a = Live::default();
+        let mut b = Live::default();
+        let sa = a.begin();
+        let sb = b.begin();
+        assert!(sa != 0 && sb > sa);
+        assert_eq!(a.take_serial(), sa);
+        assert_eq!(a.serial(), 0);
+        assert_eq!(b.take_serial(), sb);
+        assert_eq!(b.serial(), 0);
+        end_live_batch(&[sa, sb, 0]);
+        let order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!order.live.contains(&sa));
+        assert!(!order.live.contains(&sb));
     }
 }

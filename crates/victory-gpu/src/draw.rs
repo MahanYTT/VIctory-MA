@@ -969,6 +969,9 @@ pub(crate) struct State {
     kept_ptrs: crate::host::FastSet<usize>,
     /// PSO raw pointers whose name has already been recorded on `kept_list`.
     noted_pipelines: crate::host::FastSet<usize>,
+    /// Buffered pipeline names flushed into `HostList::pipelines` under one
+    /// mutex acquisition via `HostList::used_pipeline_batch`.
+    pending_pipelines: Vec<std::sync::Arc<str>>,
     /// Buffered free-threaded `IUnknown` holds flushed via `HostList::keep_batch`.
     kept_unk: Vec<KeptUnk>,
     /// Recording, title refresh epoch and descriptor stage sequence.
@@ -5969,6 +5972,14 @@ impl State {
         }
     }
 
+    /// Detaches this state's staged-view live serial (0 if not live) so a
+    /// landed submission can end every list's live guard under one `ORDER`
+    /// lock via [`crate::descriptor::stage::end_live_batch`].
+    #[inline]
+    pub(crate) fn take_live_serial(&mut self) -> u64 {
+        self.live.take_serial()
+    }
+
     /// What dropping it and taking `State::default()` did, keeping the
     /// containers' capacity (`crate::host::Reuse`): the dynamic slots given
     /// back first, as [`Drop`] does, then each field in the order of its
@@ -6057,6 +6068,7 @@ impl State {
             kept_list,
             kept_ptrs,
             noted_pipelines,
+            pending_pipelines,
             kept_unk,
             cbv_cache_key,
             cbv_epoch,
@@ -6175,6 +6187,7 @@ impl State {
         *kept_list = 0;
         kept_ptrs.clear();
         noted_pipelines.clear();
+        pending_pipelines.reuse();
         kept_unk.reuse();
         *cbv_cache_key = Default::default();
         *cbv_epoch = 0;
@@ -6204,11 +6217,16 @@ impl State {
         root_view_cache.clear();
     }
 
-    /// Flushes buffered COM holds into `list`'s deferred holds under one lock
-    /// before `list` is checked for `untouched()` or closed.
+    /// Flushes buffered COM holds and pipeline labels into `list` under one
+    /// lock each before `list` is checked for `untouched()` or closed.
     pub(crate) fn flush_kept(&mut self, list: &HostList) {
-        if self.kept_list == list.id() && !self.kept_unk.is_empty() {
-            list.keep_batch(&mut self.kept_unk);
+        if self.kept_list == list.id() {
+            if !self.kept_unk.is_empty() {
+                list.keep_batch(&mut self.kept_unk);
+            }
+            if !self.pending_pipelines.is_empty() {
+                list.used_pipeline_batch(&mut self.pending_pipelines);
+            }
         }
     }
 
@@ -7459,6 +7477,7 @@ impl State {
                 self.kept_list = list_id;
                 self.kept_ptrs.clear();
                 self.noted_pipelines.clear();
+                self.pending_pipelines.clear();
                 self.kept_unk.clear();
             }
             // Root signatures shared by consecutive PSOs are already held.
@@ -7472,6 +7491,7 @@ impl State {
                 self.kept_list = list_id;
                 self.kept_ptrs.clear();
                 self.noted_pipelines.clear();
+                self.pending_pipelines.clear();
                 self.kept_unk.clear();
             }
             // SAFETY: an open list and a live pipeline. A PSO's first bind is
@@ -7503,7 +7523,11 @@ impl State {
             }
             self.host_pipeline = pso_raw;
             if self.noted_pipelines.insert(self.host_pipeline) {
-                list.used_pipeline(&p.name);
+                if self.kept_list == list_id {
+                    self.pending_pipelines.push(std::sync::Arc::clone(&p.name));
+                } else {
+                    list.used_pipeline(&p.name);
+                }
             }
             // The title may release the pipeline before it submits the list.
             self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref());
@@ -7730,56 +7754,21 @@ impl State {
                 }
             }
             if cached_promoted_slot.is_none() {
-                if !stage.promoted_srvs.is_empty() {
-                    let mut psrv_pre_buf = [std::mem::MaybeUninit::<[u64; 4]>::uninit(); BUNDLE_RECORDS];
-                    let mut psrv_pre_map = [u8::MAX; BUNDLE_RECORDS];
-                    let psrv_pre_len = if stage.promoted_srvs.len() >= 2
-                        && stage.promoted_srvs.len() <= BUNDLE_RECORDS
-                    {
-                        let roots = self.roots_ref(compute);
-                        let mut handles = [0u64; BUNDLE_RECORDS];
-                        let mut count = 0usize;
-                        for (i, &(_, table_slot, entry, _, _)) in stage.promoted_srvs.iter().enumerate() {
-                            if let Some(&Root::Table(table)) = roots.get(usize::from(table_slot)) {
-                                let handle = table.wrapping_add(u64::from(entry) * 32);
-                                if handle != 0 && handle <= u64::MAX - 31 {
-                                    handles[count] = handle;
-                                    psrv_pre_map[i] = count as u8;
-                                    count += 1;
-                                }
-                            }
-                        }
-                        if count >= 2 {
-                            crate::descriptor::read_records_handles_uninit(&handles[..count], &mut psrv_pre_buf[..count]);
-                            count
-                        } else {
-                            0
-                        }
-                    } else {
-                        0
+                for &(srv_idx, table_slot, entry, max_bytes, param) in &stage.promoted_srvs {
+                    let mut steady = true;
+                    let Ok((gpu, bias)) =
+                        self.promoted_srv_gpu(list, compute, table_slot, entry, max_bytes, &mut steady)
+                    else {
+                        self.scratch.made = made;
+                        return false;
                     };
-                    for (i, &(srv_idx, table_slot, entry, max_bytes, param)) in stage.promoted_srvs.iter().enumerate() {
-                        let pre_read = if psrv_pre_len > 0 && psrv_pre_map[i] != u8::MAX {
-                            // SAFETY: `psrv_pre_buf[..psrv_pre_len]` was initialized by `read_records_handles_uninit`.
-                            Some(unsafe { psrv_pre_buf[usize::from(psrv_pre_map[i])].assume_init() })
-                        } else {
-                            None
-                        };
-                        let mut steady = true;
-                        let Ok((gpu, bias)) =
-                            self.promoted_srv_gpu(list, compute, table_slot, entry, max_bytes, pre_read, &mut steady)
-                        else {
-                            self.scratch.made = made;
-                            return false;
-                        };
-                        promoted_srv_shifts |= ((bias >> 2) & 3) << (2 * u32::from(srv_idx));
-                        if let Some(pending) = &mut pending_cache {
-                            pending.push(PromotedStageArg { value: gpu, param, kind: Arg::Srv }, steady);
-                        }
-                        // SAFETY: an open list; `gpu` is 16-byte aligned in live memory
-                        // with at least `max_bytes` valid bytes (or zero-padded tail).
-                        unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) };
+                    promoted_srv_shifts |= ((bias >> 2) & 3) << (2 * u32::from(srv_idx));
+                    if let Some(pending) = &mut pending_cache {
+                        pending.push(PromotedStageArg { value: gpu, param, kind: Arg::Srv }, steady);
                     }
+                    // SAFETY: an open list; `gpu` is 16-byte aligned in live memory
+                    // with at least `max_bytes` valid bytes (or zero-padded tail).
+                    unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) };
                 }
                 if has_promoted_views {
                     let Some((heap, host, heap_key, staged_here, _, _)) = list_ctx else {
@@ -7795,42 +7784,7 @@ impl State {
                             self.prepare_table_srv_cache(refresh_key, stage_seq, moved);
                         }
                     }
-                    let mut srv_pre_buf = [std::mem::MaybeUninit::<[u64; 4]>::uninit(); BUNDLE_RECORDS];
-                    let mut srv_pre_map = [u8::MAX; BUNDLE_RECORDS];
-                    let srv_pre_len = if stage.promoted_table_srvs.len() >= 2
-                        && stage.promoted_table_srvs.len() <= BUNDLE_RECORDS
-                    {
-                        let roots = self.roots_ref(compute);
-                        let mut handles = [0u64; BUNDLE_RECORDS];
-                        let mut count = 0usize;
-                        for (i, &(_, table_slot, entry, _, _)) in stage.promoted_table_srvs.iter().enumerate() {
-                            if let Some(&Root::Table(table)) = roots.get(usize::from(table_slot))
-                                && heap.index(table).is_some()
-                                && entry < view_records_in(heap, table)
-                            {
-                                handles[count] = table + u64::from(entry) * 32;
-                                srv_pre_map[i] = count as u8;
-                                count += 1;
-                            }
-                        }
-                        if count >= 2 {
-                            crate::descriptor::read_records_handles_uninit(&handles[..count], &mut srv_pre_buf[..count]);
-                            count
-                        } else {
-                            0
-                        }
-                    } else {
-                        0
-                    };
-                    for (i, &(shift_idx, table_slot, entry, encoded_shape, param)) in
-                        stage.promoted_table_srvs.iter().enumerate()
-                    {
-                        let pre_read = if srv_pre_len > 0 && srv_pre_map[i] != u8::MAX {
-                            // SAFETY: `srv_pre_buf[..srv_pre_len]` was initialized by `read_records_handles_uninit`.
-                            Some(unsafe { srv_pre_buf[usize::from(srv_pre_map[i])].assume_init() })
-                        } else {
-                            None
-                        };
+                    for &(shift_idx, table_slot, entry, encoded_shape, param) in &stage.promoted_table_srvs {
                         let mut steady = true;
                         let Some((handle, bias)) = self
                             .promoted_table_view_slot(
@@ -7845,7 +7799,7 @@ impl State {
                                 encoded_shape,
                                 ResourceType::Srv,
                                 false,
-                                pre_read,
+                                None,
                                 &mut steady,
                             )
                             .map(|(slot, bias)| (host.gpu_handle(slot), bias))
@@ -8187,43 +8141,10 @@ impl State {
                         unsafe { self.sent.set(list, compute, arg.param, arg.kind, arg.value) };
                     }
                 } else {
-                    let mut pcbv_pre_buf = [std::mem::MaybeUninit::<[u64; 4]>::uninit(); BUNDLE_RECORDS];
-                    let mut pcbv_pre_map = [u8::MAX; BUNDLE_RECORDS];
-                    let pcbv_pre_len = if stage.promoted_cbvs.len() >= 2
-                        && stage.promoted_cbvs.len() <= BUNDLE_RECORDS
-                    {
-                        let roots = self.roots_ref(compute);
-                        let mut handles = [0u64; BUNDLE_RECORDS];
-                        let mut count = 0usize;
-                        for (i, &(table_slot, entry, _)) in stage.promoted_cbvs.iter().enumerate() {
-                            if let Some(&Root::Table(table)) = roots.get(usize::from(table_slot)) {
-                                let handle = table.wrapping_add(u64::from(entry) * 32);
-                                if handle != 0 && handle <= u64::MAX - 31 {
-                                    handles[count] = handle;
-                                    pcbv_pre_map[i] = count as u8;
-                                    count += 1;
-                                }
-                            }
-                        }
-                        if count >= 2 {
-                            crate::descriptor::read_records_handles_uninit(&handles[..count], &mut pcbv_pre_buf[..count]);
-                            count
-                        } else {
-                            0
-                        }
-                    } else {
-                        0
-                    };
-                    for (i, &(table_slot, entry, param)) in stage.promoted_cbvs.iter().enumerate() {
-                        let pre_read = if pcbv_pre_len > 0 && pcbv_pre_map[i] != u8::MAX {
-                            // SAFETY: `pcbv_pre_buf[..pcbv_pre_len]` was initialized by `read_records_handles_uninit`.
-                            Some(unsafe { pcbv_pre_buf[usize::from(pcbv_pre_map[i])].assume_init() })
-                        } else {
-                            None
-                        };
+                    for &(table_slot, entry, param) in &stage.promoted_cbvs {
                         let mut steady = true;
                         let Ok(gpu) =
-                            self.promoted_cbv_gpu_tracked(list, compute, table_slot, entry, pre_read, &mut steady)
+                            self.promoted_cbv_gpu_tracked(list, compute, table_slot, entry, &mut steady)
                         else {
                             return false;
                         };
@@ -11247,7 +11168,7 @@ impl State {
     #[cfg(test)]
     fn promoted_cbv_gpu(&mut self, list: &HostList, compute: bool, table_slot: u8, entry: u32) -> Result<u64, UploadUnavailable> {
         let mut steady = true;
-        self.promoted_cbv_gpu_tracked(list, compute, table_slot, entry, None, &mut steady)
+        self.promoted_cbv_gpu_tracked(list, compute, table_slot, entry, &mut steady)
     }
 
     fn promoted_cbv_gpu_tracked(
@@ -11256,14 +11177,13 @@ impl State {
         compute: bool,
         table_slot: u8,
         entry: u32,
-        pre_read: Option<[u64; 4]>,
         steady_out: &mut bool,
     ) -> Result<u64, UploadUnavailable> {
         let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(table_slot)) else {
             return Ok(crate::shadow::zeros().unwrap_or(0));
         };
         let handle = table.wrapping_add(u64::from(entry) * 32);
-        let words = pre_read.unwrap_or_else(|| crate::descriptor::record_words(handle));
+        let words = crate::descriptor::record_words(handle);
         let (address, size) = match crate::descriptor::record_from_words(words) {
             Some(crate::descriptor::DecodedRecord::Constant(address, size)) => (address, size),
             Some(crate::descriptor::DecodedRecord::Staged(r)) => match crate::descriptor::view_of_record(&r) {
@@ -11436,7 +11356,6 @@ impl State {
         table_slot: u8,
         entry: u32,
         max_bytes: u32,
-        pre_read: Option<[u64; 4]>,
         steady_out: &mut bool,
     ) -> Result<(u64, u32), UploadUnavailable> {
         let mut zeros = |why: PromotedNull| {
@@ -11449,7 +11368,7 @@ impl State {
             return Ok(zeros(PromotedNull::Described));
         };
         let handle = table.wrapping_add(u64::from(entry) * 32);
-        let words = pre_read.unwrap_or_else(|| crate::descriptor::record_words(handle));
+        let words = crate::descriptor::record_words(handle);
         let Some(decoded) = crate::descriptor::record_from_words(words) else {
             return Ok(zeros(PromotedNull::Described));
         };
@@ -16403,11 +16322,11 @@ mod tests {
         }
         state.set_table(true, 0, handle);
         assert_eq!(state.promoted_cbv_gpu(&list, true, 0, 0).unwrap(), second);
-        assert_eq!(state.promoted_srv_gpu(&list, true, 0, 0, 16, None, &mut true).unwrap(), (second, 0));
+        assert_eq!(state.promoted_srv_gpu(&list, true, 0, 0, 16, &mut true).unwrap(), (second, 0));
         let fills = list.table_fill_destinations(address);
         let expected_fills = if reuse { 1 } else { 2 };
         assert_eq!(fills.len(), expected_fills);
-        let short = state.promoted_srv_gpu(&list, false, 0, 0, 32, None, &mut true).unwrap();
+        let short = state.promoted_srv_gpu(&list, false, 0, 0, 32, &mut true).unwrap();
         assert_ne!(short.0, second);
         let both = list.table_fill_destinations(address);
         assert_eq!(both.len(), expected_fills + 1);

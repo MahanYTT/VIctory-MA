@@ -1450,6 +1450,15 @@ fn retire_retired_batch(items: Vec<Retired>) {
     drop_retired(items);
 }
 
+/// Enqueues or immediately drops a batch of retired D3D12 resources under one
+/// `RETIRED` lock acquisition.
+pub(crate) fn retire_resources(resources: Vec<ID3D12Resource>) {
+    if resources.is_empty() {
+        return;
+    }
+    retire_retired_batch(resources.into_iter().map(Retired::Resource).collect());
+}
+
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
@@ -16760,6 +16769,17 @@ impl HostList {
     pub(crate) fn used_pipeline(&self, name: &std::sync::Arc<str>) {
         self.mark_dirty(DIRTY_PIPELINES);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).push(std::sync::Arc::clone(name));
+    }
+
+    /// Appends a batch of deduplicated pipeline names under a single `pipelines`
+    /// lock acquisition, draining `names` in place to keep its capacity.
+    pub(crate) fn used_pipeline_batch(&self, names: &mut Vec<std::sync::Arc<str>>) {
+        if names.is_empty() {
+            return;
+        }
+        self.mark_dirty(DIRTY_PIPELINES);
+        let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+        pipelines.extend(names.drain(..));
     }
 
     /// Notes a static layer pipeline label on the list.

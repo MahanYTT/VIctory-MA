@@ -197,14 +197,22 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
 /// slots back ([`crate::draw::State::tables_done`]). A list cut at waits
 /// keeps them: its state goes with its last part.
 pub(crate) fn tables_done(lists: &[This]) {
+    let mut live_serials: smallvec::SmallVec<[u64; 16]> = smallvec::SmallVec::new();
     for &this in lists {
         if this.is_null() {
             continue;
         }
         let mut list = locked_recording(this);
         if !waits_in(&list) {
+            let serial = list.state.take_live_serial();
+            if serial != 0 {
+                live_serials.push(serial);
+            }
             list.state.tables_done();
         }
+    }
+    if !live_serials.is_empty() {
+        crate::descriptor::stage::end_live_batch(&live_serials);
     }
 }
 
@@ -738,12 +746,17 @@ pub(crate) fn recycle(mut lists: Vec<Detached>, ran: &[usize]) {
         crate::descriptor::release_dynamic_batch(&mut pending_dynamic);
     }
     let mut cleared: Vec<crate::draw::State> = Vec::new();
+    let mut live_serials: smallvec::SmallVec<[u64; 32]> = smallvec::SmallVec::new();
     let mut returning_idle: smallvec::SmallVec<[PendingIdle; 4]> = smallvec::SmallVec::new();
     let mut returning_uploads: smallvec::SmallVec<[Vec<u8>; 8]> = smallvec::SmallVec::new();
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named
         // (the state cleared as dropping it did, and kept for another).
         if let Some(mut state) = _state {
+            let serial = state.take_live_serial();
+            if serial != 0 {
+                live_serials.push(serial);
+            }
             state.clear();
             cleared.push(state);
         }
@@ -762,6 +775,9 @@ pub(crate) fn recycle(mut lists: Vec<Detached>, ran: &[usize]) {
         {
             returning_idle.push(p);
         }
+    }
+    if !live_serials.is_empty() {
+        crate::descriptor::stage::end_live_batch(&live_serials);
     }
     return_idle_batch(returning_idle);
     return_upload_blocks(returning_uploads);
