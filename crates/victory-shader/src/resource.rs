@@ -170,6 +170,137 @@ pub struct Resources {
     /// Consumer untyped buffer instruction sites whose descriptor came through
     /// the 6-op raw-buffer patchup (`STRIDE = 0`, raw byte OOB).
     pub patched_raw: HashSet<Site>,
+    /// Where these are for the form that keeps a wave's lanes together
+    /// ([`Resources::hold_together`]).
+    pub lane_held: Option<LaneHeld>,
+    /// The data accesses that go by what each lane holds, because some skipped the last change of
+    /// the address ([`Tracer::held`]). A lane outside EXEC may have anything there.
+    pub by_lane: Vec<Site>,
+}
+
+/// Per-lane descriptors that lowering takes from the registers the code keeps them in: the load of
+/// one leaves the number of its heap slot where the console has the first dword, copies, picks and
+/// joins pass that on as they do the dword, and the access goes by what it finds there.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LaneHeld {
+    /// The loads, which dword of each is a descriptor's first, and what is loaded.
+    pub loads: Vec<(Site, u8, Role)>,
+    /// The accesses, and the register's value that holds the first dword there.
+    pub uses: Vec<(Site, Role, Value)>,
+}
+
+impl Resources {
+    /// These, traced for lanes that take their own paths (`lanes`), for the form in which the
+    /// wave's lanes stay together ([`crate::structure::structure_wide`]). Fails where they do not
+    /// name every lane's descriptor there.
+    ///
+    /// What a lane reads out of its VGPRs it wrote itself, in both forms, so a descriptor the
+    /// lanes loaded there is taken from there ([`LaneHeld`]). Any other lowering makes anew at the
+    /// access, from the numbers it was found by, and those can be others there than when the lane
+    /// took it:
+    /// - [`Source::LanePhi`] goes by the edge the lane came by, and here all come by the wave's;
+    /// - numbers made in a loop the access is not in: the wave goes round again for its other
+    ///   lanes after this one is done with the loop.
+    ///
+    /// The same goes for the address of a data load, which is traced again for that
+    /// ([`Tracer::own`]).
+    pub(crate) fn hold_together(
+        &self,
+        p: &Program,
+        layout: &[RootParam],
+        stage: HwStage,
+        lanes: &Structured,
+    ) -> Result<Resources, ShaderError> {
+        let t = Tracer::new(p, layout, stage, Some(lanes))?;
+        let stays = |made, read| t.stays(made, read);
+        let value = |v: Value, read: usize| {
+            let here = |b: &crate::ir::Block| {
+                b.phis.iter().any(|f| f.value == v)
+                    || b.insts.iter().any(|i| i.writes.iter().any(|w| w.1 == v))
+            };
+            p.blocks
+                .iter()
+                .position(here)
+                .is_none_or(|made| stays(made, read))
+        };
+        let address = |load: Site| self.scalar.iter().find(|s| s.0 == load).map(|s| s.1);
+        let unsupported = |(b, i): Site, what| ShaderError::Unsupported {
+            offset: p.blocks[b].insts[i].machine.offset,
+            what,
+        };
+        let mut out = self.clone();
+        let mut lane_held = LaneHeld::default();
+        for (d, here) in self.descriptors.iter().zip(&mut out.descriptors) {
+            let fail = |what| unsupported(d.site, what);
+            if let Some((held, loads)) = t.lane_held(self, d) {
+                for (load, first) in loads {
+                    let load = (load, first, d.role);
+                    if !lane_held.loads.contains(&load) {
+                        if lane_held.loads.iter().any(|l| l.0 == load.0) {
+                            return Err(fail("two per-lane descriptors out of one load"));
+                        }
+                        lane_held.loads.push(load);
+                    }
+                }
+                lane_held.uses.push((d.site, d.role, held));
+                if matches!(d.source, Source::Loaded { .. }) {
+                    // Of the round a lane loaded it in, and behind the loop each has its own.
+                    here.source = Source::LanePhi {
+                        block: d.site.0,
+                        args: vec![Some(d.source.clone())],
+                    };
+                }
+                continue;
+            }
+            let mut left = vec![(&d.source, d.site.0)];
+            while let Some((source, read)) = left.pop() {
+                let there = match source {
+                    Source::Constant(_) => true,
+                    Source::Built { address, .. } => address.dynamic.is_none_or(|v| value(v, read)),
+                    Source::Loaded { load, .. } => {
+                        address(*load).is_some_and(|a| a.dynamic.is_none()) || stays(load.0, read)
+                    }
+                    // (also at a place fixed in the code: the register that held it may serve
+                    // for something else by the time the wave goes round again)
+                    Source::Fetched { load, .. } => stays(load.0, read),
+                    Source::Phi { block, args } => {
+                        left.extend(args.iter().zip(p.blocks[*block].preds.iter().copied()));
+                        stays(*block, read)
+                    }
+                    Source::Select { scc: by, args } | Source::Lanes { mask: by, args } => {
+                        left.extend(args.iter().map(|a| (a, read)));
+                        value(*by, read)
+                    }
+                    Source::LanePhi { .. } => {
+                        return Err(fail(
+                            "a per-lane descriptor chosen by the way each lane came",
+                        ));
+                    }
+                };
+                if !there {
+                    return Err(fail(
+                        "a per-lane descriptor read outside the loop it was found in",
+                    ));
+                }
+            }
+        }
+        if let Some(site) = t.read_as_number(self, &lane_held) {
+            return Err(unsupported(
+                site,
+                "a per-lane descriptor's dword read as a number",
+            ));
+        }
+        out.lane_held = Some(lane_held);
+        for (site, a) in &mut out.scalar {
+            if t.is_data(a) {
+                *a = t
+                    .own(*site, true)
+                    .map_err(|what| unsupported(*site, what))?
+                    .0;
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// Where a ray-tracing node test ([`crate::bvh`]) reads its nodes. Its
@@ -333,7 +464,9 @@ pub fn track(
                         .smem_address(inst, base, *offset, soffset)
                         .or_else(|why| t.by_address(why))
                         .map_err(fail)?;
-                    out.scalar.push((site, address));
+                    let held = t.held(site, address);
+                    out.by_lane.extend((held != address).then_some(site));
+                    out.scalar.push((site, held));
                 }
                 Fields::Flat {
                     addr,
@@ -345,7 +478,9 @@ pub fn track(
                         .flat_address(inst, addr.as_ref(), saddr.as_ref(), *offset)
                         .or_else(|why| t.by_address(why))
                         .map_err(fail)?;
-                    out.scalar.push((site, address));
+                    let held = t.held(site, address);
+                    out.by_lane.extend((held != address).then_some(site));
+                    out.scalar.push((site, held));
                 }
                 _ => {}
             }
@@ -476,6 +611,21 @@ struct Tracer<'a> {
     /// an untyped buffer instruction (`buffer_*` without `_format_`, or
     /// `s_buffer_*`), so [`Self::patched_raw_buffer`] is allowed to match.
     allow_patched: std::cell::Cell<bool>,
+    /// While an address is traced as each lane holds it ([`Self::own`]).
+    own: std::cell::RefCell<Option<Own>>,
+    /// The program's loops ([`crate::ir::loops`]), once [`Self::stays`] asks for them.
+    loops: std::cell::OnceCell<Vec<(usize, Vec<bool>)>>,
+}
+
+/// The access whose address is being traced as each lane that runs it holds it.
+struct Own {
+    block: usize,
+    /// What those lanes satisfy.
+    known: Known,
+    /// The wave's lanes are kept together: a number of the first lane's is not each lane's own.
+    together: bool,
+    /// The reads of the first lane's number it was traced through where they are not.
+    first: Vec<Value>,
 }
 
 /// What lanes are known to satisfy: each [`Bool`] where its flag is set,
@@ -569,6 +719,8 @@ impl<'a> Tracer<'a> {
             at: Default::default(),
             exec: Default::default(),
             allow_patched: Default::default(),
+            own: Default::default(),
+            loops: Default::default(),
         };
         t.origin = t.propagate_copies(n, &order)?;
         Ok(t)
@@ -825,7 +977,12 @@ impl<'a> Tracer<'a> {
         // what tells lowering that they read one descriptor. With
         // `read_first_lane` a first-lane read of an index alone stays the
         // computed term ([`Self::first_lane_offset`]).
-        if let Some(lane) = self.first_lane(v) {
+        if let Some(lane) = self.first_lane(v)
+            && !self.own.borrow().as_ref().is_some_and(|own| own.together)
+        {
+            if let Some(own) = &mut *self.own.borrow_mut() {
+                own.first.push(v);
+            }
             let per_lane = self.sum(self.vorigin(lane));
             return if per_lane.base.is_some() || !self.read_first_lane.get() {
                 per_lane
@@ -965,6 +1122,9 @@ impl<'a> Tracer<'a> {
         let Fields::Valu(f) = &inst.fields else {
             return None;
         };
+        if !self.ran(v) {
+            return None;
+        }
         if !matches!(inst.name(), "v_add_co_u32" | "v_add_nc_u32")
             || f.dst.is_none_or(|d| !matches!(d, Operand::Vector { .. }))
             || inst.write(Reg::V(match f.dst? {
@@ -1001,11 +1161,297 @@ impl<'a> Tracer<'a> {
             && f.neg == 0
             && f.sdwa.is_none()
             && f.dpp.is_none()
+            && self.ran(v)
             && let Some(t) = f.src.first().and_then(|s| self.vterm(inst, s))
         {
             return t;
         }
         self.origin(v)
+    }
+
+    /// Whether `address` is one of data: read and written by the number itself. (What a table
+    /// holds are descriptors.)
+    fn is_data(&self, address: &Address) -> bool {
+        address.param == CODE
+            || self
+                .layout
+                .get(address.param)
+                .is_some_and(|p| p.root == RootType::Descriptor)
+    }
+
+    /// `address`, traced for the access at `site`; for data the one each lane holds
+    /// ([`Self::own`]), where that is another.
+    ///
+    /// Not where the console reads at the first lane's number: that is one for all, and once a lane
+    /// skipped a change of it, it is not each lane's own, but in a waterfall loop.
+    // shortcut: outside of one it is taken as if no lane had skipped the change, which is right if
+    // the first lane did not. (The number itself has no better place: where a wave is two of the
+    // host's, each has a first lane.)
+    fn held(&self, site: Site, address: Address) -> Address {
+        if !self.is_data(&address) {
+            return address;
+        }
+        match self.own(site, false) {
+            Ok((own, first)) if first.is_empty() || self.each_its_own(site, &first) => own,
+            _ => address,
+        }
+    }
+
+    /// Whether the access at `site` is in a waterfall loop on `reads`, numbers of the first
+    /// lane's: each lane then takes what is read at its own. A scalar load takes none itself, what
+    /// follows it in the loop does.
+    fn each_its_own(&self, (b, i): Site, reads: &[Value]) -> bool {
+        let block = &self.p.blocks[b];
+        let access = |at: &usize| matches!(block.insts[*at].fields, Fields::Valu(_));
+        let accesses = match block.insts[i].fields {
+            Fields::Smem { .. } => (i + 1..block.insts.len()).filter(access).collect(),
+            _ => vec![i],
+        };
+        !accesses.is_empty() && self.waterfall(b, &accesses, reads).is_ok()
+    }
+
+    /// The address the access at `site` goes to, in terms that hold in each lane that runs it:
+    /// what a lane has in its registers then is what it wrote there last, and a copy or an
+    /// addition it skipped says nothing of that, nor does one the wave has run again since.
+    /// `together`: the wave's lanes are kept together, also where `lanes` has them on paths of
+    /// their own; there the first lane's number says nothing of the others' either. Otherwise with
+    /// the reads of the first lane's number it was traced through.
+    fn own(&self, site: Site, together: bool) -> Result<(Address, Vec<Value>), &'static str> {
+        let inst = self.inst(site);
+        let mut known = Vec::from_iter(self.lanes.map(|l| (l.reach[site.0], true)));
+        let guard = self
+            .lanes
+            .and_then(|l| l.guards.get(site.0)?.get(site.1).copied().flatten());
+        known.extend(guard.map(|g| (g, true)));
+        let block = site.0;
+        let before = self.at.replace(Some(block));
+        self.own.replace(Some(Own {
+            block,
+            known,
+            together,
+            first: Vec::new(),
+        }));
+        let address = match &inst.fields {
+            Fields::Flat {
+                addr,
+                saddr,
+                offset,
+                ..
+            } => self.flat_address(inst, addr.as_ref(), saddr.as_ref(), *offset),
+            Fields::Smem {
+                base,
+                offset,
+                soffset,
+                ..
+            } => self.smem_address(inst, base, *offset, soffset),
+            _ => Err("an address"),
+        };
+        let first = self.own.replace(None).map_or(Vec::new(), |own| own.first);
+        self.at.set(before);
+        Ok((address?, first))
+    }
+
+    /// Whether every lane the address is traced for ([`Self::own`]) ran the instruction that
+    /// wrote its VGPR value `v` when the wave last ran it. True while no address is traced so.
+    fn ran(&self, v: Value) -> bool {
+        let mut own = self.own.borrow_mut();
+        let (Some(own), Some(site)) = (&mut *own, self.defs[v.0 as usize]) else {
+            return true;
+        };
+        self.stays(site.0, own.block) && self.runs(site, &mut own.known).is_ok()
+    }
+
+    /// Whether what a lane makes in block `made` is still what it made last when the wave comes to
+    /// block `read`, the wave's lanes kept together: not where it can go round a loop again without
+    /// that lane first.
+    fn stays(&self, made: usize, read: usize) -> bool {
+        let loops = self.loops.get_or_init(|| crate::ir::loops(&self.p.blocks));
+        loops.iter().all(|(_, body)| !body[made] || body[read])
+    }
+
+    /// Where each lane that accesses `d` holds it, if all it can be is loaded, into VGPRs or into
+    /// SGPRs the lanes copy: the value with its first dword, and the loads, each with the dword
+    /// that is. Not one from a fixed place for all lanes: any block finds that again.
+    fn lane_held(&self, res: &Resources, d: &Descriptor) -> Option<(Value, Vec<(Site, u8)>)> {
+        fn loads(source: &Source, out: &mut Vec<(Site, u8)>) -> bool {
+            match source {
+                Source::Fetched { load, first } | Source::Loaded { load, first } => {
+                    out.push((*load, *first));
+                    true
+                }
+                Source::Lanes { args, .. } => args.iter().all(|a| loads(a, out)),
+                Source::LanePhi { args, .. } => args.iter().flatten().all(|a| loads(a, out)),
+                _ => false,
+            }
+        }
+        let mut from = Vec::new();
+        if self.anywhere(&d.source)
+            || !loads(&d.source, &mut from)
+            || from.iter().any(|(load, _)| res.lane_copied.contains(load))
+        {
+            return None;
+        }
+        let inst = self.inst(d.site);
+        let op = match (&inst.fields, d.role) {
+            (Fields::Image { rsrc, .. } | Fields::Buffer { rsrc, .. }, Role::Resource) => rsrc,
+            (Fields::Image { sampler, .. }, Role::Sampler) => sampler.as_ref()?,
+            (Fields::Smem { base, .. }, Role::Resource) => base,
+            _ => return None,
+        };
+        let first = *self.first_lane_words(inst, op)?.first()?;
+        Some((self.first_lane_source(first)?, from))
+    }
+
+    /// An instruction that takes a dword of a descriptor loaded into VGPRs, or of another `held`,
+    /// for a number: one that reads it, by the path of a lane that runs the instruction, and
+    /// neither passes it on, nor has it for its descriptor, nor belongs to a waterfall loop.
+    fn read_as_number(&self, res: &Resources, held: &LaneHeld) -> Option<Site> {
+        let lanes = self.lanes?;
+        let mut dwords = HashSet::new();
+        for &(site, a) in &res.scalar {
+            let root = self.layout.get(a.param).map(|p| p.root);
+            if matches!(self.inst(site).fields, Fields::Flat { .. })
+                && let Some(RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap) = root
+            {
+                dwords.extend(self.inst(site).writes.iter().map(|w| w.1));
+            }
+        }
+        for &(site, ..) in &held.loads {
+            dwords.extend(self.inst(site).writes.iter().map(|w| w.1));
+        }
+        let named = |inst: &Inst, reg: Reg| {
+            let is = |op: &Operand| match (*op, reg) {
+                (Operand::Scalar { code, dwords }, Reg::S(r)) => (code..code + dwords).contains(&r),
+                _ => false,
+            };
+            match &inst.fields {
+                Fields::Image { rsrc, sampler, .. } => is(rsrc) || sampler.as_ref().is_some_and(is),
+                Fields::Buffer { rsrc, .. } => is(rsrc),
+                Fields::Smem { base, .. } => inst.name().starts_with("s_buffer_load") && is(base),
+                _ => false,
+            }
+        };
+        // (a copy, or a pick of two, with nothing done to them)
+        let passed = |inst: &Inst| -> Option<(Value, Vec<Term>)> {
+            let &(_, v) = inst.writes.first()?;
+            if let Some((_, set, clear)) = self.lane_picked(v) {
+                return Some((v, vec![set, clear]));
+            }
+            let from = self.vstep(v);
+            (inst.name() == "v_mov_b32" && from != Term::Value(v)).then(|| (v, vec![from]))
+        };
+        let insts = || {
+            let blocks = self.p.blocks.iter().enumerate();
+            blocks.flat_map(|(b, block)| {
+                block
+                    .insts
+                    .iter()
+                    .enumerate()
+                    .map(move |(i, inst)| ((b, i), inst))
+            })
+        };
+        // What can hold one by some path, which most values can not.
+        let mut some = dwords.clone();
+        loop {
+            let before = some.len();
+            for (_, inst) in insts() {
+                if let Some((v, from)) = passed(inst)
+                    && from
+                        .iter()
+                        .any(|t| matches!(t, Term::Value(x) if some.contains(x)))
+                {
+                    some.insert(v);
+                }
+            }
+            for phi in self.p.blocks.iter().flat_map(|b| &b.phis) {
+                if phi.args.iter().any(|a| some.contains(a)) {
+                    some.insert(phi.value);
+                }
+            }
+            if some.len() == before {
+                break;
+            }
+        }
+        let holds = |(b, i): Site, v: Value, dwords: &HashSet<Value>| {
+            let guard = lanes.guards.get(b).and_then(|g| *g.get(i)?);
+            let mut known = vec![(lanes.reach[b], true)];
+            known.extend(guard.map(|g| (g, true)));
+            some.contains(&v) && self.can_hold(v, known, dwords, &mut Vec::new(), &mut 1000)
+        };
+        loop {
+            let before = dwords.len();
+            for (site, inst) in insts() {
+                if let Some((v, from)) = passed(inst)
+                    && !dwords.contains(&v)
+                    && from
+                        .iter()
+                        .any(|t| matches!(*t, Term::Value(x) if holds(site, x, &dwords)))
+                {
+                    dwords.insert(v);
+                }
+            }
+            if dwords.len() == before {
+                break;
+            }
+        }
+        insts()
+            .find(|&(site, inst)| {
+                passed(inst).is_none()
+                    && !res.waterfall.compares.contains(&site)
+                    && !inst
+                        .writes
+                        .iter()
+                        .any(|w| res.waterfall.reads.contains(&w.1))
+                    && inst.reads.iter().any(|&(r, v)| {
+                        holds(site, v, &dwords)
+                            && !named(inst, r)
+                            && crate::ir::operand_reads(self.p, inst).contains(&r)
+                    })
+            })
+            .map(|(site, _)| site)
+    }
+
+    /// Whether a lane that satisfies `known` can have one of `dwords` in `v`: through joins, by
+    /// every edge it can have come by, `through` the ones on the way. `steps`: how many values to
+    /// look at; after them it is taken to.
+    fn can_hold(
+        &self,
+        v: Value,
+        known: Known,
+        dwords: &HashSet<Value>,
+        through: &mut Vec<Value>,
+        steps: &mut usize,
+    ) -> bool {
+        if dwords.contains(&v) || *steps == 0 {
+            return true;
+        }
+        *steps -= 1;
+        let (Some((block, i)), Some(lanes)) = (self.phis[v.0 as usize], self.lanes) else {
+            return false;
+        };
+        if through.contains(&v) {
+            return false;
+        }
+        through.push(v);
+        let b = &self.p.blocks[block];
+        // (What holds in this round of a loop says nothing of the one before.)
+        let round = b.preds.iter().any(|&q| self.rpo[q] >= self.rpo[block]);
+        let can = b.preds.iter().zip(&b.phis[i].args).any(|(&q, &arg)| {
+            let mut known = if round { Vec::new() } else { known.clone() };
+            known.push((lanes.reach[q], true));
+            if let LaneExit::Branch {
+                when,
+                taken,
+                not_taken,
+            } = lanes.exits[q]
+                && taken != not_taken
+            {
+                known.push((when, taken == block));
+            }
+            self.meet(lanes, &known) && self.can_hold(arg, known, dwords, through, steps)
+        });
+        through.pop();
+        can
     }
 
     /// The address of an access that traces to no root parameter (`why`

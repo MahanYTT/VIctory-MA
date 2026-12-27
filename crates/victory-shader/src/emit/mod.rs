@@ -1427,7 +1427,7 @@ fn emit_forms(
     // Only the winning attempt matters. For instance, 2cc4c197ee29e291
     // discards an earlier attempt with a divergent barrier.
     let need_pairs = chosen.loop_barriers || chosen.split_lds_atomics;
-    let paired = need_pairs.then(|| lane_pairs_with(c, native, p, st, io, res, &meta));
+    let paired = need_pairs.then(|| lane_pairs_with(c, native, p, st, io, res, Some(res), &meta));
     let hazard = if chosen.loop_barriers {
         "a group barrier in a loop each lane leaves on its own"
     } else {
@@ -1580,7 +1580,7 @@ fn choose_form(
         // A program named in [`by_hash`]: as the console runs it, two console lanes to a
         // host thread ([`lane_pairs`]).
         if by_hash::rule(c) == Some(by_hash::Rule::LanePairs) {
-            let paired = lane_pairs_with(c, native, p, st, io, res, meta);
+            let paired = lane_pairs_with(c, native, p, st, io, res, None, meta);
             if matches!(&paired, Ok((_, wave)) if *wave != Some(64)) {
                 return paired.map(|(shader, _)| Form::resolved(shader));
             }
@@ -2152,12 +2152,13 @@ fn lane_pairs(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
+    own: Option<&resource::Resources>,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
     let meta = ProgramMeta::parse(c, native)?;
     let per_lane = structure::structure(p)?;
     let io = io::raise(p, native)?;
     let per_lane_res = resource::track(p, &native.layout, native.stage, Some(&per_lane))?;
-    lane_pairs_with(c, native, p, &per_lane, &io, &per_lane_res, &meta)
+    lane_pairs_with(c, native, p, &per_lane, &io, &per_lane_res, own, &meta)
 }
 
 fn lane_pairs_with(
@@ -2167,6 +2168,7 @@ fn lane_pairs_with(
     per_lane: &structure::Structured,
     io: &io::Io,
     per_lane_res: &resource::Resources,
+    own: Option<&resource::Resources>,
     meta: &ProgramMeta,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
     let wide: std::collections::HashSet<usize> = (0..p.blocks.len())
@@ -2178,7 +2180,14 @@ fn lane_pairs_with(
         (per_lane, per_lane_res)
     } else {
         widened_st = structure::structure_wide(p, &wide)?;
-        tracked_res = resource::track(p, &native.layout, native.stage, Some(&widened_st))?;
+        tracked_res = match (
+            resource::track(p, &native.layout, native.stage, Some(&widened_st)),
+            own,
+        ) {
+            (Ok(res), _) => res,
+            (Err(_), Some(own)) => own.hold_together(p, &native.layout, native.stage, per_lane)?,
+            (Err(refused), None) => return Err(refused),
+        };
         (&widened_st, &tracked_res)
     };
     lower::take_needs();

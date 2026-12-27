@@ -5041,10 +5041,43 @@ impl<'a> Lower<'a> {
             return Err("a global load result");
         };
         let c = self.cur;
+        // Where the lanes of a wave are kept together, those outside EXEC come here too, with
+        // whatever their address register last got: they read at the start. So do they where the
+        // address is what each lane holds because some skipped its last change.
+        let held = self.x.res.lane_held.as_ref();
+        let by_lane = self.x.res.by_lane.contains(&(b, i));
+        let only = guard.filter(|_| held.is_some() || by_lane);
+        let descriptor = self.x.native.layout.get(a.param).is_some_and(|p| {
+            matches!(
+                p.root,
+                RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap
+            )
+        });
+        if let Some(held) = held
+            && descriptor
+        {
+            // A descriptor's dwords, which nothing reads as numbers: the heap slot in place of the
+            // first (`resource::LaneHeld`), and the lanes outside EXEC keep what they have.
+            let of = held.loads.iter().find(|l| l.0 == (b, i));
+            for &(r, _) in &inst.writes {
+                let x = match of {
+                    Some(&(load, first, role)) if r == Reg::V(reg + first) => {
+                        self.fetched_index(load, first, role == Role::Sampler, only)?
+                    }
+                    _ => self.s.m.i32(0),
+                };
+                self.write(inst, r, x, guard);
+            }
+            return Ok(());
+        }
         let mut off = self.s.m.i32(a.offset);
         if let Some(d) = a.dynamic {
             let d = self.i32_of(d)?;
             off = self.s.m.bin(c, Bin::Add, off, d);
+            if let Some(g) = only {
+                let start = self.s.m.i32(0);
+                off = self.s.m.select(c, g, off, start);
+            }
         }
         let h = if a.param == CODE {
             None
@@ -12039,6 +12072,21 @@ impl<'a> Lower<'a> {
             Some("x16") => 16,
             _ => return Err("a scalar memory read as data"),
         };
+        let held = self.x.res.lane_held.as_ref();
+        if let Some(&(_, first, role)) = held.and_then(|h| h.loads.iter().find(|l| l.0 == site)) {
+            // The lanes copy it into their registers: the heap slot in place of the first dword
+            // (`resource::LaneHeld`).
+            let slot = self.heap_index(site, first, role == Role::Sampler)?;
+            for &(r, _) in &inst.writes {
+                let x = if r == Reg::S(code + first) {
+                    slot
+                } else {
+                    self.s.m.i32(0)
+                };
+                self.write(inst, r, x, None);
+            }
+            return Ok(());
+        }
         // How the program uses the descriptor tells the view's kind: an image or buffer
         // instruction before a scalar buffer load, which reads any buffer.
         let x = self.x;
@@ -14898,9 +14946,27 @@ impl<'a> Lower<'a> {
     /// computed in the current block (or, chosen by control flow, at the
     /// join).
     fn lane_heap_index(&mut self, src: &Source, sampler: bool) -> Result<V, Why> {
+        let role = if sampler {
+            Role::Sampler
+        } else {
+            Role::Resource
+        };
+        let mut uses = self.x.res.lane_held.iter().flat_map(|h| &h.uses);
+        if let Some(&(.., held)) = uses.find(|u| (u.0, u.1) == (self.cur_site, role)) {
+            // In the lane's own register, where a lane the access is not for has anything.
+            let slot = self.i32_of(held)?;
+            let (b, i) = self.cur_site;
+            return Ok(match self.guard(b, i)? {
+                Some(g) => {
+                    let first = self.s.m.i32(0);
+                    self.s.m.select(self.cur, g, slot, first)
+                }
+                None => slot,
+            });
+        }
         match src {
             Source::Loaded { load, first } => self.heap_index(*load, *first, sampler),
-            Source::Fetched { load, first } => self.fetched_index(*load, *first, sampler),
+            Source::Fetched { load, first } => self.fetched_index(*load, *first, sampler, None),
             Source::Lanes { mask, args } | Source::Select { scc: mask, args } => {
                 let [a, b] = &args[..] else {
                     return Err("a descriptor chosen per lane");
@@ -14959,8 +15025,15 @@ impl<'a> Lower<'a> {
 
     /// The heap index of the descriptor at dword `first` of what the global
     /// load at `load` reads, in each lane: its address (base plus offsets)
-    /// over the descriptor size.
-    fn fetched_index(&mut self, load: Site, first: u8, sampler: bool) -> Result<V, Why> {
+    /// over the descriptor size. `only`: the lanes it is for, where others
+    /// come here too; those take the first at the base.
+    fn fetched_index(
+        &mut self,
+        load: Site,
+        first: u8,
+        sampler: bool,
+        only: Option<V>,
+    ) -> Result<V, Why> {
         const WHY: Why = "a per-lane descriptor load";
         let a = *self
             .scalar
@@ -14984,6 +15057,10 @@ impl<'a> Lower<'a> {
         // The low dword of the address: SGPR base plus VGPR offset, or the
         // VGPR pair's low half (heap addresses fit in 32 bits).
         let mut at = self.i32_of(li.read(Reg::V(reg)).ok_or(WHY)?)?;
+        if let Some(g) = only {
+            let base = self.s.m.i32(0);
+            at = self.s.m.select(c, g, at, base);
+        }
         if let Some(Operand::Scalar { code, .. }) = saddr
             && code != NULL
         {

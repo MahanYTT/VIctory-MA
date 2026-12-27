@@ -2225,6 +2225,44 @@ pub(crate) fn reverse_postorder(blocks: &[Block]) -> Vec<usize> {
     post
 }
 
+/// The natural loops of a reducible graph: per header, the blocks of its loop (the header,
+/// and every block that reaches one of its back edges without passing it).
+pub(crate) fn loops(blocks: &[Block]) -> Vec<(usize, Vec<bool>)> {
+    let n = blocks.len();
+    let order = reverse_postorder(blocks);
+    let mut index = vec![usize::MAX; n];
+    for (i, &b) in order.iter().enumerate() {
+        index[b] = i;
+    }
+    let mut out: Vec<(usize, Vec<bool>)> = Vec::new();
+    for &q in &order {
+        for h in blocks[q].exit.successors() {
+            if index[h] > index[q] {
+                continue;
+            }
+            let k = match out.iter().position(|l| l.0 == h) {
+                Some(k) => k,
+                None => {
+                    let mut body = vec![false; n];
+                    body[h] = true;
+                    out.push((h, body));
+                    out.len() - 1
+                }
+            };
+            let body = &mut out[k].1;
+            let mut stack = vec![q];
+            while let Some(x) = stack.pop() {
+                if body[x] || index[x] == usize::MAX {
+                    continue;
+                }
+                body[x] = true;
+                stack.extend(blocks[x].preds.iter().copied());
+            }
+        }
+    }
+    out
+}
+
 /// Recomputes every block's predecessors from the exits.
 fn link(blocks: &mut [Block]) {
     for block in blocks.iter_mut() {

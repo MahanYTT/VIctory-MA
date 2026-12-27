@@ -83,7 +83,7 @@ fn validate(shader: &HostShader) {
 }
 
 fn paired(native: &NativeProgram, p: &ir::Program) -> HostShader {
-    let (shader, wave) = lane_pairs(&EMPTY, native, p).expect("lane pairs");
+    let (shader, wave) = lane_pairs(&EMPTY, native, p, None).expect("lane pairs");
     assert_eq!(wave, Some(32));
     assert_eq!(shader.lds_meetings, [0, 0]);
     shader
@@ -379,4 +379,84 @@ fn single_returning_lds_counter_atomic_keeps_two_host_waves() {
         0x7E00_0307, // v_mov_b32 v0, v7
     ];
     check_selection(&body, 64, false);
+}
+
+/// v0 = the dword at byte v7 of the buffer whose descriptor each lane keeps in v[10:13]: the
+/// waterfall loop, which reads the first lane's for the lanes that hold the same, round by round.
+const WATERFALL: [u32; 15] = [
+    0xBEAA_047E, // s_mov_b64 s[42:43], exec
+    0x7E30_050A, // v_readfirstlane_b32 s24, v10
+    0x7E32_050B, // v_readfirstlane_b32 s25, v11
+    0x7E34_050C, // v_readfirstlane_b32 s26, v12
+    0x7E36_050D, // v_readfirstlane_b32 s27, v13
+    0x7DC4_1418, // v_cmp_eq_u64 vcc, s[24:25], v[10:11]
+    0xD4E2_0006,
+    0x0002_181A, // v_cmp_eq_u64 s[6:7], s[26:27], v[12:13]
+    0x8786_066A, // s_and_b64 s[6:7], vcc, s[6:7]
+    0xBE86_2406, // s_and_saveexec_b64 s[6:7], s[6:7]
+    0xE030_1000,
+    0x8006_0007, // buffer_load_dword v0, v7, s[24:27], 0 offen
+    0x89FE_067E, // s_xor_b64 exec, exec, s[6:7]
+    0xBF89_FFF3, // s_cbranch_execnz to the first v_readfirstlane_b32
+    0xBEFE_042A, // s_mov_b64 exec, s[42:43]
+];
+
+/// `body` behind the lane's number (v5) and four times it (v7), and behind a loop for which the
+/// program needs lane pairs ([`rank_loop`]).
+fn with_lane_number(body: &[u32]) -> Vec<u32> {
+    let mut words = rank_loop(false);
+    words.extend(LANE_NUMBER);
+    words.push(0x340E_0A82); // v_lshlrev_b32 v7, 2, v5
+    words.extend_from_slice(body);
+    words
+}
+
+/// What the resources traced on each lane's own path make of `body` ([`with_lane_number`]), and
+/// [`lane_pairs`] without them and with them.
+fn pairs_on_own_paths(
+    body: &[u32],
+    also: impl FnOnce(Result<HostShader, ShaderError>, [Result<HostShader, ShaderError>; 2]),
+) {
+    let native = compute(&with_lane_number(body), 0);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("IR");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resources");
+    let io = io::raise(&p, &native).expect("IO");
+    with_translation_setting(&lower::TEST_HOST_WAVE32, Some(true), || {
+        let pairs = |own| lane_pairs(&EMPTY, &native, &p, own).map(|(shader, _)| shader);
+        also(
+            super::emit(&EMPTY, &native, &p, &st, &io, &res),
+            [pairs(None), pairs(Some(&res))],
+        );
+    });
+}
+
+/// Where the lanes stay together, that a lane reaches the waterfall does not tell that it ran the
+/// load of its descriptor behind the same branch. Its own path does (CS_ProjDecalResolve_Scalarized,
+/// e4a9f58e3acfcf7b, was refused for it).
+#[test]
+fn a_descriptor_kept_behind_a_branch_takes_lane_pairs() {
+    let mut body = vec![
+        0x7D82_0305, // v_cmp_lt_u32 vcc, v5, v1
+        0xBEA8_246A, // s_and_saveexec_b64 s[40:41], vcc
+        0xBF88_0013, // s_cbranch_execz past the waterfall
+        0x360C_0EFF,
+        0x0000_0060, // v_and_b32 v6, 0x60, v7
+        0xDC38_8000,
+        0x0A04_0006, // global_load_dwordx4 v[10:13], v6, s[4:5]
+    ];
+    body.extend(WATERFALL);
+    body.push(0xBEFE_0428); // s_mov_b64 exec, s[40:41]
+    pairs_on_own_paths(&body, |emitted, [without, with]| {
+        let Err(ShaderError::Unsupported { what, .. }) = without else {
+            panic!("traced without each lane's own path");
+        };
+        assert_eq!(
+            what,
+            "a per-lane descriptor written where some lanes may keep the old one"
+        );
+        let emitted = emitted.expect("emit");
+        assert_eq!(emitted, with.expect("lane pairs"));
+        validate(&emitted);
+    });
 }
