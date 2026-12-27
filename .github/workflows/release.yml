@@ -106,7 +106,7 @@ jobs:
               $prevCommit = (git rev-parse -q --verify "refs/tags/$prevTag^{commit}" 2>$null)
               if ($LASTEXITCODE -eq 0 -and $prevCommit) {
                 $prevCommit = $prevCommit.Trim()
-                git diff --quiet "$prevCommit..$sha" -- apps crates shaders launcher Cargo.toml Cargo.lock
+                git diff --quiet "$prevCommit..$sha" -- apps crates shaders launcher native Cargo.toml Cargo.lock
                 if ($LASTEXITCODE -eq 0) {
                   Write-Host "No runtime/code changes since release '$prevTag' ($prevCommit..$sha); skipping automatic release."
                   "skip=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
@@ -146,10 +146,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         if: steps.plan.outputs.skip != 'true'
 
+      - name: Build native PC renderer tools
+        if: steps.plan.outputs.skip != 'true'
+        env:
+          VICTORY_NATIVE_BUILD_ID: ${{ steps.plan.outputs.version }}
+          RUSTFLAGS: "-C target-cpu=x86-64-v3"
+        run: cargo build --manifest-path native/Cargo.toml --release --target x86_64-pc-windows-msvc --locked --workspace
+
       - name: Build release victory.exe
         if: steps.plan.outputs.skip != 'true'
         env:
           VICTORY_BUILD_NAME: ${{ steps.plan.outputs.version }}
+          VICTORY_EMBED_NATIVE_DIR: native\target\x86_64-pc-windows-msvc\release
           RUSTFLAGS: "-C target-cpu=x86-64-v3"
         run: cargo build --release --target x86_64-pc-windows-msvc --locked -p victory
 
