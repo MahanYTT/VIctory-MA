@@ -1330,6 +1330,7 @@ mod tests {
             view: 0,
             roots: &[],
             flags: 0,
+            lane_flags: None,
             mask: 0xFF,
             tmin: Tmin::Const(0.0),
             outputs: &[],
@@ -1341,8 +1342,9 @@ mod tests {
                 commit: Commit::Eq(u32::MAX),
                 candidates: &[],
                 loads: &[],
+                scalars: &[],
             }),
-            pair: None,
+            group: &[],
         }
     }
 

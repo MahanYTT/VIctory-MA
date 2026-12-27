@@ -7,6 +7,7 @@
 //! console-only intrinsics, so the GFX10 code is translated in general.
 
 pub mod bvh;
+pub(crate) mod det;
 pub mod dxbc;
 pub mod dxil;
 pub mod emit;
@@ -70,6 +71,7 @@ pub enum ShaderError {
 pub fn sources() -> &'static [&'static str] {
     &[
         include_str!("bvh.rs"),
+        include_str!("det.rs"),
         include_str!("dxbc.rs"),
         include_str!("dxil.rs"),
         include_str!("emit/abi.rs"),
@@ -111,6 +113,8 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/shader.rs"),
         include_str!("emit/shader/nonuniform.rs"),
         include_str!("emit/sites.rs"),
+        include_str!("emit/sites/derive.rs"),
+        include_str!("emit/sites/local.rs"),
         include_str!("emit/sun_alpha.rs"),
         include_str!("emit/threading.rs"),
         include_str!("emit/turns.rs"),
@@ -206,12 +210,14 @@ pub const SWITCHES: &[&str] = &[
     "VICTORY_RT_GI_TMAX",
     "VICTORY_RT_REFL_TMAX",
     "VICTORY_RT_SHADOW_DENOISE_FIX",
+    "VICTORY_RT_SKIP_PROCEDURAL",
     "VICTORY_SAFE_LANE_SHUFFLE",
     "VICTORY_SCHED_LOADS",
     "VICTORY_SHADER_LOOP_LIMIT",
     "VICTORY_SHADER_OPT",
     "VICTORY_SHADOW_CS_RELIEF",
     "VICTORY_SHARP_SUN_SHADOWS",
+    "VICTORY_SOFTWARE_RT",
     "VICTORY_STAGE_WEIGHTS",
     "VICTORY_SUN_ALPHA_RT",
     "VICTORY_UNIFIED_ABI_PLANNER",
@@ -273,6 +279,7 @@ mod sources_completeness_tests {
             // Excluded per sources() contract: per-hash rule tables and test-only files.
             if rel.starts_with("emit/by_hash/")
                 || rel == "emit/sites/table.rs"
+                || rel.starts_with("emit/sites/table/")
                 || rel.ends_with("_tests.rs")
                 || rel.ends_with("/tests.rs")
             {

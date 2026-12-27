@@ -454,18 +454,22 @@ fn sdk_dir(hosted: bool, bin: &Path, root: &Path, env_override: Option<PathBuf>)
     }
 }
 
+fn native_root() -> Result<PathBuf> {
+    Ok(match env::var_os("VICTORY_NATIVE_ROOT") {
+        Some(root) if !root.is_empty() => PathBuf::from(root),
+        _ => PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("Missing LOCALAPPDATA")?)
+            .join("Victory")
+            .join("Native"),
+    })
+}
+
 fn start() -> Result<()> {
     let bin = env::current_exe()?
         .parent()
         .ok_or("Missing executable directory")?
         .to_path_buf();
     // VIctory's launcher keeps this beside its own shader cache, on the drive the player chose for that.
-    let root = match env::var_os("VICTORY_NATIVE_ROOT") {
-        Some(root) if !root.is_empty() => PathBuf::from(root),
-        _ => PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("Missing LOCALAPPDATA")?)
-            .join("Victory")
-            .join("Native"),
-    };
+    let root = native_root()?;
     let mut session = Session::parse(&env::args().skip(1).collect::<Vec<_>>(), bin, root)?;
     session.execute()
 }
@@ -474,9 +478,14 @@ fn main() -> ExitCode {
     match start() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!(
+            let msg = format!(
                 "{e}\nNative launch stopped. Start VIctory normally to use the default renderer."
             );
+            eprintln!("{msg}");
+            if let Ok(root) = native_root() {
+                let _ = fs::create_dir_all(&root);
+                let _ = fs::write(root.join("last-error.log"), format!("{msg}\n"));
+            }
             ExitCode::FAILURE
         }
     }

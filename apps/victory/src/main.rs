@@ -677,6 +677,18 @@ fn run_native_command(args: &[String]) -> Result<()> {
 
     let mut cmd = std::process::Command::new(&native_exe);
     cmd.args(args);
+    #[cfg(windows)]
+    {
+        // When launched from the GUI launcher (no parent console and no redirected
+        // stdout), open a dedicated console window so `victory-native.exe` and
+        // `victory-shadermaker.exe` display live preparation progress instead of
+        // writing into a null handle.
+        if !has_stdout_handle() {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+            cmd.creation_flags(CREATE_NEW_CONSOLE);
+        }
+    }
     if std::env::var_os("VICTORY_NATIVE_SDK_DIR").is_none_or(|v| v.is_empty())
         && let Some(ref dir) = exe_dir
     {
@@ -693,6 +705,17 @@ fn run_native_command(args: &[String]) -> Result<()> {
         std::process::exit(status.code().unwrap_or(1));
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn has_stdout_handle() -> bool {
+    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    unsafe extern "system" {
+        fn GetStdHandle(n_std_handle: u32) -> isize;
+    }
+    // SAFETY: Win32 GetStdHandle with standard handle constant has no preconditions.
+    let h = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+    h != 0 && h != -1
 }
 
 fn show_config() -> Result<()> {

@@ -1278,7 +1278,17 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     any |= feed_water_fallback(&mut f, h);
     any |= raw_sites::feed_rr_raw(h, &mut f);
     // (tag 7)
-    any |= super::sites::feed(h, &mut f);
+    let sited = super::sites::feed(h, &mut f);
+    if sited {
+        if !super::sites::skip_procedural() {
+            f.u64(20);
+            f.bool(false);
+        }
+        if super::sites::committed_guard() {
+            f.u64(21);
+        }
+    }
+    any |= sited;
     // (tag 19) RT fast-path switches affecting listed ray-query programs
     if super::sites::listed(h)
         && let Some((fast, gi_tmax, refl_tmax, gi_opaque, limit)) =

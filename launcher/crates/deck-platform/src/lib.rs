@@ -231,10 +231,12 @@ pub fn launch_victory(exe: &Path, cfg: &DeckConfig) -> Result<std::process::Chil
         }
     }
 
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
+    if !use_native {
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+    }
+    cmd.spawn()
         .map_err(|e| DeckError::Process(e.to_string()))
 }
 

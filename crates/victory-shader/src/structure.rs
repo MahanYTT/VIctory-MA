@@ -103,6 +103,7 @@ pub struct Bools {
     /// Reverse-postorder index of the block that defines each atom.
     born: Vec<usize>,
     ids: Map<Atom, u32>,
+    node_limit: usize,
     overflow: bool,
 }
 
@@ -147,6 +148,9 @@ impl Hasher for Fx {
 
 const TERMINAL: u32 = u32::MAX;
 const MAX_NODES: usize = 1 << 21;
+/// The most nodes the proof of a ray-tracing site may take ([`structure_rt_sites`]).
+const MAX_RT_NODES: usize = 1 << 25;
+const RT_NODES_PER_BLOCK_PAIR: usize = 8;
 /// Case splits [`Bools::meet`] makes before it gives up.
 const MAX_MEET: usize = 1 << 16;
 /// Conditions [`Meets`] keeps; past that, they are searched anew.
@@ -160,9 +164,9 @@ pub struct Meets {
 }
 
 /// Bits of a node number in a slot of [`Bools::unique`] (every node number is below
-/// `MAX_NODES`); the hash bits above them tell most other nodes apart without reading them.
-const NODE_BITS: u32 = MAX_NODES.trailing_zeros();
-const _: () = assert!(MAX_NODES.is_power_of_two() && NODE_BITS < 32);
+/// `MAX_RT_NODES`); the hash bits above them tell most other nodes apart without reading them.
+const NODE_BITS: u32 = MAX_RT_NODES.trailing_zeros();
+const _: () = assert!(MAX_RT_NODES.is_power_of_two() && MAX_NODES <= MAX_RT_NODES && NODE_BITS < 32);
 /// Slots in a fresh `unique` table; it doubles when more than half full.
 const UNIQUE_MIN: usize = 1 << 8;
 
@@ -224,6 +228,7 @@ impl Bools {
             atoms: Vec::new(),
             born: Vec::new(),
             ids: Map::default(),
+            node_limit: MAX_NODES,
             overflow: false,
         }
     }
@@ -251,6 +256,7 @@ impl Bools {
         b.atoms = self.atoms.iter().rev().copied().collect();
         b.born = self.born.iter().rev().copied().collect();
         b.ids = b.atoms.iter().enumerate().map(|(v, &a)| (a, v as u32)).collect();
+        b.node_limit = self.node_limit;
         b
     }
 
@@ -265,6 +271,7 @@ impl Bools {
             atoms: self.atoms.clone(),
             born: self.born.clone(),
             ids: self.ids.clone(),
+            node_limit: self.node_limit,
             overflow: self.overflow,
         }
     }
@@ -398,7 +405,7 @@ impl Bools {
             }
             at = (at + 1) & mask;
         }
-        if self.nodes.len() >= MAX_NODES {
+        if self.nodes.len() >= self.node_limit {
             // The caller fails once it sees `overflow`.
             self.overflow = true;
             return Bool::FALSE;
@@ -1291,6 +1298,32 @@ pub fn without_live_quads<T>(f: impl FnOnce() -> T) -> T {
 /// Builds the per-lane form of `program`.
 pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
     structure_wide(program, &HashSet::new())
+}
+
+/// Structures the original walks for the RT site proof, with capacity sized for the
+/// combined lane-liveness checks across all the walks. Lowering retains the ordinary budget.
+pub(crate) fn structure_rt_sites(program: &Program) -> Result<Structured, ShaderError> {
+    let _zone = victory_tracy::zone!("shader: structurise RT sites");
+    let blocks = program.blocks.len();
+    let mut l = Lanes::new(program)?;
+    l.b.node_limit = blocks
+        .saturating_mul(blocks)
+        .saturating_mul(RT_NODES_PER_BLOCK_PAIR)
+        .clamp(MAX_NODES, MAX_RT_NODES);
+    loop {
+        let execs = l.masks_in_order();
+        let cond = l.paths()?;
+        let (wrong, new_derived) = l.check_joins(&cond);
+        if l.b.overflow {
+            return Err(TOO_LARGE);
+        }
+        if wrong.is_empty() && new_derived.is_empty() {
+            return l.finish(&execs, &cond);
+        }
+        l.unresolved.extend(wrong);
+        l.derived_phis.extend(new_derived);
+        l.reset();
+    }
 }
 
 /// [`structure`], with the branches that close the blocks of `wide` kept as the console has

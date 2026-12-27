@@ -1719,6 +1719,7 @@ fn plan_latches(
 
 struct Lower<'a> {
     raw: rr_raw::Sites,
+    rt_site: Option<u32>,
     capture: Option<Vec<V>>,
     s: Shader,
     x: &'a Parts<'a>,
@@ -4725,6 +4726,7 @@ impl<'a> Lower<'a> {
         let shared_left = shared.left(p);
         Lower {
             raw: rr_raw::Sites::current(),
+            rt_site: super::sites::first_synthetic(p),
             capture: None,
             s,
             x,
@@ -5864,6 +5866,16 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        // A wave64 program's ray query with a candidate body: its lanes go around the loop of
+        // `Proceed` each as often as its query has candidates, so the two host waves of a
+        // console wave cannot meet there (`super::sites::candidate_loops`).
+        if self.halves.is_some() && !self.ray_queries.is_empty() && !self.meets.is_empty() {
+            let inside = super::sites::candidate_loops(p);
+            if let Some(&b) = self.meets.iter().find(|&&b| inside.get(b).copied().unwrap_or(false)) {
+                let offset = p.blocks[b].insts.first().map_or(0, |i| i.machine.offset);
+                return Err(unsupported(offset, "a meeting of the two host waves in a ray query's candidate loop"));
+            }
+        }
         let dxil = {
             let _zone = victory_tracy::zone!("shader: write DXIL");
             if LINK_PIXEL.get() && self.s.pixel {
@@ -9872,11 +9884,14 @@ impl<'a> Lower<'a> {
                 break;
             }
             // Do not batch instructions handled by dedicated `valu_op` arms
-            // (waterfall reads, `own_bits.alike`, `made_of`, or scalar-made reads).
-            let special_arm = q
-                .writes
-                .first()
-                .is_some_and(|w| self.x.res.waterfall.reads.contains(&w.1))
+            // (RT own-lane reads, waterfall reads, `own_bits.alike`, `made_of`, or scalar-made reads).
+            let special_arm = self
+                .rt_site
+                .is_some_and(|n| super::sites::own_lane_read(n, q.machine.offset))
+                || q
+                    .writes
+                    .first()
+                    .is_some_and(|w| self.x.res.waterfall.reads.contains(&w.1))
                 || matches!(vq.src.first(), Some(&Operand::Vector { reg, .. })
                     if q.read(Reg::V(reg)).is_some_and(|x| self.own_bits.alike.contains(&x)))
                 || self.made_of.reads.contains(&(b, j))
@@ -12136,6 +12151,17 @@ impl<'a> Lower<'a> {
             if sampler {
                 self.stale.extend(inst.writes.iter().map(|w| w.1));
                 return Err("a sampler's descriptor read as data");
+            }
+            // The view of a ray-query site from the view heap (`sites::Site::heap_view`): the
+            // query takes the structure at the heap slot itself, and the dwords, which only
+            // make the addresses of the loads the query's fields replace (the sites' structure
+            // memory check), have no host value.
+            if self.rt_site.is_some_and(|n| super::sites::heap_view_load(n, inst.machine.offset)) {
+                for w in &inst.writes {
+                    self.vals.insert(w.1, Val::Missing(OTHER));
+                    self.stale.insert(w.1);
+                }
+                return Ok(());
             }
             // A buffer view the code only takes the address of, to walk
             // the memory behind it (a ray-tracing structure): the address
@@ -16245,6 +16271,32 @@ impl<'a> Lower<'a> {
                 let is = self.s.m.cmp(c, pred::EQ, me, lane);
                 let r = self.s.m.select(c, is, a, old);
                 int(self, r)
+            }
+            "v_readfirstlane_b32"
+                if self.rt_site.is_some_and(|n| super::sites::own_lane_read(n, inst.machine.offset)) =>
+            {
+                // A ray-query site's body's read of a value the lanes the console ran the body
+                // with together may not share, which the console took from the first of them
+                // (`sites::Entry::own_lanes`): the lane's own. Where it is a scalar load's
+                // offset (a descriptor's pick), only if resource tracking loads that entry per
+                // lane (`resource::Waterfall::loads`): a handle the lanes share must not take
+                // an index that differs between them.
+                let p = self.x.p;
+                let loads = &self.x.res.waterfall.loads;
+                let shared = inst.writes.iter().any(|&(_, v)| {
+                    p.blocks.iter().enumerate().any(|(b, block)| {
+                        block.insts.iter().enumerate().any(|(i, x)| {
+                            matches!(x.fields, Fields::Smem { .. })
+                                && x.reads.iter().any(|r| r.1 == v)
+                                && !loads.contains(&(b, i))
+                        })
+                    })
+                });
+                if shared {
+                    return Err("a lane's own descriptor pick whose load resource tracking does not take per lane");
+                }
+                let a = s(self, 0)?;
+                int(self, a)
             }
             "v_readfirstlane_b32"
                 if inst
