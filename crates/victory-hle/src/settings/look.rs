@@ -482,7 +482,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "Frames",
         &[
             ("Frame Generation", &["frame_generation", "frame_generator"]),
-            ("Low Latency & Frame Warp", &["reflex", "frame_warp", "frame_warp_reach"]),
+            ("Low Latency & Frame Warp", &["reflex", "anti_lag", "frame_warp", "frame_warp_reach"]),
             ("Motion Blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
         ],
     ),

@@ -9,10 +9,12 @@ pub mod config;
 pub mod logging;
 pub mod pad;
 pub mod policy;
+mod processors;
 pub mod switch;
 
 pub use config::Config;
 pub use policy::{PolicyError, ensure_outside_repo};
+pub use processors::processors;
 
 /// Temporary test directory. Never remove a pre-existing folder.
 #[cfg(test)]

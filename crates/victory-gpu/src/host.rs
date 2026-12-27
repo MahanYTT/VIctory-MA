@@ -20173,6 +20173,8 @@ impl Host {
                 leave_dxgi_fullscreen(&p.swap_chain);
                 if xefg {
                     crate::xefg::before_present();
+                } else {
+                    crate::antilag::frame_type(false);
                 }
                 let (sync_interval, flags) = present_params();
                 crate::reflex::present_call_begin();
@@ -20888,7 +20890,10 @@ impl Host {
                     size_of_val(&options) as u32,
                 )
             };
-            asked.is_ok() && options.GPUUploadHeapSupported.as_bool()
+            // The player can turn Resizable BAR off (`VICTORY_RESIZABLE_BAR=off`).
+            let wanted = !std::env::var("VICTORY_RESIZABLE_BAR")
+                .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "no"));
+            wanted && asked.is_ok() && options.GPUUploadHeapSupported.as_bool()
         })
     }
 
@@ -21110,7 +21115,7 @@ impl Host {
             }
         };
         crate::hostmem::heap(pool, &heap);
-        crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
+        crate::residency::title_heap(&self.device, &heap);
         let buffer = self.uav_buffer_from(&heap, 0, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))
@@ -21160,7 +21165,7 @@ impl Host {
             return None;
         }
         crate::hostmem::heap(pool, &heap);
-        crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
+        crate::residency::title_heap(&self.device, &heap);
         note_buffer("unordered access, over a heap of its own the CPU maps", &buffer, size);
         Some((buffer, heap, data.cast()))
     }

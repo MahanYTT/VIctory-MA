@@ -350,18 +350,18 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         },
         // One of the title's sizes, by its text (`2560x1440`).
         Target::OutputSize { .. } => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
-        // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
-        // option's own values.
+        // The levels down or the view, 0 to 2, or one of the option's own values.
         Target::TextureDetail | Target::FirstPerson => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
-            "2" if s.target == Target::TextureDetail => Some(2.0),
+            "2" => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         Target::TextureSharpness => victory_gpu::parse_texture_sharpness(&text).map(f64::from),
         Target::RayReconstruction
         | Target::ScreenEffect(_)
         | Target::Hdr
+        | Target::AntiLag
         | Target::AnisotropicFiltering
         | Target::ShadowSmoothing
         | Target::FullReflections => {
@@ -412,6 +412,7 @@ fn ours(target: Target, value: Option<f64>) {
             Some(2.0) => Mode::Boost,
             _ => Mode::On,
         }),
+        Target::AntiLag => victory_gpu::antilag::set(value == Some(1.0)),
         Target::FrameWarp => victory_gpu::framewarp::set_mode(victory_gpu::framewarp::Mode::from_u8(
             value.unwrap_or(0.0) as u8,
         )),
@@ -436,7 +437,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::RtPartsOff => victory_gpu::set_rt_parts_off(value.unwrap_or(0.0) as u32),
         Target::LightCache => victory_gpu::set_light_cache(value.is_some_and(|v| v != 0.0)),
         Target::OcclusionBatch => victory_gpu::set_occlusion_batch(value.is_some_and(|v| v != 0.0)),
-        Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+        Target::FirstPerson => crate::firstperson::set(crate::firstperson::View::from_value(value)),
         Target::FirstPersonFov => FIRST_PERSON_FOV.store(value.unwrap_or(0.0) as u8, Ordering::Relaxed),
         // Read once, at the first translation; the aim vignette by `apps/victory` through
         // [`screen_effect_kept`].
@@ -503,6 +504,7 @@ fn ours_status(def: &Setting) -> String {
         }
         Target::RainFix => String::new(),
         Target::Reflex => victory_gpu::reflex::status(),
+        Target::AntiLag => victory_gpu::antilag::status(),
         Target::FrameWarp | Target::FrameWarpReach => victory_gpu::framewarp::status(),
         Target::FrameGeneration => victory_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => victory_gpu::dlss::status(),
@@ -1057,6 +1059,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             )),
             Target::UpscalerScale
             | Target::Reflex
+            | Target::AntiLag
             | Target::FrameWarp
             | Target::FrameWarpReach
             | Target::Upscaler
@@ -1110,6 +1113,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             }
             Target::UpscalerScale
             | Target::Reflex
+            | Target::AntiLag
             | Target::FrameWarp
             | Target::FrameWarpReach
             | Target::Upscaler
@@ -1446,7 +1450,7 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
         }
         match *run {
             (0, _) | (_, 0) => {}
-            (3840, 2160) => write(block, 0x638, Kind::Bool, 0.0),
+            (3840, 2160) if !victory_game::settings::plane_at_4k() => write(block, 0x638, Kind::Bool, 0.0),
             _ => {
                 write(block, 0x638, Kind::Bool, 1.0);
                 write(block, 0x63C, Kind::U32, 3840.0);

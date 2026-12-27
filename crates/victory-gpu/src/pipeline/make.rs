@@ -2567,11 +2567,13 @@ pub fn wait_until_all_made() {
     feeder();
     set_worker_phase(&AT_PHASES, true);
     sync_driver_compiler_priority(true);
+    crate::driver_threads::sync(true);
     while phases_pending(&LISTING, &WAITING) {
         std::thread::sleep(Duration::from_millis(50));
     }
     set_worker_phase(&AT_PHASES, false);
     sync_driver_compiler_priority(false);
+    crate::driver_threads::sync(false);
     super::shed_dxil();
     let held_ms = began.elapsed().as_millis() as u64;
     super::blobs::report_cache_reuse("render phases");
@@ -2885,6 +2887,7 @@ fn progress(baseline: ProgressCounts) {
                 if hold && !phases_pending(&LISTING, &WAITING) && since.elapsed() >= HOLD_EMPTY {
                     end_startup();
                     sync_driver_compiler_priority(false);
+                    crate::driver_threads::sync(false);
                     super::blobs::startup_drained();
                     tracing::info!(
                         made,

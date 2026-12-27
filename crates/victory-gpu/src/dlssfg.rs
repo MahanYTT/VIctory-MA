@@ -1825,6 +1825,7 @@ impl Presenting {
             return Show::NotSubmitted;
         }
         let _zone = victory_tracy::zone!("frame generation: swap chain Present");
+        crate::antilag::frame_type(matches!(shown, Shown::Generated(_)));
         let (sync_interval, flags) = crate::host::present_params();
         let entered = Instant::now();
         // SAFETY: the submitted list fills the current buffer of this swap chain.

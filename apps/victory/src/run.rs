@@ -7,7 +7,7 @@ use crate::{Console, Unimplemented};
 #[path = "gi_ultra.rs"]
 mod gi_ultra;
 
-#[cfg(feature = "pgo-flush")]
+#[cfg(any(feature = "pgo-flush", pgo_flush))]
 fn start_pgo_flusher() {
     unsafe extern "C" {
         fn __llvm_profile_write_file() -> i32;
@@ -32,7 +32,7 @@ pub fn run(
     card_budget: Option<u64>,
     title_args: &[String],
 ) -> Result<()> {
-    #[cfg(feature = "pgo-flush")]
+    #[cfg(any(feature = "pgo-flush", pgo_flush))]
     start_pgo_flusher();
     use std::sync::Arc;
     use victory_hle::{HleResolver, HostPolicy};

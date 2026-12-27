@@ -134,6 +134,7 @@ fn find_windres() -> Option<PathBuf> {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rustc-check-cfg=cfg(pgo_flush)");
     println!("cargo:rerun-if-env-changed=VICTORY_BUILD_NAME");
     println!("cargo:rerun-if-env-changed=VICTORY_BUILD_ID");
     println!("cargo:rerun-if-env-changed=RC");

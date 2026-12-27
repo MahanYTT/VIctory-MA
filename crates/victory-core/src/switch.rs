@@ -9,6 +9,16 @@
 
 use std::ffi::OsStr;
 
+/// Whether an already-read text value is an explicit on word (`1`, `on`, `true`, `yes`).
+pub fn is_on(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// Whether an already-read text value is an explicit off word (`0`, `off`, `false`, `no`).
+pub fn is_off(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
 /// Read the switch `name` from the environment: off when unset or an off
 /// word, on for an on word, and on with a warning for any other value. Each
 /// call reads the variable again and warns again, so a caller that needs a

@@ -1043,6 +1043,7 @@ pub(crate) fn submit_end_before_pace() {
 /// `PresentStart`/`PresentEnd` to the swap-chain `Present` call itself.
 /// Returns 0 when Reflex is inactive.
 pub(crate) fn present_begin() -> u64 {
+    crate::antilag::end_of_frame();
     let Some(_api) = api() else { return 0 };
     let (frame, ticked, already_ended) = {
         let mut submitting = submitting();

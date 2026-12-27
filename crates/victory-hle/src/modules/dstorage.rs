@@ -781,8 +781,9 @@ fn scheduler() -> Option<&'static Scheduler> {
             burst_work: Condvar::new(),
             finished: Condvar::new(),
         });
-        let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let parallelism = victory_core::processors().map_or(4, |n| n.get());
         let ecores = crate::modules::placement::background_ecores_count();
+        let dedicated = dedicated_ecores(std::env::var("VICTORY_DSTORAGE_ECORES").ok().as_deref(), ecores);
         let explicit = std::env::var("VICTORY_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("upstream_DSTORAGE_WORKERS"))
             .ok()
@@ -803,6 +804,9 @@ fn scheduler() -> Option<&'static Scheduler> {
                 .name(name)
                 .spawn(move || {
                     READER_SLOT.set(reader);
+                    if dedicated {
+                        crate::modules::placement::bind_background_ecores(true);
+                    }
                     work(scheduler, helper, reader.0);
                 })
                 .is_ok();
@@ -818,6 +822,9 @@ fn scheduler() -> Option<&'static Scheduler> {
             workers = started,
             requested = workers,
             burst = burst_started,
+            parallelism,
+            ecores,
+            ecores_only = dedicated,
             "dstorage: workers"
         );
         #[cfg(feature = "diagnostics")]
@@ -982,9 +989,23 @@ fn execute_guarded(
     )
 }
 
+/// Fewest efficiency cores the readers are bound to.
+const DEDICATED_ECORES: usize = 8;
+
+/// Whether the readers are bound to the efficiency cores. On 4-7 E-core hybrid
+/// CPUs (e.g. 6P+4E), unbound list translators can preempt bound E-core readers,
+/// causing driving freezes. `VICTORY_DSTORAGE_ECORES=1` forces binding on any
+/// E-core host; `0` disables it everywhere.
+fn dedicated_ecores(value: Option<&str>, ecores: usize) -> bool {
+    if victory_core::switch::is_on(value) {
+        ecores != 0
+    } else {
+        !victory_core::switch::is_off(value) && ecores >= DEDICATED_ECORES
+    }
+}
+
 /// Run the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
-    crate::modules::placement::bind_background_ecores(true);
     static PRIORITY: OnceLock<(i32, bool)> = OnceLock::new();
     let (primary, auto) = *PRIORITY.get_or_init(|| {
         let asked = std::env::var("VICTORY_DSTORAGE_PRIORITY").ok();

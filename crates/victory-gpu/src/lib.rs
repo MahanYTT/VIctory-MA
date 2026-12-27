@@ -54,7 +54,9 @@ mod shows;
 /// Diagnostics: the slots a material's texture-index table names, by what each names.
 #[cfg(feature = "diagnostics")]
 pub mod tableslots;
+pub mod antilag;
 pub mod bvh;
+pub mod driver_threads;
 pub mod dlss;
 pub mod dlssfg;
 pub mod framewarp;

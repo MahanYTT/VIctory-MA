@@ -536,6 +536,29 @@ pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Prior
     }
 }
 
+/// Pins the card's copy of the title's graphics heap (~174 MB, read by every
+/// frame) at `Priority::Critical` (`D3D12_RESIDENCY_PRIORITY_HIGH`) so a nearly
+/// full card does not evict it to system RAM behind render targets.
+/// `VICTORY_RESIDENCY_TITLE_HEAP=0` leaves it at `Priority::Elevated`.
+pub(crate) fn title_heap(device: &ID3D12Device, heap: &ID3D12Heap) {
+    static WANTED: OnceLock<bool> = OnceLock::new();
+    let own = *WANTED.get_or_init(|| {
+        let on = priority_flag_on(std::env::var_os("VICTORY_RESIDENCY_TITLE_HEAP").as_deref());
+        tracing::info!(on, "residency: title graphics heap HIGH priority (VICTORY_RESIDENCY_TITLE_HEAP)");
+        on
+    });
+    let prio = if title_heap_wanted(priority_enabled(), own) {
+        Priority::Critical
+    } else {
+        Priority::Elevated
+    };
+    set_heap(device, heap, prio);
+}
+
+fn title_heap_wanted(all: bool, own: bool) -> bool {
+    all && own
+}
+
 /// Cached `ID3D12Device1` for WDDM residency priorities (VIctory-MA owns one device).
 static DEVICE1: OnceLock<Option<ID3D12Device1>> = OnceLock::new();
 
@@ -607,6 +630,13 @@ mod priority_tests {
         assert!(normal < elevated);
         assert!(elevated < critical);
         assert!(critical < max);
+    }
+
+    #[test]
+    fn either_switch_leaves_the_title_heap_off_critical() {
+        assert!(title_heap_wanted(true, true));
+        assert!(!title_heap_wanted(true, false));
+        assert!(!title_heap_wanted(false, true));
     }
 
     #[test]

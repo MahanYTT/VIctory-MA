@@ -293,3 +293,13 @@ The Windows NVIDIA v1.3.0 launcher ignores both files. To override a variable on
 | `VICTORY_RT_REHYDRATE_FAST_BUILD` | `0`, `1` | `0` (off) | Opt-in `PREFER_FAST_BUILD` on rehydrated bottom-level acceleration structures to reduce world-streaming build spikes. |
 | `VICTORY_EXACT_TRIG` | `0`, `1` | `0` (off) | Opt-in zero-`f64` double-single compensated Horner lowering for `v_sin_f32`/`v_cos_f32` within 1 ULP across all normal angles. Part of the shader cache key. |
 | `VICTORY_NR_HDR_DELTA` | `0`, `1` | `0` (off) | Opt-in quantized-8-bit linear BT.709 additive delta restoration for same-size HDR10 DLSS Neural Rendering. |
+| `VICTORY_ANTI_LAG` | `0`/`off`, `1`/`on` | `0` (off) | AMD Radeon Anti-Lag 2 low-latency game-tick pacing and FG present markers on AMD GPUs (auto-yields during FG). |
+| `VICTORY_SHADOW_SMOOTHING` | `0`/`off`, `1`/`on` | `1` (on) | Enables the wider plane-aware smooth RT local lamp shadow compute filter. |
+| `VICTORY_RESIDENCY_TITLE_HEAP` | `0`/`off`, `1`/`on` | `1` (on) | Pins the ~174 MiB title graphics heap at `D3D12_RESIDENCY_PRIORITY_HIGH` on nearly full GPUs. |
+| `VICTORY_RESIZABLE_BAR` | `on`, `off`/`0` | `on` | Set `off` to disable GPU upload heaps (`D3D12_HEAP_TYPE_GPU_UPLOAD`) when Resizable BAR causes instability. |
+| `VICTORY_DRIVER_CORES` | `1..63` | unset (off) | Confines `D3D Background Thread` shader compiler threads to `N` logical cores during in-world gameplay. |
+| `VICTORY_DSTORAGE_ECORES` | `0`, `1` | auto (`>=8` E-cores) | Controls whether DirectStorage reader workers pin exclusively to efficiency cores (auto avoids pinning on 4–7 E-core hybrids). |
+| `VICTORY_4K_UI_PLANE` | `0`, `1` | `0` (off) | Keeps a separate 4K UI overlay plane at `3840x2160` output so the scene plane stays HUD-less for Frame Warp / FG (+64 MiB VRAM). |
+| `VICTORY_STEREO_AUDIO` | `0`, `1` | `0` (off) | Bridges Xbox spatial audio to an ordinary shared-mode stereo WASAPI stream so Windows / Realtek equalizers apply (`VICTORY_SPATIAL_*` tunes bass/LFE/gain/latency). |
+| `VICTORY_DLSS_JITTER_32` | `0`, `1` | auto (16 SR / 32 RR) | Overrides the 32-phase Halton jitter floor used under DLSS Ray Reconstruction. |
+| `VICTORY_HIT_RECORD_ENDS` | `0`/`off`, `1`/`on` | `1` (on) | Gives 64-byte ray-hit paint records bounded descriptor views so out-of-range reads return zeros instead of neighbouring memory. |

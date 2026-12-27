@@ -33,6 +33,8 @@ pub enum Target {
     /// The driver's low latency mode (`victory_gpu::reflex`): 0 off, 1 on,
     /// 2 on with boost.
     Reflex,
+    /// AMD Radeon Anti-Lag 2 (`victory_gpu::antilag`): 0 off, 1 on.
+    AntiLag,
     /// Experimental NVIDIA Reflex 2 Frame Warp: 0 off (default), 1 on.
     FrameWarp,
     /// The most Frame Warp turns a frame, in degrees
@@ -63,7 +65,7 @@ pub enum Target {
     /// The levels below the title's choice every streamed texture is asked
     /// for (`victory_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
-    /// The title's first-person camera: 0 off, 1 on.
+    /// The title's first-person camera: 0 off, 1 everywhere, 2 vehicles only.
     FirstPerson,
     /// Horizontal field of view in whole degrees at 16:9. Default leaves the camera alone.
     FirstPersonFov,
@@ -142,6 +144,7 @@ impl Target {
             Target::NeuralRenderingScale => Some("100%"),
             Target::Sharpener => Some("rcas"),
             Target::Reflex => Some("on"),
+            Target::AntiLag => Some("off"),
             Target::FrameWarp => Some("off"),
             Target::FrameWarpReach => Some("1.9"),
             Target::FrameGeneration => Some("off"),
@@ -178,6 +181,7 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => true,
             Target::UpscalerScale
             | Target::Reflex
+            | Target::AntiLag
             | Target::FrameWarp
             | Target::FrameWarpReach
             | Target::Upscaler
@@ -257,6 +261,15 @@ pub const TITLE_SIZES: [(u32, u32); 5] = [
 /// Whether the title lists `(width, height)` itself ([`TITLE_SIZES`]).
 pub fn title_lists(width: u32, height: u32) -> bool {
     TITLE_SIZES.contains(&(width, height))
+}
+
+/// Whether a 3840x2160 output gets a separate interface plane too
+/// (`VICTORY_4K_UI_PLANE=1`), as every other size has. The scene plane then has
+/// no interface in it, which Reflex 2 Frame Warp needs. Off by default: the
+/// title draws its interface into the 4K picture itself and needs 64 MiB less.
+pub fn plane_at_4k() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_4K_UI_PLANE").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// The largest the title's UI plane (its second set of back buffers) gets
@@ -764,6 +777,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("VICTORY_REFLEX"),
     },
     Setting {
+        key: "anti_lag",
+        page: Page::Picture,
+        label: "AMD Anti-Lag 2",
+        about: "The driver starts each frame's game tick as late as the card can take the frame, so what the pad does shows sooner. AMD cards. Off by itself while frame generation runs.",
+        target: Target::AntiLag,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("VICTORY_ANTI_LAG"),
+    },
+    Setting {
         key: "frame_warp",
         page: Page::Picture,
         label: "Reflex 2 Frame Warp",
@@ -887,9 +910,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "first_person",
         page: Page::Picture,
         label: "First-person view",
-        about: "Switches to the character's view on foot and while driving. F7 also toggles it. Game build 1.0.2.1 only.",
+        about: "Switches to the character's view: everywhere, or only in vehicles. F7 toggles the chosen view. Game build 1.0.2.1 only.",
         target: Target::FirstPerson,
-        choices: SWITCH,
+        choices: &[c("off", 0.0), c("on", 1.0), c("vehicles", 2.0)],
         when: When::Now,
         env: Some("VICTORY_FIRST_PERSON"),
     },

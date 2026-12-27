@@ -156,6 +156,8 @@ pub(super) struct Menu {
     slider: Option<fov::Slider>,
     /// While listening for a key or Mouse1..Mouse5 click to rebind.
     pub(super) rebind: Option<Rebind>,
+    /// The first-person choice that its key (F7) comes back to.
+    first_person_view: Option<usize>,
     /// What was held at the last poll.
     held: u32,
     back_ids: [u64; BACK_PADS],
@@ -372,7 +374,15 @@ fn poll_inner(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], pad_inpu
     if pressed & FIRST_PERSON != 0
         && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
     {
-        change(s, o, Some(usize::from(!crate::firstperson::on())));
+        let last = s.menu.first_person_view.unwrap_or(1);
+        let to = match s.opts[o].wanted {
+            Some(now) if now != 0 => {
+                s.menu.first_person_view = Some(now);
+                0
+            }
+            _ => last,
+        };
+        change(s, o, Some(to));
         if s.menu.open {
             show(s);
         }
