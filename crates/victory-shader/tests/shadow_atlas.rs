@@ -186,3 +186,81 @@ fn shadow_candidates_keep_shifted_vector_loads_and_validate_rays_before_tracing(
     assert!(guard.contains("RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES"));
     assert!(guard.contains("RayDesc ray = { origin, t0, direction, tmax };"));
 }
+
+/// `lit_byte` of `shadow_atlas_byte.hlsli`.
+fn lit_byte(p: u32) -> u32 {
+    const ONE: u32 = 63 * 63;
+    let (q, k) = ((p >> 2) & 63, p & 3);
+    let n = q * q * 255;
+    match k {
+        0 => 4 * ((n + ONE) / (4 * ONE)).min(63) + 1,
+        1 if n >= 7 * ONE => 8 * ((n + ONE) / (8 * ONE)).min(31) + 3,
+        _ if q == 63 => 255,
+        _ => 2 * ((n + ONE) / (2 * ONE)),
+    }
+}
+
+/// `packed_byte` of `shadow_atlas_byte.hlsli`.
+fn packed_byte(b: u32) -> u32 {
+    let young = b & 1 != 0 && b != 255;
+    let k = match b {
+        _ if !young => 3,
+        _ if b & 3 == 1 => 0,
+        _ => 1,
+    };
+    let q = match b {
+        1 => 0,
+        _ if young && b >= 247 => 63,
+        _ => (63.0 * (b as f32 / 255.0).sqrt() + 0.5) as u32,
+    };
+    (q << 2) | k
+}
+
+/// The lighting reads byte / 255: it gets the visibility itself, and a settled dark pixel is 0 as a
+/// tile without an atlas place is. The history keeps the value and the class.
+#[test]
+fn the_lighting_byte_is_linear_and_keeps_the_history() {
+    let (lit, back) = ([0.008, 0.016, 0.004, 0.004], [0.014, 0.032, 0.007, 0.007]);
+    let visibility = |p: u32| ((p >> 2) as f32 / 63.0).powi(2);
+    for p in 0..256u32 {
+        let (k, v, b) = ((p & 3) as usize, visibility(p), lit_byte(p));
+        assert!(b < 256 && (b as f32 / 255.0 - v).abs() < lit[k], "{p}: {b}");
+        let again = packed_byte(b);
+        assert!((visibility(again) - v).abs() < back[k], "{p}: {again}");
+        let class = match k {
+            0 => 0,
+            1 if v * 255.0 >= 7.0 => 1,
+            _ => 3,
+        };
+        assert_eq!(again & 3, class, "{p}");
+    }
+    assert_eq!([0, 1, 2, 3].map(lit_byte), [1, 0, 0, 0]);
+    assert_eq!([252, 253, 254, 255].map(lit_byte), [253, 251, 255, 255]);
+}
+
+/// One program left on the packed byte would light the tiles of the others wrong.
+#[test]
+fn replacements_give_the_lighting_its_own_byte() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+    if !dir.is_dir() {
+        return;
+    }
+    for (hash, stores, reads) in [
+        ("96ccb14ef981fd85", 4, 8),
+        ("0e64f14fae060d04", 4, 4),
+        ("002e93a6cc2aa355", 2, 2),
+        ("dbdbf36298727135", 2, 2),
+        ("07c93bfb77fecebb", 1, 1),
+        ("b1eb5db361c10621", 2, 0),
+        ("c07823591d4c66c0", 2, 0),
+    ] {
+        let text = std::fs::read_to_string(dir.join(format!("{hash}.compute.hlsl"))).unwrap();
+        let count = |word: &str| {
+            text.lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .filter(|l| l.contains(word))
+                .count()
+        };
+        assert_eq!((count("lit_byte("), count("packed_byte(")), (stores, reads), "{hash}");
+    }
+}

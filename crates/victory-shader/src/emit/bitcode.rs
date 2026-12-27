@@ -133,7 +133,7 @@ enum Const {
 }
 
 /// LLVM binary opcodes (the same codes serve the float forms).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Bin {
     Add = 0,
     Sub = 1,
@@ -165,7 +165,7 @@ impl Bin {
 }
 
 /// `atomicrmw` operations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Rmw {
     Xchg = 0,
     Add = 1,
@@ -179,7 +179,7 @@ pub(crate) enum Rmw {
     UMin = 10,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Cast {
     Trunc = 0,
     ZExt = 1,
@@ -228,7 +228,7 @@ pub(crate) mod pred {
     pub const SLE: u8 = 41;
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Op {
     Bin(Bin, V, V),
     Cast(Cast, V),
@@ -254,7 +254,7 @@ struct Inst {
     op: Op,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Term {
     Br(usize),
     CondBr(V, usize, usize),
@@ -369,6 +369,8 @@ pub(crate) struct Module {
     /// Declared host wave size (e.g. 32 or 64) for `WaveGetLaneIndex` integer
     /// range seeding in [`Module::unsigned_max`].
     wave_size: Option<u32>,
+    /// Radeon compute shared-value placement pass (`opt::values`).
+    pub(crate) place_shared: bool,
 }
 
 impl Default for Module {
@@ -409,6 +411,7 @@ impl Default for Module {
             class_inputs: Vec::new(),
             threads: None,
             wave_size: None,
+            place_shared: false,
         }
     }
 }
@@ -2248,6 +2251,135 @@ impl Module {
         live
     }
 
+    /// Truncates `consts`, `funcs`, and `types` back to saved lengths on pass rollback,
+    /// invalidating any cached fast-lookup slots referencing truncated indices.
+    pub(super) fn rollback_tables(&mut self, consts_len: usize, funcs_len: usize, types_len: usize) {
+        let drop_const = |slot: &mut Option<V>| {
+            if matches!(*slot, Some(V::Const(i)) if (i as usize) >= consts_len) {
+                *slot = None;
+            }
+        };
+        if self.consts.len() > consts_len {
+            for made in self.consts.drain(consts_len..) {
+                self.const_ids.remove(&made);
+            }
+            for slot in &mut self.const_i32_small {
+                drop_const(slot);
+            }
+            drop_const(&mut self.const_i32_neg1);
+            for slot in &mut self.const_i8_small {
+                drop_const(slot);
+            }
+            for slot in &mut self.const_bool {
+                drop_const(slot);
+            }
+            for slot in &mut self.const_f32_hot {
+                drop_const(slot);
+            }
+        }
+        if self.funcs.len() > funcs_len {
+            for f in self.funcs.drain(funcs_len..) {
+                self.func_ids.remove(&f.name);
+            }
+        }
+        let drop_ty = |slot: &mut Option<Ty>| {
+            if matches!(*slot, Some(Ty(i)) if (i as usize) >= types_len) {
+                *slot = None;
+            }
+        };
+        if self.types.len() > types_len {
+            for ty in self.types.drain(types_len..) {
+                self.type_ids.remove(&ty);
+            }
+            drop_ty(&mut self.ty_void);
+            drop_ty(&mut self.ty_i1);
+            drop_ty(&mut self.ty_i8);
+            drop_ty(&mut self.ty_i32);
+            drop_ty(&mut self.ty_f32);
+            drop_ty(&mut self.ty_dimensions);
+            drop_ty(&mut self.ty_res_ret_i32);
+        }
+    }
+
+    fn reachable_graph(&self) -> (Vec<usize>, Vec<Vec<usize>>) {
+        let n = self.blocks.len();
+        let succs = |b: usize| successors(self.blocks[b].term);
+        let mut seen = vec![false; n];
+        let mut post = Vec::new();
+        let mut stack = vec![(0usize, 0usize)];
+        seen[0] = true;
+        while let Some(top) = stack.last_mut() {
+            let (b, k) = *top;
+            top.1 += 1;
+            match succs(b).get(k) {
+                Some(&s) if !seen[s] => {
+                    seen[s] = true;
+                    stack.push((s, 0));
+                }
+                Some(_) => {}
+                None => {
+                    post.push(b);
+                    stack.pop();
+                }
+            }
+        }
+        post.reverse();
+        let rpo = post;
+        let mut preds = vec![Vec::new(); n];
+        for &b in &rpo {
+            for &s in succs(b).iter() {
+                preds[s].push(b);
+            }
+        }
+        (rpo, preds)
+    }
+
+    /// Bypass empty single-predecessor join edges before repairing latches.
+    /// A second edge from the same block could carry a different phi value,
+    /// so leave that triangle intact.
+    pub fn skip_empty_edges(&mut self) {
+        if self.blocks.is_empty() {
+            return;
+        }
+        let (rpo, mut preds) = self.reachable_graph();
+        for edge in rpo.into_iter().skip(1) {
+            let block = &self.blocks[edge];
+            if !block.phis.is_empty() || !block.body.is_empty() {
+                continue;
+            }
+            let Some(Term::Br(target)) = block.term else { continue };
+            let [from] = preds[edge][..] else { continue };
+            if target == edge || from == edge || target == from || preds[target].contains(&from) {
+                continue;
+            }
+            let term = match self.blocks[from].term {
+                Some(Term::Br(t)) => {
+                    debug_assert_eq!(t, edge);
+                    Term::Br(target)
+                }
+                Some(Term::CondBr(c, t, f)) => {
+                    debug_assert_ne!(t == edge, f == edge);
+                    if t == edge { Term::CondBr(c, target, f) } else { Term::CondBr(c, t, target) }
+                }
+                Some(Term::Ret) | None => unreachable!("predecessor must branch"),
+            };
+            self.blocks[from].term = Some(term);
+            for &id in &self.blocks[target].phis {
+                let Op::Phi(incoming) = &mut self.insts[id as usize].op else { unreachable!() };
+                for (_, source) in incoming {
+                    if *source == edge {
+                        *source = from;
+                    }
+                }
+            }
+            let source = preds[target].iter_mut().find(|q| **q == edge).expect("edge into target");
+            *source = from;
+            preds[edge].clear();
+            debug_assert!(!successors(self.blocks[from].term).contains(&edge));
+            self.blocks[edge].term = Some(Term::Ret);
+        }
+    }
+
     /// Gives every loop one latch ([`Self::split_shared_latches`],
     /// [`Self::unify_latches`]) and changes nothing else: no value is
     /// rerouted or left undefined. dxil-spirv's structurizer (vkd3d-proton
@@ -3551,5 +3683,37 @@ mod tests {
         m.single_latches();
         let bytes = m.write();
         assert!(bytes.starts_with(b"BC\xC0\xDE"));
+    }
+
+    #[test]
+    fn skip_empty_edges_bypasses_trampoline_and_rewrites_target_phis() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i32t = m.int(32);
+        let fty = m.func_ty(void, vec![]);
+        m.ptr(fty);
+        let _main = m.function("main", fty, None, true);
+        let entry = m.new_block();
+        let edge_t = m.new_block();
+        let edge_f = m.new_block();
+        let join = m.new_block();
+        let c = m.bool(true);
+        let k1 = m.i32(1);
+        let k2 = m.i32(2);
+        let phi = m.phi(join, i32t);
+        m.terminate(entry, Term::CondBr(c, edge_t, edge_f));
+        m.terminate(edge_t, Term::Br(join));
+        m.terminate(edge_f, Term::Br(join));
+        m.terminate(join, Term::Ret);
+        m.set_phi(phi, vec![(k1, edge_t), (k2, edge_f)]);
+
+        m.skip_empty_edges();
+        // First empty edge is bypassed to `join`; second stays intact because `entry`
+        // already has an edge to `join` (triangle with distinct phi incoming values).
+        assert!(matches!(m.term(entry), Some(Term::CondBr(_, t, f)) if (t == join && f == edge_f) || (t == edge_t && f == join)));
+        let V::Inst(pid) = phi else { unreachable!() };
+        let Op::Phi(inc) = &m.insts[pid as usize].op else { unreachable!() };
+        assert!(inc.iter().any(|&(_, b)| b == entry));
+        assert!(inc.iter().any(|&(_, b)| b == edge_f || b == edge_t));
     }
 }

@@ -363,6 +363,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         | Target::ScreenEffect(_)
         | Target::Hdr
         | Target::AnisotropicFiltering
+        | Target::ShadowSmoothing
         | Target::FullReflections => {
             match text.trim().to_ascii_lowercase().as_str() {
                 "0" | "off" | "false" | "no" => Some(0.0),
@@ -429,6 +430,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureDetail => victory_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::TextureSharpness => victory_gpu::ask_texture_sharpness(value.unwrap_or(0.0) as u32),
         Target::AnisotropicFiltering => victory_gpu::ask_aniso16(value != Some(0.0)),
+        Target::ShadowSmoothing => victory_gpu::shader_replace::ask_smooth_shadows(value != Some(0.0)),
         Target::FullReflections => FULL_REFLECTIONS.store(value == Some(1.0), Ordering::Relaxed),
         Target::ColourFilter => victory_gpu::set_colour_filter(value.is_some_and(|v| v != 0.0)),
         Target::RtPartsOff => victory_gpu::set_rt_parts_off(value.unwrap_or(0.0) as u32),
@@ -566,6 +568,7 @@ fn ours_status(def: &Setting) -> String {
         | Target::FirstPersonFov
         | Target::TextureSharpness
         | Target::AnisotropicFiltering
+        | Target::ShadowSmoothing
         | Target::FullReflections
         | Target::ScreenEffect(_)
         | Target::DrawScale
@@ -658,7 +661,10 @@ pub fn prepare_screen_effects(path: &Path) {
     });
     let file = file::File::parse(text.as_deref().unwrap_or_default());
     for o in options(path, &file) {
-        if matches!(o.def.target, Target::ScreenEffect(_) | Target::AnisotropicFiltering) {
+        if matches!(
+            o.def.target,
+            Target::ScreenEffect(_) | Target::AnisotropicFiltering | Target::ShadowSmoothing
+        ) {
             ours(o.def.target, o.written());
         }
     }
@@ -1064,6 +1070,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TextureDetail
             | Target::TextureSharpness
             | Target::AnisotropicFiltering
+            | Target::ShadowSmoothing
             | Target::FullReflections
             | Target::ColourFilter
             | Target::RtPartsOff
@@ -1116,6 +1123,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TextureDetail
             | Target::TextureSharpness
             | Target::AnisotropicFiltering
+            | Target::ShadowSmoothing
             | Target::FullReflections
             | Target::ColourFilter
             | Target::RtPartsOff

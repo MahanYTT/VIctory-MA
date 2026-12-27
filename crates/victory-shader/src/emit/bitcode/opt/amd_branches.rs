@@ -146,7 +146,7 @@ impl Module {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{FACTS, FOLD};
+    use super::super::{DEAD, FACTS, FOLD};
     use super::*;
     use crate::emit::bitcode::{Attr, Bin};
 
@@ -264,6 +264,45 @@ mod tests {
         ] {
             assert_eq!(AmdBranches::for_shader(true, hash), expected);
             assert_eq!(AmdBranches::for_shader(false, hash), Off);
+        }
+    }
+
+    #[test]
+    fn plain_branch_walk_stops_after_64_negations() {
+        let (mut m, _) = searches(true);
+        let Some(Term::CondBr(c, t, f)) = m.term(0) else {
+            unreachable!()
+        };
+        let yes = m.bool(true);
+        let first = m.bin(0, Bin::Xor, c, yes);
+        let chain = (0..64).fold(first, |v, _| m.bin(0, Bin::Xor, v, yes));
+        m.blocks[0].term = Some(Term::CondBr(chain, t, f));
+        assert!(m.branch_on_plain_conditions());
+        assert!(matches!(m.term(0), Some(Term::CondBr(v, a, b)) if (v, a, b) == (first, t, f)));
+        assert!(m.branch_on_plain_conditions());
+        assert!(matches!(m.term(0), Some(Term::CondBr(v, a, b)) if (v, a, b) == (c, f, t)));
+    }
+
+    #[test]
+    fn final_cleanup_normalizes_late_negations_only_for_plain_branches() {
+        for mode in [AmdBranches::Plain, AmdBranches::Off] {
+            let (mut m, _) = searches(true);
+            let Some(Term::CondBr(c, t, f)) = m.term(0) else {
+                unreachable!()
+            };
+            let yes = m.bool(true);
+            let not = m.bin(0, Bin::Xor, c, yes);
+            m.blocks[0].term = Some(Term::CondBr(not, t, f));
+            m.finish_control_flow(FOLD | DEAD, mode);
+
+            let expected = if mode == AmdBranches::Plain {
+                (c, f, t)
+            } else {
+                (not, t, f)
+            };
+            assert!(matches!(m.term(0), Some(Term::CondBr(v, a, b)) if (v, a, b) == expected));
+            let V::Inst(id) = not else { unreachable!() };
+            assert_eq!(m.blocks[0].body.contains(&id), mode == AmdBranches::Off);
         }
     }
 

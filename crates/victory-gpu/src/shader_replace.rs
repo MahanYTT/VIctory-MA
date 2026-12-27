@@ -42,7 +42,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed};
 
 use victory_shader::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, is_rtas_slot};
 use victory_shader::emit::{
@@ -344,6 +344,37 @@ impl File {
 // system memory on Blackwell with the 616-620 Windows drivers (#552, #576).
 const SHADOW: ReplacementKey = (ReplacementHash(0x191e_caed_66ee_a3b1), "compute");
 
+// Ray-traced local lamp shadow filter (`b1eb5db361c10621.compute.hlsl`), which
+// has a softer 49/81-tap spatial filter (`shaders/smooth/b1eb5db361c10621.compute.hlsl`)
+// compiled at build time by `crates/victory-gpu/build.rs` when `VICTORY_SHADOW_SMOOTHING` is on.
+const LAMP_SHADOWS: ReplacementKey = (ReplacementHash(0xb1eb_5db3_61c1_0621), "compute");
+const LAMP_SHADOWS_FILE: &str = "b1eb5db361c10621.compute.dxil";
+
+/// `0` = unset (fall back to `VICTORY_SHADOW_SMOOTHING`, default on), `1` = off, `2` = on.
+static SMOOTH_SHADOWS_ASKED: AtomicU8 = AtomicU8::new(0);
+
+/// Sets whether ray-traced lamp shadows use the softer built-in filter (`settings.ini`).
+pub fn ask_smooth_shadows(on: bool) {
+    SMOOTH_SHADOWS_ASKED.store(if on { 2 } else { 1 }, Relaxed);
+}
+
+/// Whether ray-traced local lamp shadows above Low use the softer spatial filter
+/// (`VICTORY_SHADOW_SMOOTHING`, default on; `0`/`off`/`false`/`no` turns it off).
+pub(crate) fn smooth_shadows() -> bool {
+    match SMOOTH_SHADOWS_ASKED.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            static ENV: OnceLock<bool> = OnceLock::new();
+            *ENV.get_or_init(|| {
+                !std::env::var_os("VICTORY_SHADOW_SMOOTHING")
+                    .and_then(|v| v.to_str().map(|s| s.trim().to_ascii_lowercase()))
+                    .is_some_and(|v| matches!(v.as_str(), "0" | "false" | "off" | "no"))
+            })
+        }
+    }
+}
+
 // upstream via upstream (radeon-port #51) and upstream (VIctory-MA #1192,
 // RX 7900 GRE on RADV). The portable CS_FormulaOperation uses the
 // null slot and shared constant-buffer view from view_heap_layout.hlsli.
@@ -439,6 +470,8 @@ struct Replacements {
     files: HashMap<ReplacementKey, File>,
     // The folder opens before adapter selection. Only the affected host reads this file.
     shadow_od: OnceLock<Option<File>>,
+    // Built-in smooth lamp shadow filter (`shaders/smooth/b1eb5db361c10621.compute.hlsl`).
+    smooth: OnceLock<Option<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -538,15 +571,22 @@ fn files() -> &'static Replacements {
 pub(crate) fn identity() -> [u8; 32] {
     match FOLDER.get() {
         Some(Ok(files)) => {
-            static CACHE: [[[OnceLock<[u8; 32]>; 2]; 2]; 2] = [
-                [[OnceLock::new(), OnceLock::new()], [OnceLock::new(), OnceLock::new()]],
-                [[OnceLock::new(), OnceLock::new()], [OnceLock::new(), OnceLock::new()]],
+            static CACHE: [[[[OnceLock<[u8; 32]>; 2]; 2]; 2]; 2] = [
+                [
+                    [[OnceLock::new(), OnceLock::new()], [OnceLock::new(), OnceLock::new()]],
+                    [[OnceLock::new(), OnceLock::new()], [OnceLock::new(), OnceLock::new()]],
+                ],
+                [
+                    [[OnceLock::new(), OnceLock::new()], [OnceLock::new(), OnceLock::new()]],
+                    [[OnceLock::new(), OnceLock::new()], [OnceLock::new(), OnceLock::new()]],
+                ],
             ];
             let use_od = crate::host::shadow_od();
             let sharp = sharp_sun_shadows_enabled();
             let promote = victory_shader::emit::promote_bindings_enabled();
-            *CACHE[usize::from(use_od)][usize::from(sharp)][usize::from(promote)]
-                .get_or_init(|| files.identity_with_sharp(use_od, sharp))
+            let smooth = smooth_shadows();
+            *CACHE[usize::from(use_od)][usize::from(sharp)][usize::from(promote)][usize::from(smooth)]
+                .get_or_init(|| files.identity_with_options(use_od, sharp, smooth))
         }
         _ => *blake3::hash(b"no shader replacements").as_bytes(),
     }
@@ -565,6 +605,16 @@ impl Replacements {
     }
 
     fn active_with_sharp(&self, key: ReplacementKey, use_od: bool, sharp_sun_shadows: bool) -> Option<&File> {
+        self.active_with_options(key, use_od, sharp_sun_shadows, smooth_shadows())
+    }
+
+    fn active_with_options(
+        &self,
+        key: ReplacementKey,
+        use_od: bool,
+        sharp_sun_shadows: bool,
+        use_smooth: bool,
+    ) -> Option<&File> {
         let lookup = sharp_sun_shadow_target(key, sharp_sun_shadows);
         let (key, base) = if let Some(found) = self.files.get(&lookup) {
             (lookup, found)
@@ -584,6 +634,27 @@ impl Replacements {
             victory_shader::emit::heap_view_slot(),
         ) {
             return None;
+        }
+        if key == LAMP_SHADOWS
+            && use_smooth
+            && let Some(smooth) = self.smooth.get_or_init(|| {
+                let (_, bytes) = embedded_files("smooth")
+                    .iter()
+                    .find(|&&(n, _)| n == LAMP_SHADOWS_FILE)?;
+                let vpath = PathBuf::from("<embedded>/smooth").join(LAMP_SHADOWS_FILE);
+                match load_bytes(&vpath, LAMP_SHADOWS_FILE, bytes.to_vec(), true) {
+                    Ok((_, file)) => {
+                        tracing::info!(file = %file.path.display(), "shader replacements: using smooth lamp shadows filter");
+                        Some(file)
+                    }
+                    Err(why) => {
+                        tracing::warn!(%why, "shader replacements: smooth lamp shadows filter refused, using default");
+                        None
+                    }
+                }
+            })
+        {
+            return Some(smooth);
         }
         if !(key == SHADOW && use_od && !structured_shadow(&base.bytes)) {
             return Some(base);
@@ -619,10 +690,10 @@ impl Replacements {
 
     #[cfg_attr(not(test), allow(dead_code))]
     fn identity(&self, use_od: bool) -> [u8; 32] {
-        self.identity_with_sharp(use_od, false)
+        self.identity_with_options(use_od, false, false)
     }
 
-    fn identity_with_sharp(&self, use_od: bool, sharp_sun_shadows: bool) -> [u8; 32] {
+    fn identity_with_options(&self, use_od: bool, sharp_sun_shadows: bool, use_smooth: bool) -> [u8; 32] {
         let mut hash = blake3::Hasher::new();
         // A replacement for another adapter must not change even the file
         // count. A missing required sidecar still needs its refusal marker.
@@ -636,7 +707,7 @@ impl Replacements {
             }
         }
         for key in keys {
-            let file = self.active_with_sharp(key, use_od, sharp_sun_shadows);
+            let file = self.active_with_options(key, use_od, sharp_sun_shadows, use_smooth);
             let guarded = self.needs_sidecar(key, use_od);
             if file.is_some() || guarded {
                 selected.push((key, file, guarded));
@@ -938,6 +1009,7 @@ fn read_embedded() -> Result<Replacements, String> {
     Ok(Replacements {
         files,
         shadow_od: OnceLock::new(),
+        smooth: OnceLock::new(),
     })
 }
 
@@ -1167,6 +1239,7 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
     Ok(Replacements {
         files,
         shadow_od: OnceLock::new(),
+        smooth: OnceLock::new(),
     })
 }
 
@@ -2313,6 +2386,7 @@ mod tests {
         let folder = |base, od: Option<u8>| Replacements {
             files: [(SHADOW, file(base)), (pixel, file(3)), (other, file(4))].into(),
             shadow_od: od.map_or_else(OnceLock::new, |byte| OnceLock::from(Some(file(byte)))),
+            smooth: OnceLock::new(),
         };
         let mut portable = folder(1, None);
         let without_face = portable.identity(false);
@@ -2473,6 +2547,7 @@ mod tests {
         let folder = Replacements {
             files: std::collections::HashMap::from([(promoted_key, promoted_file), (plain_key, plain_file)]),
             shadow_od: OnceLock::new(),
+            smooth: OnceLock::new(),
         };
         // With promotions disabled on this thread, the promoted replacement is cleanly
         // bypassed (`None`, zero refusals) while non-promoted replacements stay active.
@@ -2525,7 +2600,7 @@ mod tests {
         for (i, &(from, _)) in super::SUN_SHADOW_SHARP_ALIASES.iter().enumerate() {
             files.insert(from, test_file(100 + i as u8));
         }
-        let rep = Replacements { files, shadow_od: OnceLock::new() };
+        let rep = Replacements { files, shadow_od: OnceLock::new(), smooth: OnceLock::new() };
         for (i, &(from, target)) in super::SUN_SHADOW_SHARP_ALIASES.iter().enumerate() {
             assert_eq!(rep.active_with_sharp(from, false, false).unwrap().bytes, [100 + i as u8]);
             assert_eq!(
@@ -2533,7 +2608,10 @@ mod tests {
                 rep.active_with_sharp(target, false, false).unwrap().bytes,
             );
         }
-        assert_ne!(rep.identity_with_sharp(false, false), rep.identity_with_sharp(false, true));
+        assert_ne!(
+            rep.identity_with_options(false, false, false),
+            rep.identity_with_options(false, true, false),
+        );
 
         // Verify the real embedded bundle has matching `.views` between each reduced-rate
         // tiled sun-shadow shader and its 1-RPP target.
@@ -2544,5 +2622,22 @@ mod tests {
             assert_eq!(src_file.views, dst_file.views, "views mismatch for {} -> {}", from.0, target.0);
             assert_eq!(src_file.heap, dst_file.heap, "heap mismatch for {} -> {}", from.0, target.0);
         }
+    }
+
+    #[test]
+    fn smooth_lamp_shadows_loads_from_embedded_bundle_and_changes_manifest() {
+        let embedded = super::read_embedded().expect("embedded bundle loads");
+        let stock = embedded
+            .active_with_options(super::LAMP_SHADOWS, false, false, false)
+            .expect("stock lamp shadow shader present");
+        let smooth = embedded
+            .active_with_options(super::LAMP_SHADOWS, false, false, true)
+            .expect("smooth lamp shadow shader present");
+        assert_ne!(stock.bytes, smooth.bytes, "smooth lamp filter must differ from stock");
+        assert!(smooth.views.is_empty() && smooth.interface.is_none());
+        assert_ne!(
+            embedded.identity_with_options(false, false, false),
+            embedded.identity_with_options(false, false, true),
+        );
     }
 }

@@ -34,6 +34,10 @@
 //   equivalent reciprocal-free form `abs(mad(-abs_r0, abs(z_bias - d_tap), 1.0f)) < tol` (eliminating 16 SFU rcp).
 // - Center-cell + 1-entry neighbor-cell metadata & atlas-origin cache avoids redundant cell loads & 64-bit divides.
 // - Signed floor-div-by-8 (`nx >> 3`, `nx & 7`), vectorized `Load2`/`Load3`, and reciprocal-free bilateral depth.
+//
+// Departure from the console code: the atlas the lighting reads gets lit_byte of
+// the packed byte (shadow_atlas_byte.hlsli).
+#include "shadow_atlas_byte.hlsli"
 
 ByteAddressBuffer table_lists : register(t252, space1);
 ByteAddressBuffer view_shifts : register(t253, space1);
@@ -170,7 +174,7 @@ void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
     if (radius_u == 0u)
     {
         uint q_cls = min(uint(0.5f + center_cls), 3u);
-        uint packed = (uint(mad(63.0f, sqrt(center_val), 0.5f)) << 2u) | q_cls;
+        uint packed = lit_byte((uint(mad(63.0f, sqrt(center_val), 0.5f)) << 2u) | q_cls);
         out_tex[uint2(out_x, out_y)] = asfloat(uint4(packed, packed, packed, packed));
         xch[lane] = 0u;
         xch_z[lane] = 0.0f;
@@ -503,7 +507,7 @@ void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
         }
 
         uint q_cls = (min_cls == 0.0f) ? 0u : min(uint(0.5f + final_cls), 3u);
-        uint packed = (min(uint(mad(63.0f, sqrt(saturate(asfloat(out_val_u))), 0.5f)), 63u) << 2u) | q_cls;
+        uint packed = lit_byte((min(uint(mad(63.0f, sqrt(saturate(asfloat(out_val_u))), 0.5f)), 63u) << 2u) | q_cls);
         out_tex[uint2(out_x, out_y)] = asfloat(uint4(packed, packed, packed, packed));
     }
 }

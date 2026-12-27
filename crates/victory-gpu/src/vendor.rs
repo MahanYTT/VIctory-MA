@@ -67,6 +67,47 @@ impl GpuFamily {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TranslatorPolicy {
+    pub wine: bool,
+    pub join_edges: bool,
+    pub loop_exit: bool,
+    pub uniform_first_lane: bool,
+    pub kill_exclusions: &'static [u64],
+    pub promoted_cbv_shift: bool,
+}
+
+impl TranslatorPolicy {
+    fn resolve(
+        wine: bool,
+        native_amd: bool,
+        family: GpuFamily,
+        read: impl Fn(&str) -> Result<String, VarError>,
+    ) -> Self {
+        let enabled = |name| read(name).is_ok_and(|v| v.trim() == "1");
+        Self {
+            wine,
+            // Bypass empty join edges on native AMD; keep Wine on original CFG.
+            join_edges: match read("VICTORY_JOIN_EDGES").as_deref().map(str::trim) {
+                Ok("1") => true,
+                Ok("0") => false,
+                _ => native_amd,
+            },
+            loop_exit: enabled("VICTORY_LOOP_EXIT"),
+            uniform_first_lane: enabled("VICTORY_UNIFORM_FIRST_LANE"),
+            // Exclude breakable-glass kill-continuation shader on native RDNA 3/4.
+            kill_exclusions: if native_amd && family != GpuFamily::Rdna2 {
+                &[0xc5d4_ff74_b695_d1f2]
+            } else {
+                &[]
+            },
+            promoted_cbv_shift: read("VICTORY_PROMOTED_CBV_SHIFT").is_ok_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+            }),
+        }
+    }
+}
+
 pub(crate) struct HostPolicy {
     pub vendor: Vendor,
     pub device_id: u32,
@@ -97,6 +138,7 @@ pub(crate) struct HostPolicy {
     pub order_rt_position_copies: bool,
     // Snapshot for reporting. The translator owns this switch and its override.
     pub bvh_fences: bool,
+    pub translator: TranslatorPolicy,
 }
 
 impl HostPolicy {
@@ -169,6 +211,7 @@ impl HostPolicy {
             keep_updatable_rt_whole: nvidia_wine,
             order_rt_position_copies: nvidia_wine,
             bvh_fences: amd,
+            translator: TranslatorPolicy::resolve(wine, amd && !wine, family, &read),
         }
     }
 
@@ -295,6 +338,23 @@ pub(crate) fn init(
         if let Some(max) = wave {
             emit::set_host_max_wave(max);
         }
+        let TranslatorPolicy {
+            wine,
+            join_edges,
+            loop_exit,
+            uniform_first_lane,
+            kill_exclusions,
+            promoted_cbv_shift,
+        } = policy.translator;
+        emit::set_translator_facts(emit::TranslatorFacts {
+            wine,
+            rdna3: policy.family == GpuFamily::Rdna3,
+            join_edges,
+            loop_exit,
+            uniform_first_lane,
+            kill_exclusions,
+            promoted_cbv_shift,
+        });
         policy.bvh_fences = emit::bvh_fences_enabled();
         policy.log();
         policy

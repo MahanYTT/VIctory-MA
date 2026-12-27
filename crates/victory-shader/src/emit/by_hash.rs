@@ -34,6 +34,11 @@
 use crate::dxbc::{Container, FourCC};
 use crate::ir::Reg;
 
+#[path = "by_hash/rr_raw.rs"]
+pub(in crate::emit) mod raw_sites;
+pub use raw_sites::{RR_RAW, RrRaw, rr_raw};
+pub(super) use raw_sites::with_rr_raw;
+
 /// A stretch of one program's code replaced by other code.
 pub(crate) struct Code {
     /// The key: the length in bytes and the FNV-1a (64-bit) of the program's GFX10 code as
@@ -669,6 +674,28 @@ impl OptProfile {
 
 const PROFILES: &[(u64, OptProfile)] = include!("by_hash/profiles.rs");
 
+/// On RDNA 2, sharing lane masks between blocks in the irradiance cache
+/// can make ShadeVerify reject too many probes and Shade take much longer
+/// at night. Keep just those masks local, preserving the other profile choices.
+pub(super) fn local_lane_masks() -> bool {
+    local_lane_masks_for(current_hash(), super::host_is_amd(), super::host_is_rdna2())
+}
+
+fn local_lane_masks_for(hash: u64, amd: bool, rdna2: bool) -> bool {
+    amd && rdna2 && matches!(hash, 0xa53a_7977_fe76_2268 | 0x5a51_983c_7d66_607b)
+}
+
+#[test]
+fn local_lane_masks_only_for_rdna2_irradiance_cache() {
+    for hash in [0xa53a_7977_fe76_2268, 0x5a51_983c_7d66_607b] {
+        assert!(local_lane_masks_for(hash, true, true));
+        assert!(!local_lane_masks_for(hash, true, false));
+        assert!(!local_lane_masks_for(hash, false, true));
+        assert!(!local_lane_masks_for(hash, false, false));
+        assert!(!local_lane_masks_for(hash ^ 1, true, true));
+    }
+}
+
 struct EnvProfiles {
     map: std::collections::HashMap<u64, OptProfile>,
     wildcard: Option<OptProfile>,
@@ -1249,6 +1276,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         any = true;
     }
     any |= feed_water_fallback(&mut f, h);
+    any |= raw_sites::feed_rr_raw(h, &mut f);
     // (tag 7)
     any |= super::sites::feed(h, &mut f);
     // (tag 19) RT fast-path switches affecting listed ray-query programs

@@ -219,6 +219,16 @@ fn replacements() -> PathBuf {
             }
         }
     }
+    let smooth_src = shaders.join("smooth").join("b1eb5db361c10621.compute.hlsl");
+    if smooth_src.is_file() {
+        let smooth_dir = out.join("smooth");
+        std::fs::create_dir_all(&smooth_dir).unwrap_or_else(|e| panic!("{}: {e}", smooth_dir.display()));
+        let smooth_to = smooth_dir.join("b1eb5db361c10621.compute.dxil");
+        let from = modified(&smooth_src);
+        if !modified(&smooth_to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+            jobs.push((smooth_src.as_path(), smooth_to, "cs_6_6", "-O3"));
+        }
+    }
     let stale_wide = out.join("heap-2097152");
     if stale_wide.exists() {
         let _ = std::fs::remove_dir_all(&stale_wide);
@@ -252,7 +262,7 @@ fn emit_embedded_shader_replace(out: &Path) {
          }\n\n\
          pub(super) static EMBEDDED_DIRS: &[EmbeddedDir] = &[\n",
     );
-    for sub in ["", "nvidia-od"] {
+    for sub in ["", "nvidia-od", "smooth"] {
         let dir = if sub.is_empty() { abs_out.clone() } else { abs_out.join(sub) };
         let mut entries: Vec<(String, PathBuf)> = std::fs::read_dir(&dir)
             .into_iter()

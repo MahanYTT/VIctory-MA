@@ -64,6 +64,7 @@ use crate::emit::shader::{
 
 mod amd_branches;
 mod guarded;
+mod values;
 use amd_branches::AmdBranches;
 
 /// Dead-code elimination.
@@ -100,9 +101,6 @@ pub const MODULE: u32 =
     DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | INT_RANGE | IDIOMS | GUARDS | WIDE | DOM_LOADS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
-
-/// Asphalt road material pixel shader hash ([`Module::road_normal_gradients`]).
-const ROAD_MATERIAL: u64 = 0xd4f7_cbbb_f181_e452;
 
 /// Known-bit lattice for the low 4 bits (`0..=15`) of an integer value,
 /// tracking both which bits are known (`known`) and their values (`value`).
@@ -256,6 +254,7 @@ impl WaveUniform {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CseScope {
     AllCrossBlock,
+    LocalLaneMasks,
     NoFixedCrossBlock,
     LocalPressureOps,
     AllBlockLocal,
@@ -1933,6 +1932,21 @@ impl Module {
         }
     }
 
+    /// Estimates exact CFG peak simultaneously live scalar/handle SSA values.
+    fn peak_live_scalars(&self) -> usize {
+        if self.blocks.is_empty() {
+            return 0;
+        }
+        let tree = self.dominator_tree();
+        self.compute_liveness_info(&tree).5
+    }
+
+    fn is_lane_mask(&self, i: u32) -> bool {
+        let inst = &self.insts[i as usize];
+        matches!(inst.op, Op::Bin(Bin::And | Bin::Or | Bin::Xor, ..))
+            && matches!(self.types[inst.ty.0 as usize], TypeDef::Int(1))
+    }
+
     /// Counts distinct descriptor-invariant `createHandleFromHeap` expressions
     /// that `place_descriptors()` would hoist into dominators/preheaders, stopping
     /// once `limit` is reached.
@@ -2292,6 +2306,23 @@ impl Module {
         profile: crate::emit::by_hash::OptProfile,
         branches: AmdBranches,
     ) {
+        self.optimise_with_limits(
+            passes,
+            profile,
+            branches,
+            values::MIN_MERGED,
+            values::MIN_SHARE,
+        );
+    }
+
+    fn optimise_with_limits(
+        &mut self,
+        passes: u32,
+        profile: crate::emit::by_hash::OptProfile,
+        branches: AmdBranches,
+        least_merged: usize,
+        least_share: usize,
+    ) -> bool {
         if passes & DEAD != 0 {
             self.relax_class_products();
             // Drop raw lowering dead dwords before measuring peak live VGPRs in
@@ -2474,6 +2505,9 @@ impl Module {
             }
             self.narrow_raw_loads();
         }
+        // Placement ends with a merge that can expose another negated branch.
+        let placed =
+            self.place_shared && self.place_shared_values(passes, cfg, least_merged, least_share);
         self.finish_control_flow(passes, branches);
         if passes & DEAD != 0 {
             if passes & REUSE != 0
@@ -2510,14 +2544,16 @@ impl Module {
             self.drop_unused_functions();
         }
         // Keep synthesized fine derivatives at their join block after all motion passes.
-        if crate::emit::by_hash::current_hash() == ROAD_MATERIAL {
-            self.road_normal_gradients();
-        }
+        // Shape decides, not a single program hash: matches every road material program
+        // with four branch-local normal reads over two shared coordinate pairs.
+        self.road_normal_gradients();
+        placed
     }
 
-    /// Rewrites the four branch-local normal samples of [`ROAD_MATERIAL`] to
-    /// `sampleGrad` using fine derivatives computed at the dominating join block
-    /// where both parallax-corrected coordinate pairs meet.
+    /// Rewrites the four branch-local normal samples of matching road material pixel
+    /// programs (`PS_TexturedDeferred` and relatives) to `sampleGrad` using fine
+    /// derivatives computed at the dominating join block where both parallax-corrected
+    /// coordinate pairs meet.
     fn road_normal_gradients(&mut self) -> bool {
         let Some(&sample) = self.func_ids.get("dx.op.sample.f32") else {
             return false;
@@ -7882,6 +7918,7 @@ impl Module {
         let fixed = (passes & FIXED != 0).then_some(immutable_reads);
         let regions = (passes & DOM_LOADS != 0 && cfg.dom_loads)
             .then(|| self.memory_regions(&tree, &effects));
+        let local_lane_masks = crate::emit::by_hash::local_lane_masks();
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut uniform = (passes & IDIOMS != 0).then(|| vec![false; self.insts.len()]);
         // Compute loop-aware cross-block wave uniformity only when IDIOMS is active
@@ -8127,6 +8164,7 @@ impl Module {
                     };
                     let keep_local = match cfg.cse {
                         CseScope::AllCrossBlock => false,
+                        CseScope::LocalLaneMasks => self.is_lane_mask(i),
                         CseScope::NoFixedCrossBlock => {
                             class == Effect::Reads || self.is_host_table_or_extract(i)
                         }
@@ -8135,6 +8173,7 @@ impl Module {
                         }
                         CseScope::AllBlockLocal => true,
                     };
+                    let keep_local = keep_local || (local_lane_masks && self.is_lane_mask(i));
                     if keep_local {
                         if let Lookup::Hit(first) = local_known.get_or_insert(&ctx, i)
                             && !kinds_apart(&index_kinds, i, first)
@@ -17817,15 +17856,15 @@ mod pr3145_tests {
     use super::*;
 
     /// `main` with one block and a function of each kind of effect.
-    struct Kit {
-        m: Module,
-        b: usize,
-        pure: V,
-        reads: V,
-        writes: V,
+    pub(super) struct Kit {
+        pub(super) m: Module,
+        pub(super) b: usize,
+        pub(super) pure: V,
+        pub(super) reads: V,
+        pub(super) writes: V,
     }
 
-    fn kit() -> Kit {
+    pub(super) fn kit() -> Kit {
         let mut m = Module::default();
         let i32t = m.int(32);
         let void = m.void();

@@ -101,6 +101,9 @@ pub enum Target {
     TextureSharpness,
     /// Whether anisotropic samplers are raised to 16x: 0 off, 1 on (default).
     AnisotropicFiltering,
+    /// Whether ray-traced local lamp shadows use the softer built-in spatial filter:
+    /// 0 off (console filter), 1 on (default).
+    ShadowSmoothing,
     /// Whether reflections trace on the full grid at every quality level: 0 off, 1 on.
     FullReflections,
     /// Natural-light colour grade on the 3D scene only (`victory_gpu::set_colour_filter`):
@@ -146,6 +149,7 @@ impl Target {
             Target::TextureDetail => Some("full"),
             Target::TextureSharpness => Some("sharp"),
             Target::AnisotropicFiltering => Some("on"),
+            Target::ShadowSmoothing => Some("on"),
             Target::FullReflections => Some("off"),
             Target::ColourFilter => Some("off"),
             Target::RtPartsOff => Some("all on"),
@@ -187,6 +191,7 @@ impl Target {
             | Target::TextureDetail
             | Target::TextureSharpness
             | Target::AnisotropicFiltering
+            | Target::ShadowSmoothing
             | Target::FullReflections
             | Target::ColourFilter
             | Target::RtPartsOff
@@ -817,6 +822,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Start("the title's samplers and pipelines are made with it"),
         env: Some("VICTORY_ANISO_16"),
+    },
+    Setting {
+        key: "shadow_smoothing",
+        page: Page::Picture,
+        label: "Smooth lamp shadows",
+        about: "Softens the grainy edges of ray-traced local lamp shadows above Low using a wider plane-aware spatial filter.",
+        target: Target::ShadowSmoothing,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Start("the shadow filter replacement is selected once at start"),
+        env: Some("VICTORY_SHADOW_SMOOTHING"),
     },
     Setting {
         key: "full_reflections",

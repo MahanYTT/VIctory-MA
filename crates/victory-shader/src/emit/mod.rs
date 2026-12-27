@@ -107,7 +107,7 @@ mod partial_wave_tests;
 #[cfg(test)]
 mod buffer_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{classifier_uint, code_key, rules_for};
+pub use by_hash::{RR_RAW, RrRaw, classifier_uint, code_key, rr_raw, rules_for};
 pub mod sites;
 mod container;
 mod counted;
@@ -619,6 +619,57 @@ pub struct UserData {
     pub dword: u32,
 }
 
+/// Process-wide host/switch translator facts published by the host runtime (`vendor.rs`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TranslatorFacts {
+    pub wine: bool,
+    pub rdna3: bool,
+    pub join_edges: bool,
+    pub loop_exit: bool,
+    pub uniform_first_lane: bool,
+    pub kill_exclusions: &'static [u64],
+    pub promoted_cbv_shift: bool,
+}
+
+static FACTS: std::sync::RwLock<TranslatorFacts> = std::sync::RwLock::new(TranslatorFacts {
+    wine: false,
+    rdna3: false,
+    join_edges: false,
+    loop_exit: false,
+    uniform_first_lane: false,
+    kill_exclusions: &[],
+    promoted_cbv_shift: false,
+});
+
+static SETTINGS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_FACTS: std::cell::Cell<Option<TranslatorFacts>> = const { std::cell::Cell::new(None) };
+}
+
+pub fn settings_generation() -> u64 {
+    SETTINGS_GEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn set_translator_facts(facts: TranslatorFacts) {
+    *FACTS.write().unwrap_or_else(|e| e.into_inner()) = facts;
+    SETTINGS_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+pub(crate) fn translator_facts() -> TranslatorFacts {
+    #[cfg(test)]
+    if let Some(f) = TEST_FACTS.get() {
+        return f;
+    }
+    *FACTS.read().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+pub(crate) fn with_facts<T>(facts: TranslatorFacts, run: impl FnOnce() -> T) -> T {
+    crate::with_translation_setting(&TEST_FACTS, Some(facts), run)
+}
+
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
@@ -652,6 +703,16 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
         }
     }
     first
+}
+
+/// Runs `f` with the five raw reflection programs translated as their raw siblings.
+pub fn with_raw_reflections<R>(raw: RrRaw, f: impl FnOnce() -> R) -> R {
+    by_hash::with_rr_raw(raw, f)
+}
+
+/// Translates a container with raw reflection ray-reconstruction lowering enabled.
+pub fn translate_rr_raw(container: &[u8], raw: RrRaw) -> Result<HostShader, ShaderError> {
+    with_raw_reflections(raw, || translate(container))
 }
 
 /// A pixel variant paired only with a reduced mesh output signature.
@@ -821,7 +882,7 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
         {
             // Every lane goes on past the kills; a program that does not translate so leaves
             // at them, as one that does not translate in the first form does.
-            return match lower::with_kills_going_on(|| {
+            return match with_discard_helpers(by_hash::hash(c), || {
                 translate_structured_with_io(c, native, p, &mut cached_io)
             }) {
                 Err(e) => {
@@ -893,6 +954,39 @@ enum KillsGoOn {
     Named(Vec<u64>),
 }
 
+/// `VICTORY_HELPER_AT_ENTRY`: of the programs translated with every lane going on past the kill,
+/// those that ask `isHelperLane` once at their entry ([`lower::with_helper_at_entry`]).
+/// Unset: only [`RDNA_DISCARD_PROGRAMS`] on native RDNA 3.
+/// `0`/`off`: none. `all`: every one. Otherwise a list of program hashes.
+fn with_discard_helpers<R>(hash: u64, run: impl FnOnce() -> R) -> R {
+    let setting = std::env::var("VICTORY_HELPER_AT_ENTRY").ok();
+    lower::with_kills_going_on(|| {
+        if helper_at_entry_reads(setting.as_deref(), hash) {
+            lower::with_helper_at_entry(run)
+        } else {
+            run()
+        }
+    })
+}
+
+fn helper_at_entry_reads(value: Option<&str>, hash: u64) -> bool {
+    let Some(value) = value.map(str::trim) else {
+        let facts = translator_facts();
+        return facts.rdna3 && !facts.wine && RDNA_DISCARD_PROGRAMS.contains(&hash);
+    };
+    let value = value.to_ascii_lowercase();
+    if KILLS_GO_ON_NONE.contains(&value.as_str()) {
+        return false;
+    }
+    if KILLS_GO_ON_ALL.contains(&value.as_str()) {
+        return true;
+    }
+    value.split(',').any(|h| {
+        let h = h.trim();
+        u64::from_str_radix(h.strip_prefix("0x").unwrap_or(h), 16).is_ok_and(|v| v == hash)
+    })
+}
+
 /// The words for every program and for none, as `VICTORY_KILLS_GO_ON` takes them (case aside).
 const KILLS_GO_ON_ALL: [&str; 5] = ["1", "on", "all", "true", "yes"];
 const KILLS_GO_ON_NONE: [&str; 5] = ["0", "off", "none", "false", "no"];
@@ -957,7 +1051,7 @@ impl KillsGoOn {
     /// is what unset says ([`kills_go_on_default`]).
     fn takes(&self, default: bool, hash: u64) -> bool {
         match self {
-            KillsGoOn::ByHost => default,
+            KillsGoOn::ByHost => default && !translator_facts().kill_exclusions.contains(&hash),
             KillsGoOn::RdnaExclusions => default && !RDNA_DISCARD_PROGRAMS.contains(&hash),
             KillsGoOn::None => false,
             KillsGoOn::All => true,
@@ -1056,6 +1150,36 @@ thread_local! {
     /// Why the last [`translate_built`] on this thread left its killed lanes leaving at the
     /// kill, if it did ([`live_quads_fell_back`]).
     static FELL_BACK: std::cell::Cell<Option<ShaderError>> = const { std::cell::Cell::new(None) };
+    /// Offline placement audit results ([`audit_placement`]).
+    pub(crate) static PLACEMENT_AUDIT: std::cell::RefCell<Option<Vec<Result<(), String>>>> =
+        const { std::cell::RefCell::new(None) };
+    /// Most recent shared-value placement skip ([`take_placement_skip`]).
+    pub(crate) static PLACEMENT_SKIP: std::cell::Cell<Option<(u64, PlacementSkip)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlacementSkip {
+    LoopLimit,
+    Pressure { before: usize, after: usize },
+}
+
+/// Check all placements retained during this offline translation, including retries.
+/// An empty list means no placement was kept. Preserve the enclosing scope on panic.
+pub fn audit_placement<R>(run: impl FnOnce() -> R) -> (R, Vec<Result<(), String>>) {
+    struct Restore(Option<Vec<Result<(), String>>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PLACEMENT_AUDIT.replace(self.0.take());
+        }
+    }
+    let _restore = Restore(PLACEMENT_AUDIT.replace(Some(Vec::new())));
+    (run(), PLACEMENT_AUDIT.take().unwrap())
+}
+
+/// Take the most recent skip for the offline translator's report.
+pub fn take_placement_skip() -> Option<(u64, PlacementSkip)> {
+    PLACEMENT_SKIP.take()
 }
 
 /// Whether the last translation on this thread fell back to killed lanes leaving at the kill,
@@ -2543,5 +2667,32 @@ mod paired_retry_tests {
         }));
         let result = paired_or_refused(Ok(host_shader()), paired, 0x1234, false);
         assert!(matches!(result, Ok(shader) if shader.stage == HwStage::Cs));
+    }
+
+    #[test]
+    fn helper_at_entry_defaults_to_native_rdna3_discard_programs() {
+        let listed = RDNA_DISCARD_PROGRAMS[0];
+        let native_rdna3 = TranslatorFacts { rdna3: true, wine: false, ..Default::default() };
+        let wine_rdna3 = TranslatorFacts { rdna3: true, wine: true, ..Default::default() };
+        with_facts(native_rdna3, || {
+            assert!(helper_at_entry_reads(None, listed));
+            assert!(!helper_at_entry_reads(None, listed ^ 1));
+            assert!(!helper_at_entry_reads(Some("0"), listed));
+            assert!(helper_at_entry_reads(Some("all"), listed ^ 1));
+            assert!(helper_at_entry_reads(Some(&format!("{:#018x}", listed ^ 1)), listed ^ 1));
+        });
+        with_facts(wine_rdna3, || {
+            assert!(!helper_at_entry_reads(None, listed));
+        });
+    }
+
+    #[test]
+    fn by_host_kills_go_on_respects_fact_kill_exclusions() {
+        const EXCLUDED: [u64; 1] = [0xc5d4_ff74_b695_d1f2];
+        with_facts(TranslatorFacts { kill_exclusions: &EXCLUDED, ..Default::default() }, || {
+            assert!(!KillsGoOn::ByHost.takes(true, EXCLUDED[0]));
+            assert!(KillsGoOn::ByHost.takes(true, EXCLUDED[0] ^ 1));
+            assert!(KillsGoOn::All.takes(true, EXCLUDED[0]));
+        });
     }
 }
