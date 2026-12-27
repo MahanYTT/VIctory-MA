@@ -17,7 +17,7 @@ use std::ffi::CStr;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -4554,6 +4554,81 @@ impl UploadRing {
     }
 }
 
+struct CompiledPipelines {
+    mesh_rs: ID3D12RootSignature,
+    pt_rs: ID3D12RootSignature,
+    vs_mesh: Vec<u8>,
+    ps_mesh: Vec<u8>,
+    vs_pt: Vec<u8>,
+    ps_pt: Vec<u8>,
+    depth_psos: [Option<DepthPsos>; 2],
+    exp_rs: ID3D12RootSignature,
+    pso_exp: ID3D12PipelineState,
+    bloom_rs: ID3D12RootSignature,
+    pso_bloom_pre: ID3D12PipelineState,
+    pso_bloom_down: ID3D12PipelineState,
+    pso_bloom_up: ID3D12PipelineState,
+    comp_rs: ID3D12RootSignature,
+    pso_comp: ID3D12PipelineState,
+    bloom_fmt: DXGI_FORMAT,
+}
+
+// SAFETY: D3D12 root signatures and PSOs are free-threaded; transfer is synchronized by `PREWARM`.
+unsafe impl Send for CompiledPipelines {}
+
+enum PrewarmState<T = CompiledPipelines> {
+    Idle,
+    InProgress(usize),
+    Ready { device_ptr: usize, built: Option<T> },
+    Taken,
+}
+
+static PREWARM_STARTED: AtomicBool = AtomicBool::new(false);
+static PREWARM: Mutex<PrewarmState> = Mutex::new(PrewarmState::Idle);
+static PREWARM_DONE: Condvar = Condvar::new();
+
+#[inline]
+fn set_bg_priority(background: bool) {
+    if !background {
+        return;
+    }
+    #[cfg(windows)]
+    // SAFETY: GetCurrentThread returns a valid pseudo-handle for this thread.
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
+fn take_or_build_with<T>(
+    slot: &Mutex<PrewarmState<T>>,
+    cv: &Condvar,
+    device_ptr: usize,
+    build: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        match &*guard {
+            PrewarmState::InProgress(ptr) if *ptr == device_ptr => {
+                guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+            PrewarmState::Ready { device_ptr: ptr, .. } if *ptr == device_ptr => {
+                let prev = std::mem::replace(&mut *guard, PrewarmState::Taken);
+                drop(guard);
+                return match prev {
+                    PrewarmState::Ready { built, .. } => built,
+                    _ => None,
+                };
+            }
+            _ => break,
+        }
+    }
+    drop(guard);
+    build()
+}
+
 struct GpuState {
     device: ID3D12Device,
     mesh_rs: ID3D12RootSignature,
@@ -5124,18 +5199,18 @@ fn pick_bloom_format(device: &ID3D12Device) -> DXGI_FORMAT {
     }
 }
 
-fn init_gpu(device: &ID3D12Device, list: &HostList, depth_inverted: bool) -> Option<GpuState> {
+fn compile_pipelines(device: &ID3D12Device, depth_inverted: bool, background: bool) -> Option<CompiledPipelines> {
     let (vs_mesh, ps_mesh, vs_pt, ps_pt, cs_exp, cs_bpre, cs_bdown, cs_bup, cs_comp) =
         std::thread::scope(|sc| {
-            let j_vsm = sc.spawn(|| compile_stage(MESH_HLSL, s!("vs_main"), s!("vs_5_0"), "mesh_vs"));
-            let j_psm = sc.spawn(|| compile_stage(MESH_HLSL, s!("ps_main"), s!("ps_5_0"), "mesh_ps"));
-            let j_vsp = sc.spawn(|| compile_stage(PARTICLE_HLSL, s!("vs_main"), s!("vs_5_0"), "particle_vs"));
-            let j_psp = sc.spawn(|| compile_stage(PARTICLE_HLSL, s!("ps_main"), s!("ps_5_0"), "particle_ps"));
-            let j_exp = sc.spawn(|| compile_stage(EXPOSURE_HLSL, s!("main"), s!("cs_5_0"), "exposure_cs"));
-            let j_bpr = sc.spawn(|| compile_stage(BLOOM_PREFILTER_HLSL, s!("main"), s!("cs_5_0"), "bloom_prefilter_cs"));
-            let j_bdn = sc.spawn(|| compile_stage(BLOOM_DOWN_HLSL, s!("main"), s!("cs_5_0"), "bloom_down_cs"));
-            let j_bup = sc.spawn(|| compile_stage(BLOOM_UP_HLSL, s!("main"), s!("cs_5_0"), "bloom_up_cs"));
-            let j_cmp = sc.spawn(|| compile_stage(COMPOSITE_HLSL, s!("main"), s!("cs_5_0"), "composite_cs"));
+            let j_vsm = sc.spawn(|| { set_bg_priority(background); compile_stage(MESH_HLSL, s!("vs_main"), s!("vs_5_0"), "mesh_vs") });
+            let j_psm = sc.spawn(|| { set_bg_priority(background); compile_stage(MESH_HLSL, s!("ps_main"), s!("ps_5_0"), "mesh_ps") });
+            let j_vsp = sc.spawn(|| { set_bg_priority(background); compile_stage(PARTICLE_HLSL, s!("vs_main"), s!("vs_5_0"), "particle_vs") });
+            let j_psp = sc.spawn(|| { set_bg_priority(background); compile_stage(PARTICLE_HLSL, s!("ps_main"), s!("ps_5_0"), "particle_ps") });
+            let j_exp = sc.spawn(|| { set_bg_priority(background); compile_stage(EXPOSURE_HLSL, s!("main"), s!("cs_5_0"), "exposure_cs") });
+            let j_bpr = sc.spawn(|| { set_bg_priority(background); compile_stage(BLOOM_PREFILTER_HLSL, s!("main"), s!("cs_5_0"), "bloom_prefilter_cs") });
+            let j_bdn = sc.spawn(|| { set_bg_priority(background); compile_stage(BLOOM_DOWN_HLSL, s!("main"), s!("cs_5_0"), "bloom_down_cs") });
+            let j_bup = sc.spawn(|| { set_bg_priority(background); compile_stage(BLOOM_UP_HLSL, s!("main"), s!("cs_5_0"), "bloom_up_cs") });
+            let j_cmp = sc.spawn(|| { set_bg_priority(background); compile_stage(COMPOSITE_HLSL, s!("main"), s!("cs_5_0"), "composite_cs") });
             (
                 j_vsm.join().ok().flatten(),
                 j_psm.join().ok().flatten(),
@@ -5199,12 +5274,30 @@ fn init_gpu(device: &ID3D12Device, list: &HostList, depth_inverted: bool) -> Opt
     // (the opposite polarity compiles lazily on demand if ever needed).
     let (active_psos, pso_exp, pso_bloom_pre, pso_bloom_down, pso_bloom_up, pso_comp) =
         std::thread::scope(|sc| {
-            let j_dp = sc.spawn(|| build_depth_psos(device, &mesh_rs, &pt_rs, &vs_mesh, &ps_mesh, &vs_pt, &ps_pt, depth_inverted));
-            let j_exp = sc.spawn(|| make_cs_pso(device, &exp_rs, &cs_exp));
-            let j_bpr = sc.spawn(|| make_cs_pso(device, &bloom_rs, &cs_bpre));
-            let j_bdn = sc.spawn(|| make_cs_pso(device, &bloom_rs, &cs_bdown));
-            let j_bup = sc.spawn(|| make_cs_pso(device, &bloom_rs, &cs_bup));
-            let j_cmp = sc.spawn(|| make_cs_pso(device, &comp_rs, &cs_comp));
+            let j_dp = sc.spawn(|| {
+                set_bg_priority(background);
+                build_depth_psos(device, &mesh_rs, &pt_rs, &vs_mesh, &ps_mesh, &vs_pt, &ps_pt, depth_inverted)
+            });
+            let j_exp = sc.spawn(|| {
+                set_bg_priority(background);
+                make_cs_pso(device, &exp_rs, &cs_exp)
+            });
+            let j_bpr = sc.spawn(|| {
+                set_bg_priority(background);
+                make_cs_pso(device, &bloom_rs, &cs_bpre)
+            });
+            let j_bdn = sc.spawn(|| {
+                set_bg_priority(background);
+                make_cs_pso(device, &bloom_rs, &cs_bdown)
+            });
+            let j_bup = sc.spawn(|| {
+                set_bg_priority(background);
+                make_cs_pso(device, &bloom_rs, &cs_bup)
+            });
+            let j_cmp = sc.spawn(|| {
+                set_bg_priority(background);
+                make_cs_pso(device, &comp_rs, &cs_comp)
+            });
             (
                 j_dp.join().ok().flatten(),
                 j_exp.join().ok().flatten(),
@@ -5218,6 +5311,109 @@ fn init_gpu(device: &ID3D12Device, list: &HostList, depth_inverted: bool) -> Opt
         (active_psos?, pso_exp?, pso_bloom_pre?, pso_bloom_down?, pso_bloom_up?, pso_comp?);
     let mut depth_psos: [Option<DepthPsos>; 2] = [None, None];
     depth_psos[usize::from(depth_inverted)] = Some(active_psos);
+    let bloom_fmt = pick_bloom_format(device);
+
+    Some(CompiledPipelines {
+        mesh_rs,
+        pt_rs,
+        vs_mesh,
+        ps_mesh,
+        vs_pt,
+        ps_pt,
+        depth_psos,
+        exp_rs,
+        pso_exp,
+        bloom_rs,
+        pso_bloom_pre,
+        pso_bloom_down,
+        pso_bloom_up,
+        comp_rs,
+        pso_comp,
+        bloom_fmt,
+    })
+}
+
+/// Pre-compiles worldprops FXC shaders, root signatures, and reverse-Z D3D12 PSOs
+/// on a low-priority background thread once startup pipeline loading finishes,
+/// eliminating the ~1-2 s cold-compile freeze on the first in-world emote/VFX.
+/// Upload rings and scratch targets stay unallocated until worldprops actually renders.
+pub(crate) fn prewarm_async() {
+    if !enabled() || GPU_FAILED.load(Relaxed) {
+        return;
+    }
+    if PREWARM_STARTED.compare_exchange(false, true, AcqRel, Relaxed).is_err() {
+        return;
+    }
+    let Some(host) = crate::host::host() else {
+        PREWARM_STARTED.store(false, Release);
+        return;
+    };
+    let device = host.device.clone();
+    let device_ptr = device.as_raw() as usize;
+    {
+        let mut guard = PREWARM.lock().unwrap_or_else(|e| e.into_inner());
+        if !matches!(*guard, PrewarmState::Idle) {
+            return;
+        }
+        *guard = PrewarmState::InProgress(device_ptr);
+    }
+    let spawned = std::thread::Builder::new()
+        .name("victory-wp-warm".into())
+        .spawn(move || {
+            set_bg_priority(true);
+            let t0 = std::time::Instant::now();
+            let built = compile_pipelines(&device, true, true);
+            let ok = built.is_some();
+            {
+                let mut guard = PREWARM.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = PrewarmState::Ready { device_ptr, built };
+            }
+            PREWARM_DONE.notify_all();
+            tracing::info!(
+                elapsed_ms = t0.elapsed().as_millis() as u64,
+                ok,
+                "worldprops: shaders and pipelines prewarmed asynchronously"
+            );
+        });
+    if let Err(e) = spawned {
+        {
+            let mut guard = PREWARM.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = PrewarmState::Idle;
+        }
+        PREWARM_DONE.notify_all();
+        PREWARM_STARTED.store(false, Release);
+        tracing::warn!(error = %e, "worldprops: failed to spawn async prewarm thread");
+    }
+}
+
+fn init_gpu(device: &ID3D12Device, list: &HostList, depth_inverted: bool) -> Option<GpuState> {
+    let device_ptr = device.as_raw() as usize;
+    let CompiledPipelines {
+        mesh_rs,
+        pt_rs,
+        vs_mesh,
+        ps_mesh,
+        vs_pt,
+        ps_pt,
+        mut depth_psos,
+        exp_rs,
+        pso_exp,
+        bloom_rs,
+        pso_bloom_pre,
+        pso_bloom_down,
+        pso_bloom_up,
+        comp_rs,
+        pso_comp,
+        bloom_fmt,
+    } = take_or_build_with(&PREWARM, &PREWARM_DONE, device_ptr, || {
+        compile_pipelines(device, depth_inverted, false)
+    })?;
+    let slot = usize::from(depth_inverted);
+    if depth_psos[slot].is_none() {
+        depth_psos[slot] = Some(build_depth_psos(
+            device, &mesh_rs, &pt_rs, &vs_mesh, &ps_mesh, &vs_pt, &ps_pt, depth_inverted,
+        )?);
+    }
 
     let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
         Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -5310,7 +5506,6 @@ fn init_gpu(device: &ID3D12Device, list: &HostList, depth_inverted: bool) -> Opt
         tracing::warn!("worldprops: static CPU SRV heap creation failed");
         return None;
     };
-    let bloom_fmt = pick_bloom_format(device);
 
     let white_img = DecodedImage { width: 1, height: 1, rgba: vec![255, 255, 255, 255] };
     let black_img = DecodedImage { width: 1, height: 1, rgba: vec![0, 0, 0, 255] };
@@ -7923,6 +8118,50 @@ mod tests {
             }
             let _ = windows::Win32::Foundation::CloseHandle(evt);
         }
+    }
+
+    #[test]
+    fn prewarm_state_matches_device_and_waits_for_in_progress() {
+        let slot = Arc::new(Mutex::new(PrewarmState::<u32>::Ready {
+            device_ptr: 0x1000,
+            built: Some(42),
+        }));
+        let cv = Arc::new(Condvar::new());
+
+        // Different device pointer must not consume the cached result.
+        let mut built_other = false;
+        let other = take_or_build_with(&slot, &cv, 0x2000, || {
+            built_other = true;
+            Some(99)
+        });
+        assert_eq!(other, Some(99));
+        assert!(built_other);
+
+        // Matching device pointer consumes the prewarmed value once without rebuilding.
+        let mut built_match = false;
+        let hit = take_or_build_with(&slot, &cv, 0x1000, || {
+            built_match = true;
+            Some(7)
+        });
+        assert_eq!(hit, Some(42));
+        assert!(!built_match);
+
+        // Once taken, subsequent callers fall back to building directly.
+        let after = take_or_build_with(&slot, &cv, 0x1000, || Some(7));
+        assert_eq!(after, Some(7));
+
+        // Matching `InProgress` blocks until background work publishes `Ready`.
+        *slot.lock().unwrap() = PrewarmState::InProgress(0x3000);
+        let slot_bg = Arc::clone(&slot);
+        let cv_bg = Arc::clone(&cv);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            *slot_bg.lock().unwrap() = PrewarmState::Ready { device_ptr: 0x3000, built: Some(123) };
+            cv_bg.notify_all();
+        });
+        let waited = take_or_build_with(&slot, &cv, 0x3000, || panic!("should reuse in-progress prewarm"));
+        assert_eq!(waited, Some(123));
+        handle.join().unwrap();
     }
 }
 

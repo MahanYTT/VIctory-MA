@@ -2896,6 +2896,7 @@ fn progress(baseline: ProgressCounts) {
                         "pipelines: startup queue drained, switching to steady workers"
                     );
                     super::shed_dxil();
+                    crate::worldprops::prewarm_async();
                 }
                 if !HOLD.load(Ordering::Relaxed) {
                     batch_from = FINISHED.load(Ordering::Relaxed);

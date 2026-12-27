@@ -4242,7 +4242,7 @@ float plane(float4 p : SV_Position) : SV_Depth {
 
 /// Views of twins the pass reads, in a heap of ours used as a ring.
 /// One SRV covers the full mip/slice range of a `record_plane_pass` call (instead of
-/// one per slice*mip), and 2048 slots provide deep headroom across `LATE_MOST` flights.
+/// one per slice*mip), and 2048 slots provide deep headroom across in-flight lists (`late_most()`).
 const PLANE_VIEWS: u32 = 2048;
 
 /// What the pass draws with: the heap of its views of twins, and per kind
@@ -7435,7 +7435,7 @@ impl Drop for Deferred {
 ///    bottom-of-pipe write is known to satisfy, at an address a flight may
 ///    write ([`late_met`]);
 /// 5. the title blocks on a fence without an event;
-/// 6. the flights hold [`LATE_MOST`] host lists: it waits until there are
+/// 6. the flights hold [`late_most`] host lists: it waits until there are
 ///    fewer, not until there are none.
 ///
 /// What the title is told (bottom-of-pipe writes, fence values) is told
@@ -7673,16 +7673,27 @@ fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> Option<usize>
     Some(line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len()))
 }
 
-/// The most host lists in the air before the submitting thread waits for
-/// fewer (128 stopped the submitting thread twice a frame for 92-103 ms in
-/// all while the card stood idle 64-113 ms a frame, in three runs;
-/// 32 settled the flights three times a
-/// frame in one run and 64 still 1.3-1.7 times in another, with 12,919 tables
-/// asked and none refused; watch "tables asked, N refused"): their dynamic
-/// descriptor slots, upload
-/// memory and scratch chunks are held until then, and a frame's lists held
-/// all at once ran the slots out before.
-const LATE_MOST: usize = 256;
+/// Default ceiling on host lists in the air before the submitting thread waits
+/// for fewer (`VICTORY_LATE_MOST`, clamped `64..=512`).
+///
+/// 128 stopped the submitting thread twice a frame for 92-103 ms while the card
+/// stood idle 64-113 ms a frame; 256 allowed only ~1.2 frames of heavy city work
+/// (~212-214 lists/frame across 8 submissions), stalling `victory-submit-ahead`
+/// on Submission 2 of frame N+1 whenever frame N overlapped on the GPU (such as
+/// under 3x DLSS Frame Generation). 384 allows ~1.8 frames in flight while
+/// keeping dynamic descriptor usage well under `SINGLES` (196,608; observed 44%
+/// peak at 213 lists) and `PLANE_VIEWS` (2,048).
+const DEFAULT_LATE_MOST: usize = 384;
+
+fn parse_late_most(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(DEFAULT_LATE_MOST, |n| n.clamp(64, 512))
+}
+
+fn late_most() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| parse_late_most(std::env::var("VICTORY_LATE_MOST").ok().as_deref()))
+}
 
 /// Per host copy, the ranges a submission's shaders may write, as declared
 /// (address, end).
@@ -9891,7 +9902,7 @@ fn boost_mmcss_games() -> MmcssGuard {
 /// on the line's lock and [`LINE_LANDED`], and takes the whole list at
 /// once; it is the only thread that takes from it, so nothing is given
 /// back twice. No one waits for the list to drain: the count of lists in
-/// the air ([`LATE_MOST`]) leaves landed lists out. It never ends; the
+/// the air ([`late_most`]) leaves landed lists out. It never ends; the
 /// process ends it.
 fn lander() {
     frame_thread();
@@ -14180,6 +14191,7 @@ impl Host {
             crate::list::recycle(lists, &order);
             return None;
         };
+        let limit = late_most();
         let most = {
             let mut line = line();
             let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
@@ -14219,7 +14231,7 @@ impl Host {
                 sent_at: sent.sent_at,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
-            *flying >= LATE_MOST
+            *flying >= limit
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
@@ -14234,7 +14246,7 @@ impl Host {
         };
         if most {
             // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
+            relay_wait(WHY_MOST, |line| line.lists < limit);
         } else {
             LINE_MOVED.notify_one();
         }
@@ -24142,5 +24154,14 @@ mod removal_report_tests {
         assert!(!is_tdr_removal_hr(S_OK));
         assert!(!is_tdr_removal_hr(E_INVALIDARG));
         assert!(!is_tdr_removal_hr(E_OUTOFMEMORY));
+    }
+
+    #[test]
+    fn late_most_defaults_to_384_and_clamps_bounds() {
+        assert_eq!(parse_late_most(None), 384);
+        assert_eq!(parse_late_most(Some("invalid")), 384);
+        assert_eq!(parse_late_most(Some("16")), 64);
+        assert_eq!(parse_late_most(Some(" 256 ")), 256);
+        assert_eq!(parse_late_most(Some("9999")), 512);
     }
 }

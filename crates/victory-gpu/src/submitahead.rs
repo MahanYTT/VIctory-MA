@@ -361,8 +361,9 @@ fn thin_started() -> bool {
 /// Enqueues `work` in FIFO order into Stage 1 (`victory-thin-drain`).
 fn push_thin(work: ThinWork) {
     if !thin_started() {
-        let next = run_thin_stage(work);
+        let (next, keep) = run_thin_stage(work);
         push(next);
+        drop(keep);
         return;
     }
     let mut line = thin_lock();
@@ -493,19 +494,19 @@ fn wait_all(why: Drain) {
     }
 }
 
-fn run_thin_stage(work: ThinWork) -> Work {
+fn run_thin_stage(work: ThinWork) -> (Work, Option<crate::list::ThinKeep>) {
     match work {
         ThinWork::ThinLists { queue, batch } => {
             let began = Instant::now();
-            let ahead = crate::queue::prepare_thin_ahead(queue, batch);
+            let (ahead, keep) = crate::queue::prepare_thin_ahead(queue, batch);
             add(THIN_RUN_US, began.elapsed().as_micros() as u64);
-            Work::Lists(ahead)
+            (Work::Lists(ahead), Some(keep))
         }
-        ThinWork::Lists(ahead) => Work::Lists(ahead),
-        ThinWork::Signal { queue, fence, value } => Work::Signal { queue, fence, value },
-        ThinWork::Wait { queue, fence, value } => Work::Wait { queue, fence, value },
+        ThinWork::Lists(ahead) => (Work::Lists(ahead), None),
+        ThinWork::Signal { queue, fence, value } => (Work::Signal { queue, fence, value }, None),
+        ThinWork::Wait { queue, fence, value } => (Work::Wait { queue, fence, value }, None),
         #[cfg(test)]
-        ThinWork::Stage1(call) => call(),
+        ThinWork::Stage1(call) => (call(), None),
     }
 }
 
@@ -560,16 +561,19 @@ fn thin_worker() {
             THIN_SPACE.notify_all();
         }
         for (work, _at) in batch.drain(..) {
-            let next = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_thin_stage(work))) {
-                Ok(next) => next,
+            let (next, keep) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_thin_stage(work))) {
+                Ok(out) => out,
                 Err(_) => {
                     tracing::error!("submit ahead (VICTORY_SUBMIT_AHEAD_THIN): a queued call panicked on victory-thin-drain; aborting");
                     std::process::abort();
                 }
             };
-            // Enqueue into Stage 2 BEFORE publishing `THIN_DONE` so any caller
-            // observing `THIN_DONE >= target` is guaranteed to see the item in Stage 2.
+            // Enqueue into Stage 2 BEFORE recycling `keep` and publishing `THIN_DONE`
+            // so `victory-submit-ahead` begins host prep immediately in parallel while
+            // `ThinKeep::drop` returns back-lists to `BACKS`, and callers observing
+            // `THIN_DONE >= target` still see both the Stage-2 handoff and recycled shells.
             push(next);
+            drop(keep);
             let done = THIN_DONE.0.fetch_add(1, SeqCst) + 1;
             if done >= THIN_DRAIN_MIN.0.load(SeqCst) {
                 let mut line = thin_lock();

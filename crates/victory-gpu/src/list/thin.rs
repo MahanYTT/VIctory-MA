@@ -862,10 +862,17 @@ fn work_key(r: &Recording, by_size: bool) -> (bool, u64) {
     (r.kind != 0, if by_size { r.remaining_work() } else { 0 })
 }
 
+// Drain earlier submissions before later submissions so `victory-thin-drain`
+// never stalls head-of-line behind larger recordings from a future submission,
+// while preserving LPT (largest-first) scheduling within each submission.
+fn required_key(r: &Recording, by_size: bool) -> (u64, std::cmp::Reverse<(bool, u64)>) {
+    (r.submit_seq.load(Acquire), std::cmp::Reverse(work_key(r, by_size)))
+}
+
 fn take_required(ready: &mut VecDeque<Arc<Recording>>, by_size: bool) -> Option<Arc<Recording>> {
     let (index, _) = ready.iter().enumerate()
         .filter(|(_, r)| r.required.load(Acquire))
-        .min_by_key(|(_, r)| std::cmp::Reverse(work_key(r, by_size)))?;
+        .min_by_key(|(_, r)| required_key(r, by_size))?;
     ready.remove(index)
 }
 
@@ -884,8 +891,17 @@ fn handoff(
     current: &Arc<Recording>,
     by_size: bool,
 ) -> Option<Arc<Recording>> {
-    if current.required.load(Acquire) || current.waiters.load(Acquire) != 0 {
+    if current.waiters.load(Acquire) != 0 {
         return None;
+    }
+    if current.required.load(Acquire) {
+        let current_seq = current.submit_seq.load(Acquire);
+        let (index, _) = ready.iter().enumerate()
+            .filter(|(_, r)| r.required.load(Acquire) && r.submit_seq.load(Acquire) < current_seq)
+            .min_by_key(|(_, r)| required_key(r, by_size))?;
+        let next = ready.remove(index)?;
+        ready.push_back(current.clone());
+        return Some(next);
     }
     let next = take_required(ready, by_size)?;
     ready.push_back(current.clone());
@@ -1316,6 +1332,26 @@ const BACKS_MOST: usize = 48;
 /// `[0]` direct, `[1]` compute (`kind == 2`).
 static BACKS: [Mutex<Vec<usize>>; 2] = [Mutex::new(Vec::new()), Mutex::new(Vec::new())];
 
+/// Monotonic submission batch sequence number for cross-submission FIFO priority.
+static NEXT_SUBMIT_SEQ: AtomicU64 = AtomicU64::new(1);
+/// Sequence number of the batch `victory-thin-drain` is currently draining (`0` when idle).
+static ACTIVE_DRAIN_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct ActiveDrainGuard(u64);
+
+impl ActiveDrainGuard {
+    fn enter(seq: u64) -> Self {
+        ACTIVE_DRAIN_SEQ.store(seq, Release);
+        Self(seq)
+    }
+}
+
+impl Drop for ActiveDrainGuard {
+    fn drop(&mut self) {
+        let _ = ACTIVE_DRAIN_SEQ.compare_exchange(self.0, 0, AcqRel, Relaxed);
+    }
+}
+
 /// A title list's calls, handed over in chunks, and the list of ours they
 /// are made on.
 pub(crate) struct Recording {
@@ -1325,6 +1361,8 @@ pub(crate) struct Recording {
     done: AtomicBool,
     /// Set before submission closes this recording. A reset gets a fresh one.
     required: AtomicBool,
+    /// Submission sequence number (`u64::MAX` while unsubmitted).
+    submit_seq: AtomicU64,
     /// Number of threads currently waiting on [`Self::moved`]; avoids calling
     /// `Condvar::notify_all()` on every chunk when no submitter is waiting.
     waiters: std::sync::atomic::AtomicU32,
@@ -1437,6 +1475,7 @@ impl Recording {
             }),
             done: AtomicBool::new(false),
             required: AtomicBool::new(false),
+            submit_seq: AtomicU64::new(u64::MAX),
             waiters: std::sync::atomic::AtomicU32::new(0),
             back_ptr: std::sync::atomic::AtomicUsize::new(0),
             moved: Condvar::new(),
@@ -1645,10 +1684,16 @@ impl Recording {
                                 return None;
                             }
                         }
+                        let should_check_handoff = if !self.required.load(Acquire) {
+                            true
+                        } else {
+                            let active_seq = ACTIVE_DRAIN_SEQ.load(Acquire);
+                            active_seq != 0 && self.submit_seq.load(Acquire) > active_seq
+                        };
                         if worker
                             && SUBMITTING.load(Acquire) != 0
                             && completed.is_multiple_of(WORKER_QUANTUM)
-                            && !self.required.load(Acquire)
+                            && should_check_handoff
                             && inner.has_pending()
                             && !wake
                             && let Ok(mut ready) = READY.try_lock()
@@ -2040,7 +2085,8 @@ fn promote_pending(
 /// Promotes all still-queued recordings in `pending` AND inserts any
 /// `newly_ready` recordings (closed in this submission batch without prior
 /// scheduling) largest-first to the front of `READY` under a single lock
-/// acquisition (`VICTORY_SUBMIT_AHEAD_THIN`).
+/// acquisition (`VICTORY_SUBMIT_AHEAD_THIN`), keeping any earlier-submission
+/// required recordings ahead of later submissions.
 fn promote_and_enqueue_pending(
     pending: &mut [Arc<Recording>],
     newly_ready: Vec<Arc<Recording>>,
@@ -2050,6 +2096,11 @@ fn promote_and_enqueue_pending(
     if pending.len() > 1 && (by_size || pending.iter().any(|r| r.kind != 0)) {
         pending.sort_by_cached_key(|r| std::cmp::Reverse(work_key(r, by_size)));
     }
+    let batch_min_seq = pending
+        .iter()
+        .map(|r| r.submit_seq.load(Acquire))
+        .min()
+        .unwrap_or(u64::MAX);
     let has_new = !newly_ready.is_empty();
     if pending.len() >= 16 || has_new {
         let mut ranks = crate::host::FastMap::default();
@@ -2069,6 +2120,7 @@ fn promote_and_enqueue_pending(
                 extra.push(rec);
             }
         }
+        let mut earlier: smallvec::SmallVec<[Arc<Recording>; 8]> = smallvec::SmallVec::new();
         let mut ready = held(queue);
         if !ready.queue.is_empty() {
             for _ in 0..ready.queue.len() {
@@ -2078,6 +2130,11 @@ fn promote_and_enqueue_pending(
                     && slots[rank].is_none()
                 {
                     slots[rank] = Some(rec);
+                } else if batch_min_seq != u64::MAX
+                    && rec.required.load(Acquire)
+                    && rec.submit_seq.load(Acquire) < batch_min_seq
+                {
+                    earlier.push(rec);
                 } else {
                     ready.queue.push_back(rec);
                 }
@@ -2092,12 +2149,25 @@ fn promote_and_enqueue_pending(
             ready.queue.push_front(rec);
             count += 1;
         }
+        for rec in earlier.into_iter().rev() {
+            ready.queue.push_front(rec);
+        }
         return count.min(ready.idle);
     }
     let mut promoted = smallvec::SmallVec::<[Arc<Recording>; 8]>::new();
+    let mut earlier = smallvec::SmallVec::<[Arc<Recording>; 8]>::new();
     let mut ready = held(queue);
     if ready.queue.is_empty() {
         return 0;
+    }
+    if batch_min_seq != u64::MAX {
+        while let Some(front) = ready.queue.front() {
+            if front.required.load(Acquire) && front.submit_seq.load(Acquire) < batch_min_seq {
+                earlier.push(ready.queue.pop_front().unwrap());
+            } else {
+                break;
+            }
+        }
     }
     for rec in pending {
         if !rec.done()
@@ -2111,16 +2181,20 @@ fn promote_and_enqueue_pending(
     for r in promoted.into_iter().rev() {
         ready.queue.push_front(r);
     }
+    for r in earlier.into_iter().rev() {
+        ready.queue.push_front(r);
+    }
     count.min(ready.idle)
 }
 
 /// Detached thin-list recordings taken on the title thread at
-/// `ExecuteCommandLists` and drained asynchronously on `victory-submit-ahead`
+/// `ExecuteCommandLists` and drained asynchronously on `victory-thin-drain`
 /// (`VICTORY_SUBMIT_AHEAD_THIN`).
 pub(crate) struct ThinBatch {
     slots: Vec<Arc<Recording>>,
     pending: Vec<Arc<Recording>>,
     priority: Option<Submission>,
+    seq: u64,
     thin_t0: std::time::Instant,
     closed_us: u64,
     lists: usize,
@@ -2132,19 +2206,64 @@ impl ThinBatch {
     }
 }
 
-/// Keeps the submitted [`Recording`]s alive while `victory-submit-ahead`
+/// Keeps the submitted [`Recording`]s alive while `victory-thin-drain`
 /// detaches their translated back-lists and hands DLSS-FG inputs over.
-pub(crate) struct ThinKeep(#[allow(dead_code)] Vec<Arc<Recording>>);
+/// Dropping batches back-list recycling into [`BACKS`] under at most two locks.
+pub(crate) struct ThinKeep(Vec<Arc<Recording>>);
 
-/// Closes every thin front in `lists`, marks incomplete recordings `required`,
-/// promotes them largest-first to the front of [`READY`], and wakes idle
-/// workers — returning immediately without blocking the title thread on
-/// translation. Returns `None` if any list in `lists` is not a thin front.
+impl Drop for ThinKeep {
+    fn drop(&mut self) {
+        let mut to_pool: [smallvec::SmallVec<[usize; 32]>; 2] =
+            [smallvec::SmallVec::new(), smallvec::SmallVec::new()];
+        for mut arc in self.0.drain(..) {
+            if let Some(rec) = Arc::get_mut(&mut arc) {
+                let inner = rec.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+                if inner.back != 0 {
+                    if *rec.abandoned.get_mut() {
+                        crate::dlssfg::discard_recording(inner.back as This);
+                    }
+                    if !inner.closed {
+                        super::close(inner.back as This);
+                    }
+                    super::release_back(inner.back as This);
+                    let pool = usize::from(compute_for(rec.kind));
+                    to_pool[pool].push(std::mem::take(&mut inner.back));
+                }
+            }
+        }
+        for (pool, backs) in to_pool.into_iter().enumerate() {
+            if backs.is_empty() {
+                continue;
+            }
+            let mut overflow: smallvec::SmallVec<[usize; 16]> = smallvec::SmallVec::new();
+            {
+                let mut kept = held(&BACKS[pool]);
+                for back in backs {
+                    if kept.len() < BACKS_MOST {
+                        kept.push(back);
+                    } else {
+                        overflow.push(back);
+                    }
+                }
+            }
+            for back in overflow {
+                // SAFETY: `back_list` made it with `Box::into_raw`; nobody uses it.
+                unsafe { drop(Box::from_raw(back as *mut List)) };
+            }
+        }
+    }
+}
+
+/// Closes every thin front in `lists`, marks incomplete recordings `required`
+/// with a monotonic `submit_seq`, promotes them largest-first into [`READY`],
+/// and wakes idle workers — returning immediately without blocking the title
+/// thread on translation. Returns `None` if any list in `lists` is not a thin front.
 pub(crate) fn take_submitted(lists: &[This]) -> Option<ThinBatch> {
     if lists.iter().any(|&l| !is_front(l)) {
         return None;
     }
     let thin_t0 = std::time::Instant::now();
+    let seq = NEXT_SUBMIT_SEQ.fetch_add(1, Relaxed);
     let threshold = trace_us();
     let prioritize = early_priority();
     let by_size = largest_first();
@@ -2159,6 +2278,7 @@ pub(crate) fn take_submitted(lists: &[This]) -> Option<ThinBatch> {
                 && !r.done()
             {
                 priority.get_or_insert_with(Submission::begin);
+                r.submit_seq.fetch_min(seq, AcqRel);
                 r.required.store(true, Release);
             }
         }
@@ -2167,12 +2287,14 @@ pub(crate) fn take_submitted(lists: &[This]) -> Option<ThinBatch> {
         let mut front = locked_front(l);
         if prioritize && let Some(r) = &front.recording && !r.done() {
             priority.get_or_insert_with(Submission::begin);
+            r.submit_seq.fetch_min(seq, AcqRel);
             r.required.store(true, Release);
         }
         front.close_collecting(Some(&mut newly_ready));
         front.submitted = true;
         if let Some(recording) = front.recording.clone() {
             if !recording.done() {
+                recording.submit_seq.fetch_min(seq, AcqRel);
                 pending.push(recording.clone());
             }
             slots.push(recording);
@@ -2192,20 +2314,22 @@ pub(crate) fn take_submitted(lists: &[This]) -> Option<ThinBatch> {
         slots,
         pending,
         priority,
+        seq,
         thin_t0,
         closed_us,
         lists: lists.len(),
     })
 }
 
-/// Finishes draining a [`ThinBatch`] on `victory-submit-ahead`, stealing any
-/// still-queued recordings if workers are saturated, and resolves the
-/// translated back-lists in original submission order.
+/// Finishes draining a [`ThinBatch`] on `victory-thin-drain`, stealing any
+/// still-queued recordings directly from [`READY`] without re-sorting or
+/// rebuilding the global queue (already ordered by [`take_submitted`]), and
+/// resolves the translated back-lists in original submission order.
 pub(crate) fn finish_submitted(batch: ThinBatch) -> (Vec<This>, ThinKeep) {
-    let ThinBatch { slots, mut pending, priority, thin_t0, closed_us, lists: list_count } = batch;
+    let ThinBatch { slots, mut pending, priority, seq, thin_t0, closed_us, lists: list_count } = batch;
     let finish_t0 = std::time::Instant::now();
+    let _active_drain = ActiveDrainGuard::enter(seq);
     let threshold = trace_us();
-    let by_size = largest_first();
     let demand_boost = priority_mode() == PriorityMode::Demand;
     let mut inline_us = 0u64;
     let mut sleep_us = 0u64;
@@ -2227,12 +2351,32 @@ pub(crate) fn finish_submitted(batch: ThinBatch) -> (Vec<This>, ThinKeep) {
                 inline_lists += 1;
             }
         };
-        let (first, wake) = promote_pending(&mut pending, &READY, by_size);
+        // `take_submitted` already marked `pending` required with `submit_seq`,
+        // sorted it largest-first, and enqueued every newly-closed recording.
+        // Steal the largest still-queued recording directly and wake any idle
+        // workers for the remaining entries without rebuilding `READY`.
+        let (first, wake) = {
+            let mut ready = held(&READY);
+            let mut found = None;
+            if !ready.queue.is_empty() {
+                for rec in &pending {
+                    if let Some(pos) = ready.queue.iter().position(|r| Arc::ptr_eq(r, rec)) {
+                        found = ready.queue.remove(pos);
+                        break;
+                    }
+                }
+            }
+            let remaining = pending.len().saturating_sub(usize::from(found.is_some()));
+            let wake = remaining.min(ready.idle);
+            (found, wake)
+        };
         wake_workers(wake);
-        if let Some(rec) = first {
+        let mut check_ready = if let Some(rec) = first {
             run_inline(rec);
-        }
-        let mut check_ready = true;
+            true
+        } else {
+            false
+        };
         loop {
             pending.retain(|r| !r.done());
             if pending.is_empty() {
@@ -2276,6 +2420,7 @@ pub(crate) fn finish_submitted(batch: ThinBatch) -> (Vec<This>, ThinKeep) {
             }
         }
     }
+    drop(_active_drain);
     drop(priority);
     let last_done = if threshold != 0 && thin_t0.elapsed().as_micros() >= u128::from(threshold) {
         let opt_slots: Vec<Option<Arc<Recording>>> = slots.iter().cloned().map(Some).collect();
@@ -2322,6 +2467,7 @@ pub(crate) fn finish_submitted(batch: ThinBatch) -> (Vec<This>, ThinKeep) {
 /// submitting thread steal & translate queued work before waiting on in-flight lists.
 pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let thin_t0 = std::time::Instant::now();
+    let seq = NEXT_SUBMIT_SEQ.fetch_add(1, Relaxed);
     let threshold = trace_us();
     let prioritize = early_priority();
     let by_size = largest_first();
@@ -2344,6 +2490,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
                 && !r.done()
             {
                 priority.get_or_insert_with(Submission::begin);
+                r.submit_seq.fetch_min(seq, AcqRel);
                 r.required.store(true, Release);
             }
         }
@@ -2358,12 +2505,14 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         // Workers may take work while this loop closes the rest of the batch.
         if prioritize && let Some(r) = &front.recording && !r.done() {
             priority.get_or_insert_with(Submission::begin);
+            r.submit_seq.fetch_min(seq, AcqRel);
             r.required.store(true, Release);
         }
         front.close();
         front.submitted = true;
         if let Some(recording) = front.recording.clone() {
             if !recording.done() {
+                recording.submit_seq.fetch_min(seq, AcqRel);
                 pending.push(recording.clone());
             }
             out.push(std::ptr::null());
@@ -4808,6 +4957,55 @@ mod elision_tests {
                 Arc::as_ptr(&other) as usize,
             ]
         );
+    }
+
+    #[test]
+    fn submission_order_beats_later_larger_recordings_and_preempts_on_handoff() {
+        let mut queue = VecDeque::new();
+        let sub1_small = Arc::new(Recording::new(0));
+        sub1_small.required.store(true, Release);
+        sub1_small.submit_seq.store(10, Release);
+        sub1_small.handed_words.store(100, Release);
+
+        let sub1_large = Arc::new(Recording::new(0));
+        sub1_large.required.store(true, Release);
+        sub1_large.submit_seq.store(10, Release);
+        sub1_large.handed_words.store(800, Release);
+
+        let sub2_huge = Arc::new(Recording::new(0));
+        sub2_huge.required.store(true, Release);
+        sub2_huge.submit_seq.store(11, Release);
+        sub2_huge.handed_words.store(9_000, Release);
+
+        queue.push_back(sub2_huge.clone());
+        queue.push_back(sub1_small.clone());
+        queue.push_back(sub1_large.clone());
+
+        // Within submission 10, largest-first picks `sub1_large` over `sub1_small`,
+        // and both beat submission 11's much larger `sub2_huge`.
+        assert!(Arc::ptr_eq(&take_required(&mut queue, true).unwrap(), &sub1_large));
+        assert!(Arc::ptr_eq(&take_required(&mut queue, true).unwrap(), &sub1_small));
+        assert!(Arc::ptr_eq(&take_required(&mut queue, true).unwrap(), &sub2_huge));
+
+        // Handoff preempts a later-submission required recording (`seq = 11`) for an
+        // earlier-submission required recording (`seq = 10`), but never the reverse.
+        queue.push_back(sub1_small.clone());
+        let preempted = handoff(&mut queue, &sub2_huge, true).expect("earlier seq preempts later");
+        assert!(Arc::ptr_eq(&preempted, &sub1_small));
+        assert_eq!(queue.len(), 1);
+        assert!(Arc::ptr_eq(&queue[0], &sub2_huge));
+        assert!(handoff(&mut queue, &sub1_small, true).is_none());
+
+        // `promote_and_enqueue_pending` for submission 11 keeps submission 10 ahead.
+        let ready = Mutex::new(ReadyQueue { queue: VecDeque::new(), idle: 4 });
+        {
+            let mut guard = held(&ready);
+            guard.queue.push_back(sub1_small.clone());
+        }
+        let mut sub2_pending = vec![sub2_huge.clone()];
+        let _ = super::promote_and_enqueue_pending(&mut sub2_pending, vec![sub2_huge.clone()], &ready, true);
+        let ordered: Vec<usize> = held(&ready).queue.iter().map(|r| Arc::as_ptr(r) as usize).collect();
+        assert_eq!(ordered, vec![Arc::as_ptr(&sub1_small) as usize, Arc::as_ptr(&sub2_huge) as usize]);
     }
 }
 

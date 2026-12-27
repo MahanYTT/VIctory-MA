@@ -78,6 +78,8 @@ const BUFFER_MOTION_VECTORS: u32 = 1;
 const BUFFER_HUDLESS: u32 = 2;
 /// Streamline 2.14.16 sl_core_types.h, kBufferTypeBidirectionalDistortionField.
 const BUFFER_DISTORTION: u32 = 50;
+/// Streamline 2.14.16 sl_core_types.h, kBufferTypeBackbuffer.
+const BUFFER_BACKBUFFER: u32 = 53;
 
 /// `ResourceLifecycle::eOnlyValidNow`: Streamline copies the resource on
 /// the list it is tagged with.
@@ -1125,10 +1127,34 @@ pub(crate) struct Tag<'a> {
     pub extent: Extent,
 }
 
+/// Builds a null-resource `kBufferTypeBackbuffer` tag carrying the active
+/// swap-chain extent so Streamline does not warn about a zero backbuffer extent
+/// (`dlfgPresent.cpp:421`). Returns `None` if either dimension is zero.
+fn backbuffer_tag(extent: Extent) -> Option<ResourceTag> {
+    if extent.width == 0 || extent.height == 0 {
+        return None;
+    }
+    Some(ResourceTag {
+        base: Base::new(Guid(0x4c6a5aad, 0xb445, 0x496c, [0x87, 0xff, 0x1a, 0xf3, 0x84, 0x5b, 0xe6, 0x53]), 1),
+        resource: std::ptr::null_mut(),
+        kind: BUFFER_BACKBUFFER,
+        lifecycle: ONLY_VALID_NOW,
+        extent,
+    })
+}
+
 /// Tags frame `frame`'s depth, motion vectors and (if there is one) its
 /// HUD-less picture on `list`, which runs before its present: Streamline
 /// copies each there.
-pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vectors: Tag, hudless: Option<Tag>, distortion: Option<Tag>) -> bool {
+pub(crate) fn tag(
+    frame: u64,
+    list: &ID3D12GraphicsCommandList,
+    depth: Tag,
+    vectors: Tag,
+    hudless: Option<Tag>,
+    distortion: Option<Tag>,
+    backbuffer_extent: Option<Extent>,
+) -> bool {
     let Some(api) = api() else { return false };
     let Some(token) = token(api, frame) else { return false };
     let resource = |t: &Tag| {
@@ -1159,7 +1185,7 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
         hudless.as_ref().map(|h| (resource(h), BUFFER_HUDLESS, h.extent)),
         distortion.as_ref().map(|d| (resource(d), BUFFER_DISTORTION, d.extent)),
     ];
-    let mut tags = [const { std::mem::MaybeUninit::<ResourceTag>::uninit() }; 4];
+    let mut tags = [const { std::mem::MaybeUninit::<ResourceTag>::uninit() }; 5];
     let mut count = 0usize;
     for (r, kind, extent) in inputs.iter_mut().flatten() {
         tags[count].write(ResourceTag {
@@ -1169,6 +1195,10 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
             lifecycle: ONLY_VALID_NOW,
             extent: *extent,
         });
+        count += 1;
+    }
+    if let Some(bb) = backbuffer_extent.and_then(backbuffer_tag) {
+        tags[count].write(bb);
         count += 1;
     }
     let viewport = viewport();
@@ -1572,5 +1602,18 @@ mod tests {
     fn dlssg_rearm_fails_without_streamline() {
         assert!(super::api().is_none());
         assert_eq!(super::dlssg_rearm(2), None);
+    }
+
+    #[test]
+    fn backbuffer_extent_tag_uses_null_resource_and_rejects_zero_dimensions() {
+        use super::{BUFFER_BACKBUFFER, Extent, ONLY_VALID_NOW, backbuffer_tag};
+        assert!(backbuffer_tag(Extent { top: 0, left: 0, width: 0, height: 1440 }).is_none());
+        assert!(backbuffer_tag(Extent { top: 0, left: 0, width: 2560, height: 0 }).is_none());
+        let tag = backbuffer_tag(Extent { top: 0, left: 0, width: 2560, height: 1440 }).unwrap();
+        assert!(tag.resource.is_null());
+        assert_eq!(tag.kind, BUFFER_BACKBUFFER);
+        assert_eq!(tag.lifecycle, ONLY_VALID_NOW);
+        assert_eq!(tag.extent.width, 2560);
+        assert_eq!(tag.extent.height, 1440);
     }
 }

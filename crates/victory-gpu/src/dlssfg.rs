@@ -3139,6 +3139,7 @@ fn streamline_frame(
                 state: crate::framewarp::field::REST.0 as u32,
                 extent: extent(f.size[0], f.size[1]),
             }),
+            Some(extent(window[0], window[1])),
         );
     });
     if rain_failed {
