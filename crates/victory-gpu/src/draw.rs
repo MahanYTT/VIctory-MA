@@ -772,6 +772,9 @@ pub(crate) struct State {
     pipeline: usize,
     /// View heap, sampler heap.
     heaps: [usize; 2],
+    /// Inline `(start, end)` byte bounds mirrored from `self.heaps` on `set_heaps`
+    /// so hot per-draw `user_data` table-offset lookups avoid `descriptor::heap()` derefs.
+    heap_ranges: [(u64, u64); 2],
     graphics: Vec<Root>,
     compute: Vec<Root>,
     /// Flat per-stage backing store for `Root::Constants` so setting or
@@ -1022,6 +1025,89 @@ pub(crate) struct State {
     heap_use_notes: smallvec::SmallVec<[usize; 16]>,
     /// Cached verified unit-box VB/IB geometry for `occlusion_boxes` on the current list epoch.
     box_vb_cache: Option<BoxVbCache>,
+    /// Per-list direct-mapped cache of direct aligned root CBVs and root SRVs
+    /// already resolved and refreshed on this list in the current epoch.
+    root_view_cache: RootViewCache,
+}
+
+const ROOT_VIEW_CACHE_SLOTS: usize = 16;
+
+#[derive(Clone, Copy, Default)]
+struct RootViewEntry {
+    generation: u64,
+    address: u64,
+    size: u64,
+    gpu: u64,
+    /// bit 0: is_srv; bit 1: biased (for SRVs).
+    flags: u8,
+}
+
+/// Zero-alloc O(1)-invalidated direct-mapped cache for direct root CBVs and
+/// root SRVs on a command list, eliminating repeated `Memo::find_ref` +
+/// `HostList::deferred.lock()` refreshes across consecutive draws.
+#[derive(Default)]
+struct RootViewCache {
+    scope: (u64, u64, u64, u64, u64),
+    generation: u64,
+    slots: [RootViewEntry; ROOT_VIEW_CACHE_SLOTS],
+}
+
+impl RootViewCache {
+    #[inline]
+    fn sync(&mut self, scope: (u64, u64, u64, u64, u64)) {
+        if self.scope != scope {
+            self.scope = scope;
+            self.invalidate();
+        }
+    }
+
+    #[inline]
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.slots = [RootViewEntry::default(); ROOT_VIEW_CACHE_SLOTS];
+            self.generation = 1;
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.scope = Default::default();
+        self.invalidate();
+    }
+
+    #[inline]
+    fn slot(address: u64, size: u64, flags: u8) -> usize {
+        let h = (address ^ (address >> 16) ^ size.rotate_left(23) ^ (u64::from(flags) << 56))
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        (h >> 60) as usize
+    }
+
+    #[inline]
+    fn get(&self, address: u64, size: u64, flags: u8) -> Option<u64> {
+        let e = &self.slots[Self::slot(address, size, flags)];
+        (self.generation != 0
+            && e.generation == self.generation
+            && e.address == address
+            && e.size == size
+            && e.flags == flags)
+            .then_some(e.gpu)
+    }
+
+    #[inline]
+    fn insert(&mut self, address: u64, size: u64, flags: u8, gpu: u64) {
+        if self.generation == 0 {
+            self.generation = 1;
+        }
+        let idx = Self::slot(address, size, flags);
+        self.slots[idx] = RootViewEntry {
+            generation: self.generation,
+            address,
+            size,
+            gpu,
+            flags,
+        };
+    }
 }
 
 /// Cached verified axis-aligned unit-box VB/IB geometry for `occlusion_boxes`
@@ -2862,6 +2948,7 @@ impl State {
         self.invalidate_bundle_views();
         self.transient_tables.invalidate();
         self.memo.clear();
+        self.root_view_cache.clear();
         self.input_vertex = None;
         self.input_index = None;
         self.input_copies.clear();
@@ -5313,11 +5400,13 @@ pub(crate) fn dispatched() -> u64 {
 /// (cut at their buffer's end).
 ///
 /// `size`: what the engine's setter stored for the view (0: nothing).
-fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Lookup<u64> {
+/// Returns `(gpu, cacheable)` where `cacheable` is true only for direct
+/// 256-byte-aligned buffer views (never scratch/card-constant snapshots).
+fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Lookup<(u64, bool)> {
     // A root view at a null address: a buffer of zeros, what a null view
     // reads, and no copy of the memory from 0 on.
     if crate::shadow::in_null_page(address) {
-        return Ok(crate::shadow::zeros());
+        return Ok(crate::shadow::zeros().map(|gpu| (gpu, false)));
     }
     let Some(shadow) = memo.find_ref(address, 1, Asker::RootCbv)? else {
         return Ok(None);
@@ -5334,7 +5423,7 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Looku
     let ask = if size != 0 { Ask::sized(Who::RootCbv, size) } else { Ask::sizeless(Who::RootCbv) };
     if gpu % 256 == 0 {
         shadow.refresh(list, address, len, ask);
-        return Ok(Some(gpu));
+        return Ok(Some((gpu, true)));
     }
     // Memory the GPU owns: from its host copy, on the card where the list
     // stands.
@@ -5342,7 +5431,7 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Looku
         shadow.refresh(list, address, len, ask);
         if let Some(gpu) = list.card_constants(shadow, address, len) {
             inc_card_constants(6);
-            return Ok(Some(gpu));
+            return Ok(Some((gpu, false)));
         }
         crate::regions::refused(crate::regions::Refused::Constants, address as usize, len as usize);
     }
@@ -5350,7 +5439,7 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Looku
         return Ok(None);
     };
     list.defer_fill(to, address as *const u8, len as usize, crate::host::StepFrom::FillRoot);
-    Ok(Some(gpu))
+    Ok(Some((gpu, false)))
 }
 
 /// The user-data dword `USER_VIEW_BIAS` of the root view at `slot` of
@@ -5888,6 +5977,7 @@ impl State {
         let State {
             pipeline,
             heaps,
+            heap_ranges,
             graphics,
             compute,
             const_arena,
@@ -5990,10 +6080,12 @@ impl State {
             heap_pass_heap,
             heap_use_notes,
             box_vb_cache,
+            root_view_cache,
         } = self;
         crate::descriptor::release_dynamic_batch(dynamic);
         *pipeline = 0;
         *heaps = [0; 2];
+        *heap_ranges = [(0, 0); 2];
         graphics.reuse();
         compute.reuse();
         const_arena[0].reuse();
@@ -6106,6 +6198,7 @@ impl State {
         *heap_pass_heap = 0;
         heap_use_notes.clear();
         *box_vb_cache = None;
+        root_view_cache.clear();
     }
 
     /// Flushes buffered COM holds into `list`'s deferred holds under one lock
@@ -6134,6 +6227,7 @@ impl State {
     pub(crate) fn upload_block(&mut self, at: u64, len: u64) {
         if len > 0 {
             self.upload_blocks.push(UploadBlock { start: at, len, copy: None });
+            self.root_view_cache.invalidate();
         }
     }
 
@@ -6391,10 +6485,13 @@ impl State {
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
         self.heaps = [0; 2];
+        self.heap_ranges = [(0, 0); 2];
         for &h in heaps {
             if !h.is_null() {
-                let samplers = crate::descriptor::heap(h).samplers();
-                self.heaps[usize::from(samplers)] = h as usize;
+                let heap = crate::descriptor::heap(h);
+                let slot = usize::from(heap.samplers());
+                self.heaps[slot] = h as usize;
+                self.heap_ranges[slot] = (heap.start, heap.end());
             }
         }
     }
@@ -6870,18 +6967,23 @@ impl State {
 
     /// The user-data value of a root argument, as translated shaders read
     /// it: a table's byte offset in its heap, a constant's value.
+    #[inline]
     fn user_value(&self, compute: bool, slot: u8, root: RootType, dword: u32) -> u32 {
         match (self.roots_ref(compute).get(usize::from(slot)), root) {
-            (Some(Root::Table(handle)), RootType::Table) => match self.heap_of(*handle) {
-                Some(heap) => (handle - heap.start) as u32,
-                None => {
+            (Some(Root::Table(handle)), RootType::Table) => {
+                let [r0, r1] = self.heap_ranges;
+                if *handle >= r0.0 && *handle < r0.1 {
+                    (*handle - r0.0) as u32
+                } else if *handle >= r1.0 && *handle < r1.1 {
+                    (*handle - r1.0) as u32
+                } else {
                     once!(
                         handle = format_args!("{handle:#x}"),
                         "descriptor table: outside the bound heaps, read as 0"
                     );
                     0
                 }
-            },
+            }
             (Some(Root::Constants { start, len, .. }), RootType::Constants) => {
                 if dword < *len {
                     self.const_arena[usize::from(compute)][*start as usize + dword as usize]
@@ -7605,10 +7707,43 @@ impl State {
             }
             if cached_promoted_slot.is_none() {
                 if !stage.promoted_srvs.is_empty() {
-                    for &(srv_idx, table_slot, entry, max_bytes, param) in &stage.promoted_srvs {
+                    let mut psrv_pre_buf = [std::mem::MaybeUninit::<[u64; 4]>::uninit(); BUNDLE_RECORDS];
+                    let mut psrv_pre_map = [u8::MAX; BUNDLE_RECORDS];
+                    let psrv_pre_len = if stage.promoted_srvs.len() >= 2
+                        && stage.promoted_srvs.len() <= BUNDLE_RECORDS
+                    {
+                        let roots = self.roots_ref(compute);
+                        let mut handles = [0u64; BUNDLE_RECORDS];
+                        let mut count = 0usize;
+                        for (i, &(_, table_slot, entry, _, _)) in stage.promoted_srvs.iter().enumerate() {
+                            if let Some(&Root::Table(table)) = roots.get(usize::from(table_slot)) {
+                                let handle = table.wrapping_add(u64::from(entry) * 32);
+                                if handle != 0 && handle <= u64::MAX - 31 {
+                                    handles[count] = handle;
+                                    psrv_pre_map[i] = count as u8;
+                                    count += 1;
+                                }
+                            }
+                        }
+                        if count >= 2 {
+                            crate::descriptor::read_records_handles_uninit(&handles[..count], &mut psrv_pre_buf[..count]);
+                            count
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
+                    for (i, &(srv_idx, table_slot, entry, max_bytes, param)) in stage.promoted_srvs.iter().enumerate() {
+                        let pre_read = if psrv_pre_len > 0 && psrv_pre_map[i] != u8::MAX {
+                            // SAFETY: `psrv_pre_buf[..psrv_pre_len]` was initialized by `read_records_handles_uninit`.
+                            Some(unsafe { psrv_pre_buf[usize::from(psrv_pre_map[i])].assume_init() })
+                        } else {
+                            None
+                        };
                         let mut steady = true;
                         let Ok((gpu, bias)) =
-                            self.promoted_srv_gpu(list, compute, table_slot, entry, max_bytes, &mut steady)
+                            self.promoted_srv_gpu(list, compute, table_slot, entry, max_bytes, pre_read, &mut steady)
                         else {
                             self.scratch.made = made;
                             return false;
@@ -7862,6 +7997,19 @@ impl State {
             self.scratch.made = made;
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
             let mut arrays = [None; victory_shader::emit::sites::RTAS_VIEWS as usize];
+            if !cfg!(feature = "diagnostics") && (!stage.root_cbvs.is_empty() || !stage.root_srvs.is_empty()) {
+                let (refresh_epoch, stage_seq) = match hoisted_epochs {
+                    Some((refresh_key, _, stage_seq, _)) => (refresh_key.1, stage_seq),
+                    None => (list.refresh_key().1, crate::descriptor::stage::seq()),
+                };
+                self.root_view_cache.sync((
+                    list_id,
+                    refresh_epoch,
+                    stage_seq,
+                    crate::bufobj::opened(),
+                    crate::frame::current(),
+                ));
+            }
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
@@ -7945,9 +8093,25 @@ impl State {
                     if srv {
                         #[cfg(feature = "diagnostics")]
                         crate::nullviews::clear();
-                        // The shader adds the bytes a raw view begins early by.
-                        let Ok(gpu) = self.root_srv(list, address, size, plan.biased(slot)) else {
-                            return false;
+                        let biased = plan.biased(slot);
+                        let srv_flags = 1u8 | (u8::from(biased) << 1);
+                        let gpu = if !cfg!(feature = "diagnostics")
+                            && let Some(cached) = self.root_view_cache.get(address, size, srv_flags)
+                        {
+                            Some(cached)
+                        } else {
+                            // The shader adds the bytes a raw view begins early by.
+                            let Ok(gpu) = self.root_srv(list, address, size, biased) else {
+                                return false;
+                            };
+                            if !cfg!(feature = "diagnostics")
+                                && let Some(va) = gpu
+                                && !crate::shadow::in_null_page(address)
+                                && !self.in_upload_block(address)
+                            {
+                                self.root_view_cache.insert(address, size, srv_flags, va);
+                            }
+                            gpu
                         };
                         if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
                             return false;
@@ -7965,11 +8129,24 @@ impl State {
                         .filter(|gpu| gpu % 256 == 0);
                     let gpu = match block {
                         Some(gpu) => gpu,
-                        None => match root_view(list, &mut self.memo, address, size) {
-                            Ok(Some(gpu)) => gpu,
-                            Ok(None) => continue,
-                            Err(_) => return false,
-                        },
+                        None => {
+                            if !cfg!(feature = "diagnostics")
+                                && let Some(cached) = self.root_view_cache.get(address, size, 0)
+                            {
+                                cached
+                            } else {
+                                match root_view(list, &mut self.memo, address, size) {
+                                    Ok(Some((gpu, cacheable))) => {
+                                        if !cfg!(feature = "diagnostics") && cacheable {
+                                            self.root_view_cache.insert(address, size, 0, gpu);
+                                        }
+                                        gpu
+                                    }
+                                    Ok(None) => continue,
+                                    Err(_) => return false,
+                                }
+                            }
+                        }
                     };
                     // SAFETY: an open list; the address is in live memory.
                     unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
@@ -7986,9 +8163,44 @@ impl State {
                         unsafe { self.sent.set(list, compute, arg.param, arg.kind, arg.value) };
                     }
                 } else {
-                    for &(table_slot, entry, param) in &stage.promoted_cbvs {
+                    let mut pcbv_pre_buf = [std::mem::MaybeUninit::<[u64; 4]>::uninit(); BUNDLE_RECORDS];
+                    let mut pcbv_pre_map = [u8::MAX; BUNDLE_RECORDS];
+                    let pcbv_pre_len = if stage.promoted_cbvs.len() >= 2
+                        && stage.promoted_cbvs.len() <= BUNDLE_RECORDS
+                    {
+                        let roots = self.roots_ref(compute);
+                        let mut handles = [0u64; BUNDLE_RECORDS];
+                        let mut count = 0usize;
+                        for (i, &(table_slot, entry, _)) in stage.promoted_cbvs.iter().enumerate() {
+                            if let Some(&Root::Table(table)) = roots.get(usize::from(table_slot)) {
+                                let handle = table.wrapping_add(u64::from(entry) * 32);
+                                if handle != 0 && handle <= u64::MAX - 31 {
+                                    handles[count] = handle;
+                                    pcbv_pre_map[i] = count as u8;
+                                    count += 1;
+                                }
+                            }
+                        }
+                        if count >= 2 {
+                            crate::descriptor::read_records_handles_uninit(&handles[..count], &mut pcbv_pre_buf[..count]);
+                            count
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
+                    for (i, &(table_slot, entry, param)) in stage.promoted_cbvs.iter().enumerate() {
+                        let pre_read = if pcbv_pre_len > 0 && pcbv_pre_map[i] != u8::MAX {
+                            // SAFETY: `pcbv_pre_buf[..pcbv_pre_len]` was initialized by `read_records_handles_uninit`.
+                            Some(unsafe { pcbv_pre_buf[usize::from(pcbv_pre_map[i])].assume_init() })
+                        } else {
+                            None
+                        };
                         let mut steady = true;
-                        let Ok(gpu) = self.promoted_cbv_gpu_tracked(list, compute, table_slot, entry, &mut steady) else {
+                        let Ok(gpu) =
+                            self.promoted_cbv_gpu_tracked(list, compute, table_slot, entry, pre_read, &mut steady)
+                        else {
                             return false;
                         };
                         if let Some(pending) = &mut pending_cache {
@@ -11011,7 +11223,7 @@ impl State {
     #[cfg(test)]
     fn promoted_cbv_gpu(&mut self, list: &HostList, compute: bool, table_slot: u8, entry: u32) -> Result<u64, UploadUnavailable> {
         let mut steady = true;
-        self.promoted_cbv_gpu_tracked(list, compute, table_slot, entry, &mut steady)
+        self.promoted_cbv_gpu_tracked(list, compute, table_slot, entry, None, &mut steady)
     }
 
     fn promoted_cbv_gpu_tracked(
@@ -11020,13 +11232,15 @@ impl State {
         compute: bool,
         table_slot: u8,
         entry: u32,
+        pre_read: Option<[u64; 4]>,
         steady_out: &mut bool,
     ) -> Result<u64, UploadUnavailable> {
         let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(table_slot)) else {
             return Ok(crate::shadow::zeros().unwrap_or(0));
         };
         let handle = table.wrapping_add(u64::from(entry) * 32);
-        let (address, size) = match crate::descriptor::record_from_words(crate::descriptor::record_words(handle)) {
+        let words = pre_read.unwrap_or_else(|| crate::descriptor::record_words(handle));
+        let (address, size) = match crate::descriptor::record_from_words(words) {
             Some(crate::descriptor::DecodedRecord::Constant(address, size)) => (address, size),
             Some(crate::descriptor::DecodedRecord::Staged(r)) => match crate::descriptor::view_of_record(&r) {
                 Some(View::Constant(address, size)) => (address, size),
@@ -11190,6 +11404,7 @@ impl State {
     /// `gpu_va + bias` with deterministic zero-padding for any truncated view
     /// (`0 < len < need`), so an unbounded D3D12 root SRV can never page-fault
     /// or read stale tail bytes past the title's buffer bounds.
+    #[allow(clippy::too_many_arguments)]
     fn promoted_srv_gpu(
         &mut self,
         list: &HostList,
@@ -11197,6 +11412,7 @@ impl State {
         table_slot: u8,
         entry: u32,
         max_bytes: u32,
+        pre_read: Option<[u64; 4]>,
         steady_out: &mut bool,
     ) -> Result<(u64, u32), UploadUnavailable> {
         let mut zeros = |why: PromotedNull| {
@@ -11209,7 +11425,8 @@ impl State {
             return Ok(zeros(PromotedNull::Described));
         };
         let handle = table.wrapping_add(u64::from(entry) * 32);
-        let Some(decoded) = crate::descriptor::record_from_words(crate::descriptor::record_words(handle)) else {
+        let words = pre_read.unwrap_or_else(|| crate::descriptor::record_words(handle));
+        let Some(decoded) = crate::descriptor::record_from_words(words) else {
             return Ok(zeros(PromotedNull::Described));
         };
         let r = match decoded {
@@ -16162,11 +16379,11 @@ mod tests {
         }
         state.set_table(true, 0, handle);
         assert_eq!(state.promoted_cbv_gpu(&list, true, 0, 0).unwrap(), second);
-        assert_eq!(state.promoted_srv_gpu(&list, true, 0, 0, 16, &mut true).unwrap(), (second, 0));
+        assert_eq!(state.promoted_srv_gpu(&list, true, 0, 0, 16, None, &mut true).unwrap(), (second, 0));
         let fills = list.table_fill_destinations(address);
         let expected_fills = if reuse { 1 } else { 2 };
         assert_eq!(fills.len(), expected_fills);
-        let short = state.promoted_srv_gpu(&list, false, 0, 0, 32, &mut true).unwrap();
+        let short = state.promoted_srv_gpu(&list, false, 0, 0, 32, None, &mut true).unwrap();
         assert_ne!(short.0, second);
         let both = list.table_fill_destinations(address);
         assert_eq!(both.len(), expected_fills + 1);
@@ -19055,5 +19272,47 @@ mod promoted_stage_cache_tests {
         assert!(batcher.drain_with(|_, d| flushed_counts.push(d.len())));
         assert_eq!(flushed_counts, [2, 1, 1, 1, 1]);
         assert!(batcher.is_empty());
+    }
+
+    #[test]
+    fn root_view_cache_scopes_hits_and_invalidates_in_o1() {
+        let mut cache = RootViewCache::default();
+        let scope_a = (1, 0, 10, 0, 5);
+        cache.sync(scope_a);
+        assert_eq!(cache.get(0x1000_0000, 256, 0), None);
+
+        cache.insert(0x1000_0000, 256, 0, 0xA000_0000);
+        cache.insert(0x1000_0000, 256, 1, 0xB000_0000);
+        cache.insert(0x1000_0000, 256, 3, 0xC000_0000);
+        assert_eq!(cache.get(0x1000_0000, 256, 0), Some(0xA000_0000));
+        assert_eq!(cache.get(0x1000_0000, 256, 1), Some(0xB000_0000));
+        assert_eq!(cache.get(0x1000_0000, 256, 3), Some(0xC000_0000));
+        assert_eq!(cache.get(0x1000_0000, 512, 0), None);
+
+        // Same scope preserves entries.
+        cache.sync(scope_a);
+        assert_eq!(cache.get(0x1000_0000, 256, 0), Some(0xA000_0000));
+
+        // Any scope component change invalidates all slots in O(1).
+        for next in [
+            (2, 0, 10, 0, 5),
+            (2, 1, 10, 0, 5),
+            (2, 1, 11, 0, 5),
+            (2, 1, 11, 1, 5),
+            (2, 1, 11, 1, 6),
+        ] {
+            cache.insert(0x2000_0000, 64, 1, 0xD000_0000);
+            assert_eq!(cache.get(0x2000_0000, 64, 1), Some(0xD000_0000));
+            cache.sync(next);
+            assert_eq!(cache.get(0x2000_0000, 64, 1), None);
+        }
+
+        // Generation wrap-around clears slots safely.
+        cache.generation = u64::MAX;
+        cache.insert(0x3000_0000, 128, 0, 0xE000_0000);
+        assert_eq!(cache.get(0x3000_0000, 128, 0), Some(0xE000_0000));
+        cache.invalidate();
+        assert_eq!(cache.generation, 1);
+        assert_eq!(cache.get(0x3000_0000, 128, 0), None);
     }
 }

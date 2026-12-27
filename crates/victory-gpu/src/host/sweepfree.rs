@@ -196,6 +196,17 @@ fn flush_bury_worker() {
     }
 }
 
+/// Capture a batch of already-typed retirements from this thread's sweep.
+/// Returns the untouched vector when no sweep is active on this thread.
+pub(super) fn capture_retired_batch(mut items: Vec<Retired>) -> Vec<Retired> {
+    let _ = SWEEP_RETIRED.try_with(|retired| {
+        if let Some(retired) = retired.borrow_mut().as_mut() {
+            retired.append(&mut items);
+        }
+    });
+    items
+}
+
 /// Capture retirements from this thread's sweep before the normal
 /// retirement path can drop them or hand them to the reaper.
 pub(super) fn capture<T: 'static>(object: T) -> Option<T> {

@@ -1418,6 +1418,38 @@ fn enqueue_retired(item: Retired) {
     drop_retired([item]);
 }
 
+/// Enqueues or immediately drops a batch of retired objects under one
+/// `RETIRED` lock acquisition instead of locking once per object.
+fn retire_retired_batch(items: Vec<Retired>) {
+    if items.is_empty() {
+        return;
+    }
+    let items = sweepfree::capture_retired_batch(items);
+    if items.is_empty() {
+        return;
+    }
+    if started() > finished() {
+        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        let started = started();
+        if started > finished() {
+            let count = items.len() as u64;
+            if retired.back().is_some_and(|(last, _)| started < *last) {
+                RETIRED_OOO.store(true, Ordering::Relaxed);
+            }
+            retired.reserve(items.len());
+            for item in items {
+                retired.push_back((started, item));
+            }
+            RETIRED_LEN.store(retired.len(), Ordering::Release);
+            drop(retired);
+            RETIREMENTS[1].fetch_add(count, Ordering::Relaxed);
+            return;
+        }
+    }
+    RETIREMENTS[0].fetch_add(items.len() as u64, Ordering::Relaxed);
+    drop_retired(items);
+}
+
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
@@ -11153,12 +11185,14 @@ impl Host {
             // whose queue runs behind the copies: the copies they go into,
             // and the upload buffers of their own (an arena's piece is kept
             // by its arena until then).
+            let mut batch_retire = Vec::with_capacity(up.len() * 2);
             for send in up {
                 if send.own_buffer() {
-                    retire(send.upload);
+                    batch_retire.push(Retired::Resource(send.upload));
                 }
-                retire(send.copy);
+                batch_retire.push(Retired::Other(Box::new(send.copy)));
             }
+            retire_retired_batch(batch_retire);
         }
         self.readback_up_send(number, owned, coalesce);
     }
@@ -11566,17 +11600,19 @@ impl Host {
             crate::pieces::sent(&copies);
             // This submission runs behind the copies. Retain every original
             // upload and destination, even if the planner elided its bytes.
+            let mut batch_retire = Vec::with_capacity(copies.len() * 2 + usize::from(!holds.is_empty()));
             for c in copies.drain(..) {
-                retire(c.from);
-                retire(c.to);
+                batch_retire.push(Retired::Resource(c.from));
+                batch_retire.push(Retired::Resource(c.to));
             }
             if !holds.is_empty() {
                 // Keep the publication vector warm. Move its pins to one
                 // right-sized retirement outside the queue lock.
                 let mut pins = Vec::with_capacity(holds.len());
                 pins.append(&mut holds);
-                retire(pins);
+                batch_retire.push(Retired::Other(Box::new(pins)));
             }
+            retire_retired_batch(batch_retire);
         }
         copies.shrink_to(65_536);
         holds.shrink_to(65_536);
@@ -12117,10 +12153,12 @@ impl Host {
         }
         keep_small(number, (lease, list), Vec::new());
         // Until this submission has finished (it is counted started).
+        let mut batch_retire = Vec::with_capacity(uploads.len() * 2);
         for u in uploads {
-            retire(u.buffer);
-            retire(u.host);
+            batch_retire.push(Retired::Resource(u.buffer));
+            batch_retire.push(Retired::Other(Box::new(u.host)));
         }
+        retire_retired_batch(batch_retire);
     }
 
     fn card_sent_at(&self, queue: usize, fence: u64) {
@@ -23734,6 +23772,24 @@ mod removal_report_tests {
         assert_eq!(list.close_tag.load(Ordering::Acquire), closing::TAG_OPEN);
         list.close();
         list.release();
+    }
+
+    #[test]
+    fn retire_retired_batch_handles_empty_and_immediate_drop() {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        struct CountDrop(Arc<AtomicUsize>);
+        impl Drop for CountDrop {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        retire_retired_batch(Vec::new());
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let batch = (0..4)
+            .map(|_| Retired::Other(Box::new(CountDrop(dropped.clone()))))
+            .collect();
+        retire_retired_batch(batch);
+        assert_eq!(dropped.load(Ordering::Relaxed), 4);
     }
 
     #[test]
