@@ -91,6 +91,10 @@ pub(crate) struct Shader {
     unpromoted_quad: OnceLock<Option<Translated>>,
     /// Lazily computed 32-bit FNV-1a program ID of native GFX10 code.
     program_id: OnceLock<Option<u32>>,
+    /// Lock-free once-guards so `rt::walks_bound` and `rt::walks_unbuilt` skip
+    /// global `SAID` mutexes and string scans after the first warning per shader.
+    pub(crate) walks_bound_said: std::sync::atomic::AtomicBool,
+    pub(crate) walks_unbuilt_said: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for Shader {
@@ -428,6 +432,8 @@ fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) 
         unpromoted: OnceLock::new(),
         unpromoted_quad: OnceLock::new(),
         program_id: OnceLock::new(),
+        walks_bound_said: std::sync::atomic::AtomicBool::new(false),
+        walks_unbuilt_said: std::sync::atomic::AtomicBool::new(false),
     });
     let mut shaders = shard.write().unwrap_or_else(|e| e.into_inner());
     match shaders.get_or_insert_with(Default::default).entry(key) {
@@ -1024,6 +1030,8 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         unpromoted: OnceLock::new(),
         unpromoted_quad: OnceLock::new(),
         program_id: OnceLock::new(),
+        walks_bound_said: std::sync::atomic::AtomicBool::new(false),
+        walks_unbuilt_said: std::sync::atomic::AtomicBool::new(false),
     }))
 }
 
@@ -2009,7 +2017,7 @@ mod shed_tests {
         let _ = translated.set(normal);
         let quad_lock = OnceLock::new();
         let _ = quad_lock.set(quad);
-        Shader { stage, hash: "0123456789abcdef".to_owned(), sites_program: None, rt_part_mask: 0, cull: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock, unpromoted: OnceLock::new(), unpromoted_quad: OnceLock::new(), program_id: OnceLock::new() }
+        Shader { stage, hash: "0123456789abcdef".to_owned(), sites_program: None, rt_part_mask: 0, cull: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock, unpromoted: OnceLock::new(), unpromoted_quad: OnceLock::new(), program_id: OnceLock::new(), walks_bound_said: std::sync::atomic::AtomicBool::new(false), walks_unbuilt_said: std::sync::atomic::AtomicBool::new(false) }
     }
     fn rebalance(t: &Translated) {
         if let Some(bytes) = t.dxil.lock().unwrap().take() {

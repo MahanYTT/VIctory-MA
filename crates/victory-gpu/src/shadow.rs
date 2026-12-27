@@ -5851,8 +5851,18 @@ pub(crate) fn try_find_with_span(
 ) -> Result<Option<(Arc<Shadow>, u64, u64, u64)>, UploadUnavailable> {
     let Some(end) = address.checked_add(len.max(1)) else { return Ok(None) };
     if crate::pieces::holds(address, len) {
-        return Ok(crate::pieces::answer(address)
-            .map(|s| (s, address, address.saturating_add(1), end)));
+        return Ok(crate::pieces::answer(address).map(|s| {
+            if cfg!(feature = "diagnostics") {
+                (s, address, address.saturating_add(1), end)
+            } else {
+                // Every piece Shadow spans its full slot(s) `[start, start + len)`
+                // inside `pieces::RANGE`, invalidated via `pieces::shadows_gen()`
+                // and `stage::seq()` whenever a slot is installed or retired.
+                let (start, span_len) = s.span();
+                let span_end = start.saturating_add(span_len);
+                (s, start, span_end, span_end)
+            }
+        }));
     }
     #[cfg(feature = "diagnostics")]
     if crate::pager::in_arena(address as usize, 1) {

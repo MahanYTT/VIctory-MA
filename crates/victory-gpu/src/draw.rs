@@ -1244,8 +1244,9 @@ struct Memo {
     slots: Vec<Option<(u64, u64, std::sync::Arc<crate::shadow::Shadow>)>>,
     /// Slots that hold an answer.
     filled: usize,
-    /// The count of changes and the frame the answers were given at.
+    /// The count of changes, piece-slot generation, and frame the answers were given at.
     seq: u64,
+    pieces_gen: u64,
     frame: u64,
 }
 
@@ -1298,10 +1299,12 @@ impl Memo {
         };
         // Before the find: a change it does not see moves the count after.
         let seq = crate::descriptor::stage::seq();
+        let pieces_gen = crate::pieces::shadows_gen();
         let frame = crate::frame::current();
-        if seq != self.seq || frame != self.frame {
+        if seq != self.seq || pieces_gen != self.pieces_gen || frame != self.frame {
             self.clear();
             self.seq = seq;
+            self.pieces_gen = pieces_gen;
             self.frame = frame;
         }
         // Fast path: scan flat `(from, until, end)` bounds (hits indirect/vertex/
@@ -7233,7 +7236,9 @@ impl State {
         INPUT_SETS[usize::from(vertex_stands && index_stands)].fetch_add(1, Ordering::Relaxed);
         if !vertex_stands {
             self.input_vertex = None;
-            self.input_copies.retain(|c| c.0);
+            if !self.input_copies.is_empty() {
+                self.input_copies.retain(|c| c.0);
+            }
             // Whether every slot the layout reads got its host copy (one
             // without is asked again by the next draw).
             let mut whole = true;
@@ -7259,11 +7264,11 @@ impl State {
                 if v.address == 0 || v.size == 0 {
                     continue;
                 }
-                let Ok(shadow) = self.memo.find_ref(v.address, u64::from(v.size), Asker::Vertex) else {
+                let Ok(found) = self.memo.find_ref(v.address, u64::from(v.size), Asker::Vertex) else {
                     self.input_any_uploaded = self.input_copies.iter().any(|c| c.1.has_uploaded());
                     return false;
                 };
-                let Some(shadow) = shadow.cloned() else {
+                let Some(shadow) = found else {
                     whole = false;
                     continue;
                 };
@@ -7273,23 +7278,32 @@ impl State {
                     SizeInBytes: v.size,
                     StrideInBytes: v.stride,
                 };
-                self.input_copies.push((false, shadow, v.address, u64::from(v.size)));
+                // Release builds only revisit `input_copies` for uploaded buffer objects
+                // (open write-lock tracking), so skip per-draw `Arc<Shadow>` clone/drop
+                // on the hot shared geometry buffers.
+                if cfg!(feature = "diagnostics") || shadow.has_uploaded() {
+                    self.input_copies.push((false, shadow.clone(), v.address, u64::from(v.size)));
+                }
             }
             // SAFETY: an open list; the views name live host buffers.
             unsafe {
                 l.IASetVertexBuffers(first as u32, Some(views));
             }
-            self.input_any_uploaded = self.input_copies.iter().any(|c| c.1.has_uploaded());
+            self.input_any_uploaded = !self.input_copies.is_empty()
+                && self.input_copies.iter().any(|c| c.1.has_uploaded());
             if whole {
                 self.input_vertex = Some(vertex_key);
             }
         }
         if !index_stands {
             self.input_index = None;
-            self.input_copies.retain(|c| !c.0);
+            if !self.input_copies.is_empty() {
+                self.input_copies.retain(|c| !c.0);
+            }
             let v = self.index;
-            let Some(shadow) = self.memo.find(v.address, u64::from(v.size), Asker::Index) else {
-                self.input_any_uploaded = self.input_copies.iter().any(|c| c.1.has_uploaded());
+            let Some(shadow) = self.memo.find_ref(v.address, u64::from(v.size), Asker::Index).ok().flatten() else {
+                self.input_any_uploaded = !self.input_copies.is_empty()
+                    && self.input_copies.iter().any(|c| c.1.has_uploaded());
                 return false;
             };
             shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Index, u64::from(v.size)));
@@ -7300,8 +7314,11 @@ impl State {
             };
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
-            self.input_copies.push((true, shadow, v.address, u64::from(v.size)));
-            self.input_any_uploaded = self.input_copies.iter().any(|c| c.1.has_uploaded());
+            if cfg!(feature = "diagnostics") || shadow.has_uploaded() {
+                self.input_copies.push((true, shadow.clone(), v.address, u64::from(v.size)));
+            }
+            self.input_any_uploaded = !self.input_copies.is_empty()
+                && self.input_copies.iter().any(|c| c.1.has_uploaded());
             self.input_index = Some(index_key);
         }
         true
@@ -7575,7 +7592,11 @@ impl State {
                 crate::bvh::walker_bound(&stage.shader.hash);
             }
             if stage.walks_listed {
-                crate::rt::walks_bound(&stage.shader.hash, stage.shader.sites_program);
+                crate::rt::walks_bound(
+                    &stage.shader.hash,
+                    stage.shader.sites_program,
+                    &stage.shader.walks_bound_said,
+                );
             }
             // Structures it picks from the view heap: kept for the list, or the dispatch is
             // dropped before the host side is ready.
@@ -7587,7 +7608,10 @@ impl State {
             // A program that reads title memory by address and traces no host structure walks
             // the console's structures, which nothing builds: the dispatch is dropped
             // (`VICTORY_DROP_UNBUILT_RT=0` runs it).
-            if plan.memory && !plan.structures && !crate::rt::walks_unbuilt(&stage.shader.hash) {
+            if plan.memory
+                && !plan.structures
+                && !crate::rt::walks_unbuilt(&stage.shader.hash, &stage.shader.walks_unbuilt_said)
+            {
                 return false;
             }
             STORES.set(t.stores);

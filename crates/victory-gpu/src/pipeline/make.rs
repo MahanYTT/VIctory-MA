@@ -5139,6 +5139,8 @@ mod tests {
             unpromoted: OnceLock::new(),
             unpromoted_quad: OnceLock::new(),
             program_id: OnceLock::new(),
+            walks_bound_said: std::sync::atomic::AtomicBool::new(false),
+            walks_unbuilt_said: std::sync::atomic::AtomicBool::new(false),
         })
     }
 

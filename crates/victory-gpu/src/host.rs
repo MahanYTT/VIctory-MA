@@ -7142,6 +7142,30 @@ struct Deferred {
     ends_at_write: bool,
 }
 
+/// Batched handle for deduplicating COM `keep` and boxed `hold` items under
+/// one [`HostList::deferred`] lock acquisition.
+pub(crate) struct DeferredHoldBatch<'a> {
+    deferred: &'a mut Deferred,
+}
+
+impl DeferredHoldBatch<'_> {
+    #[inline]
+    pub(crate) fn keep(&mut self, object: &impl Interface) {
+        if self.deferred.kept_ids.insert(object.as_raw() as usize)
+            && let Ok(object) = object.cast::<windows::core::IUnknown>()
+        {
+            self.deferred.kept.push(object);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn hold_once(&mut self, id: usize, make: impl FnOnce() -> Box<dyn std::any::Any + Send>) {
+        if self.deferred.kept_ids.insert(id) {
+            self.deferred.held.push(make());
+        }
+    }
+}
+
 /// Batched handle for deferring multiple buffer refreshes / owned holds under one
 /// [`HostList::deferred`] lock acquisition.
 pub(crate) struct DeferredRefreshBatch<'a> {
@@ -17633,17 +17657,26 @@ impl HostList {
         self.deferred().kept_ids.contains(&(object.as_raw() as usize))
     }
 
-    /// Whether this is the list's first sight of `id` since its reset: the
-    /// address of a thing alive that the list then holds as one
-    /// ([`HostList::hold`]), among the objects' own ([`HostList::keep`]).
-    pub(crate) fn first(&self, id: usize) -> bool {
-        self.deferred_mut().kept_ids.insert(id)
-    }
-
     /// Keeps `thing` until the list is reset (after it has run, or without
     /// running).
     pub(crate) fn hold(&self, thing: Box<dyn std::any::Any + Send>) {
         self.deferred_mut().held.push(thing);
+    }
+
+    /// Deduplicates by `id` and holds `make()` under one `deferred` lock
+    /// acquisition, avoiding both double-locking and redundant heap boxing.
+    pub(crate) fn hold_once(&self, id: usize, make: impl FnOnce() -> Box<dyn std::any::Any + Send>) {
+        let mut deferred = self.deferred_mut();
+        if deferred.kept_ids.insert(id) {
+            deferred.held.push(make());
+        }
+    }
+
+    /// Runs `f` with a [`DeferredHoldBatch`] holding `self`'s deferred lock once.
+    pub(crate) fn hold_batch(&self, f: impl FnOnce(&mut DeferredHoldBatch<'_>)) {
+        let mut deferred = self.deferred_mut();
+        let mut batch = DeferredHoldBatch { deferred: &mut deferred };
+        f(&mut batch);
     }
 
     /// The title's occlusion queries on the list (`crate::query`).
@@ -23772,6 +23805,28 @@ mod removal_report_tests {
         assert_eq!(list.close_tag.load(Ordering::Acquire), closing::TAG_OPEN);
         list.close();
         list.release();
+    }
+
+    #[test]
+    fn deferred_hold_batch_deduplicates_by_id() {
+        let mut d = Deferred::default();
+        let mut batch = DeferredHoldBatch { deferred: &mut d };
+        let mut calls = 0usize;
+        batch.hold_once(0x100, || {
+            calls += 1;
+            Box::new(1u32)
+        });
+        batch.hold_once(0x100, || {
+            calls += 1;
+            Box::new(2u32)
+        });
+        batch.hold_once(0x200, || {
+            calls += 1;
+            Box::new(3u32)
+        });
+        assert_eq!(calls, 2);
+        assert_eq!(d.held.len(), 2);
+        assert_eq!(d.kept_ids.len(), 2);
     }
 
     #[test]

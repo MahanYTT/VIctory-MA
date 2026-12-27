@@ -2703,9 +2703,8 @@ unsafe impl Sync for Holds {}
 /// Hold one complete generation per recording, including the instance array,
 /// position ranges, leases and spans. Never deduplicate by a reusable GPU VA.
 fn keep_generation(list: &HostList, g: Arc<Generation>) {
-    if list.first(Arc::as_ptr(&g) as usize) {
-        list.hold(Box::new(g));
-    }
+    let id = Arc::as_ptr(&g) as usize;
+    list.hold_once(id, || Box::new(g));
 }
 
 /// The recorded binding may run before, between, or after queued rebuilds.
@@ -2874,8 +2873,15 @@ pub(crate) fn structure(
         let held = readers(title);
         if let Some(s) = held.first() {
             let binding = (s.gpu, pool + s.range.as_ref().map_or(0, |r| r.at));
-            for g in held {
-                keep_generation(list, g);
+            if held.len() == 1 {
+                keep_generation(list, held.into_iter().next().unwrap());
+            } else {
+                list.hold_batch(|batch| {
+                    for g in held {
+                        let id = Arc::as_ptr(&g) as usize;
+                        batch.hold_once(id, || Box::new(g));
+                    }
+                });
             }
             count_program(program, hash, P_BOUND_HOST);
             return Some(binding);
@@ -3806,15 +3812,23 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str, program: Option<usize
     let retired = slot_owners(&mut slots, epoch, &mut held);
     drop(retired);
     let shown = slots.iter().filter(|slot| slot.now.is_some()).count();
-    for slot in slots {
-        match slot.now {
-            Some(SlotNow::Generation(g)) => keep_generation(list, g),
-            Some(SlotNow::Resource(r)) => list.keep(&r),
-            None => {}
-        }
-    }
-    for g in held {
-        keep_generation(list, g);
+    if shown != 0 || !held.is_empty() {
+        list.hold_batch(|batch| {
+            for slot in slots {
+                match slot.now {
+                    Some(SlotNow::Generation(g)) => {
+                        let id = Arc::as_ptr(&g) as usize;
+                        batch.hold_once(id, || Box::new(g));
+                    }
+                    Some(SlotNow::Resource(r)) => batch.keep(&r),
+                    None => {}
+                }
+            }
+            for g in held {
+                let id = Arc::as_ptr(&g) as usize;
+                batch.hold_once(id, || Box::new(g));
+            }
+        });
     }
     if shown == 0 {
         H[H_NONE_SHOWN].fetch_add(1, Ordering::Relaxed);
@@ -3859,8 +3873,11 @@ pub(crate) fn counters() -> Option<u64> {
 }
 
 /// A listed program bound with its walks (its translation without queries).
-pub(crate) fn walks_bound(hash: &str, program: Option<usize>) {
+pub(crate) fn walks_bound(hash: &str, program: Option<usize>, said_flag: &std::sync::atomic::AtomicBool) {
     count_program(program, hash, P_WALKS_BOUND);
+    if said_flag.load(Ordering::Relaxed) || said_flag.swap(true, Ordering::Relaxed) {
+        return;
+    }
     static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if !said.iter().any(|h| h == hash) {
@@ -3881,19 +3898,21 @@ pub(crate) fn walks_bound(hash: &str, program: Option<usize>) {
 /// device removed 0x887A0006 in 6d7fe7745ab9c6d8 (RaytraceVBuffer_..._WithFar) right after
 /// this program was said (2026-12-12). Its effect is lost either way: what it would have
 /// traced is not there.
-pub(crate) fn walks_unbuilt(hash: &str) -> bool {
+pub(crate) fn walks_unbuilt(hash: &str, said_flag: &std::sync::atomic::AtomicBool) -> bool {
     let run = !drop_unbuilt();
-    if !run {
-        dropped_unbuilt(hash, 0, "its walks of the console's structures, which nothing builds");
-    } else {
-        static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
-        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-        if !said.iter().any(|h| h == hash) {
-            said.push(hash.to_owned());
-            tracing::warn!(
-                hash,
-                "host ray tracing: a program runs with its walks of the console's structures, which nothing builds"
-            );
+    if !said_flag.load(Ordering::Relaxed) && !said_flag.swap(true, Ordering::Relaxed) {
+        if !run {
+            dropped_unbuilt(hash, 0, "its walks of the console's structures, which nothing builds");
+        } else {
+            static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+            let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+            if !said.iter().any(|h| h == hash) {
+                said.push(hash.to_owned());
+                tracing::warn!(
+                    hash,
+                    "host ray tracing: a program runs with its walks of the console's structures, which nothing builds"
+                );
+            }
         }
     }
     #[cfg(feature = "diagnostics")]
