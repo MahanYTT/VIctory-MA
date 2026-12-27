@@ -222,10 +222,16 @@ impl Session {
 
     /// Where the files of Microsoft's and NVIDIA's are: VIctory's own installation has them in the same folders.
     fn sdk(&self) -> PathBuf {
-        match self.bin.parent() {
-            Some(installation) if self.hosted => installation.to_path_buf(),
-            _ => self.root.join("sdk"),
-        }
+        let env_override = env::var_os("VICTORY_NATIVE_SDK_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        sdk_dir(self.hosted, &self.bin, &self.root, env_override)
+    }
+
+    fn auto_fetch(&self) -> bool {
+        self.hosted
+            && env::var_os("VICTORY_NATIVE_AUTO_FETCH")
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
     }
 
     fn has(&self, folder: &Path, package: &str) -> bool {
@@ -304,6 +310,7 @@ impl Session {
         let dir = self.root.join(&id);
         fs::create_dir(&dir)?;
         let sdk = self.sdk();
+        let fallback_sdk = self.root.join("sdk");
         run(self
             .tool("victory-native-host.exe")
             .arg("pc-program")
@@ -315,17 +322,32 @@ impl Session {
             dir.join("victory_native_game.dll"),
         )?;
         for package in self.packages() {
-            if self.fetch {
+            let stage_from = if self.has(&sdk, package) {
+                sdk.clone()
+            } else if fallback_sdk != sdk && self.has(&fallback_sdk, package) {
+                fallback_sdk.clone()
+            } else if self.fetch {
                 run(self
                     .tool("victory-shadermaker.exe")
                     .arg("fetch")
                     .arg(&sdk)
                     .arg(package))?;
-            }
+                sdk.clone()
+            } else if self.auto_fetch() {
+                fs::create_dir_all(&fallback_sdk)?;
+                run(self
+                    .tool("victory-shadermaker.exe")
+                    .arg("fetch")
+                    .arg(&fallback_sdk)
+                    .arg(package))?;
+                fallback_sdk.clone()
+            } else {
+                sdk.clone()
+            };
             run(self
                 .tool("victory-shadermaker.exe")
                 .arg("stage")
-                .arg(&sdk)
+                .arg(&stage_from)
                 .arg(&dir)
                 .arg(package))
             .map_err(|e| format!("{e}. Install the pinned SDK files or use prepare --fetch."))?;
@@ -377,7 +399,12 @@ impl Session {
         if self.hosted {
             family::begin()?;
         }
-        if self.hosted && self.nvidia && !self.has(&self.sdk(), "nvidia") {
+        if self.hosted
+            && self.nvidia
+            && !self.auto_fetch()
+            && !self.has(&self.sdk(), "nvidia")
+            && !self.has(&self.root.join("sdk"), "nvidia")
+        {
             println!("DLSS is off: the installation does not have the versions of DLSS and Streamline that this renderer was tested with.");
             self.nvidia = false;
         }
@@ -414,6 +441,16 @@ impl Session {
             family.until_alone();
         }
         played
+    }
+}
+
+fn sdk_dir(hosted: bool, bin: &Path, root: &Path, env_override: Option<PathBuf>) -> PathBuf {
+    if hosted && let Some(dir) = env_override {
+        return dir;
+    }
+    match bin.parent() {
+        Some(installation) if hosted => installation.to_path_buf(),
+        _ => root.join("sdk"),
     }
 }
 

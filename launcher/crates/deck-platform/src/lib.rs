@@ -173,8 +173,11 @@ pub fn launch_victory(exe: &Path, cfg: &DeckConfig) -> Result<std::process::Chil
         use std::os::windows::process::CommandExt;
         let mut c = Command::new(exe);
         c.args(&args);
-        // CREATE_NO_WINDOW keeps GUI launches free of a stray console window.
-        c.creation_flags(0x0800_0000);
+        // CREATE_NO_WINDOW keeps default GUI launches free of a stray console window,
+        // while Native (Beta) keeps console output visible for first-run shader-pack prep.
+        if !use_native {
+            c.creation_flags(0x0800_0000);
+        }
         c
     };
 
@@ -206,6 +209,15 @@ pub fn launch_victory(exe: &Path, cfg: &DeckConfig) -> Result<std::process::Chil
     }
     if let Some(ref cache_dir) = cfg.cache_dir {
         cmd.env("VICTORY_CACHE_DIR", cache_dir);
+        if use_native {
+            cmd.env("VICTORY_NATIVE_ROOT", cache_dir.join("native"));
+        }
+    }
+    if use_native {
+        cmd.env(
+            "VICTORY_NATIVE_AUTO_FETCH",
+            if cfg.auto_runtimes { "1" } else { "0" },
+        );
     }
     if let Some(ref bindings) = cfg.bindings_path {
         cmd.env("VICTORY_MNK_BINDINGS", bindings);

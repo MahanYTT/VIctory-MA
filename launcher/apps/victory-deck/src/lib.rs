@@ -91,6 +91,8 @@ pub struct LaunchHost {
     pub nv_heap_mb: Option<Option<u32>>,
     /// Async probe run after the window opens (and after `FixNvidiaHeap`) so GUI startup never blocks.
     pub query_nv_heap: Option<fn() -> Option<Option<u32>>>,
+    /// Whether this `victory.exe` carries the self-extracting native PC renderer bundle.
+    pub native_embedded: bool,
 }
 
 static HOST_CTX: OnceLock<LaunchHost> = OnceLock::new();
@@ -195,7 +197,7 @@ pub struct RuntimeChecks {
 }
 
 impl RuntimeChecks {
-    pub fn probe(paths: &DeckPaths, cfg: &DeckConfig) -> Self {
+    pub fn probe(paths: &DeckPaths, cfg: &DeckConfig, native_embedded: bool) -> Self {
         let exe_dir = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
@@ -239,9 +241,10 @@ impl RuntimeChecks {
         let xess_ok = xess_dirs
             .iter()
             .any(|d| d.join("libxess.dll").is_file() || d.join("libxess_fg.dll").is_file());
-        let native_ok = native_dirs
-            .iter()
-            .any(|d| d.join("victory-native.exe").is_file());
+        let native_ok = native_embedded
+            || native_dirs
+                .iter()
+                .any(|d| d.join("victory-native.exe").is_file());
         Self {
             agility_ok,
             dlss_ok,
@@ -288,6 +291,7 @@ pub struct App {
 
     // Releases & self-update state
     pub embedded_build: Option<String>,
+    pub native_embedded: bool,
     query_nv_heap: Option<fn() -> Option<Option<u32>>>,
     pub nv_fix_busy: bool,
     pub releases: Vec<ReleaseInfo>,
@@ -429,7 +433,7 @@ impl App {
     /// read or write the player's own config or saves.
     fn assemble(paths: DeckPaths, mut cfg: DeckConfig, hw: HardwareSpecs, host: &LaunchHost) -> Self {
         sanitize_config_for_hw(&mut cfg, &hw);
-        let checks = RuntimeChecks::probe(&paths, &cfg);
+        let checks = RuntimeChecks::probe(&paths, &cfg, host.native_embedded);
         let maximized = cfg.remember_window && cfg.window.maximized;
         let palette = Palette::for_theme(cfg.theme);
         let rpc = RpcService::start(rpc_config_from(&cfg), paths.rpc_status_path.clone(), LOGO_SVG);
@@ -451,6 +455,7 @@ impl App {
             saved_seq: 0,
             undo: Vec::new(),
             embedded_build: host.embedded_build.clone(),
+            native_embedded: host.native_embedded,
             query_nv_heap: host.query_nv_heap,
             nv_fix_busy: false,
             releases: Vec::new(),
@@ -1004,7 +1009,7 @@ impl App {
             Message::GameExited { code, ran_secs } => {
                 self.game_started_unix = None;
                 self.hero_kick += 1;
-                self.checks = RuntimeChecks::probe(&self.paths, &self.cfg);
+                self.checks = RuntimeChecks::probe(&self.paths, &self.cfg, self.native_embedded);
                 self.push_rpc();
                 if let Some(code) = code.filter(|c| *c != 0 && ran_secs < 20) {
                     self.set_toast(
@@ -1044,7 +1049,7 @@ impl App {
                 if self.tab != t {
                     self.tab = t;
                     if t == DeckTab::Play {
-                        self.checks = RuntimeChecks::probe(&self.paths, &self.cfg);
+                        self.checks = RuntimeChecks::probe(&self.paths, &self.cfg, self.native_embedded);
                     }
                     self.push_rpc();
                 }

@@ -21,6 +21,7 @@ mod hooks;
 mod inspect;
 mod mips;
 mod mods;
+mod native_bundle;
 mod patch_util;
 mod pieces;
 mod rain;
@@ -413,6 +414,7 @@ fn main() -> Result<()> {
             embedded_build: Some(env!("VICTORY_BUILD").to_owned()),
             nv_heap_mb: None,
             query_nv_heap: Some(victory_gpu::nvprofile::current_heap_mb),
+            native_embedded: native_bundle::is_embedded(),
         })
         .map_err(|e| anyhow::anyhow!("launcher failed: {e}"))?;
         return Ok(());
@@ -622,33 +624,69 @@ fn run_native_command(args: &[String]) -> Result<()> {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
-    let mut candidates = Vec::new();
-    if let Some(ref dir) = exe_dir {
-        candidates.push(dir.join("victory-native.exe"));
-        candidates.push(dir.join("native").join("victory-native.exe"));
+
+    // Resolution order:
+    // 1. Explicit `VICTORY_NATIVE_BIN` override (developer testing)
+    // 2. Manual drop-in beside `victory.exe` (or `<exe_dir>\native\`)
+    // 3. Self-extracted bundle embedded inside `victory.exe` (zero-setup release default)
+    // 4. Previously extracted `%LOCALAPPDATA%\victory\native\bin` or local workspace `native\target\release`
+    let mut native_exe = std::env::var_os("VICTORY_NATIVE_BIN")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_file());
+
+    if native_exe.is_none()
+        && let Some(ref dir) = exe_dir
+    {
+        for cand in [dir.join("victory-native.exe"), dir.join("native").join("victory-native.exe")] {
+            if cand.is_file() {
+                native_exe = Some(cand);
+                break;
+            }
+        }
     }
-    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-        candidates.push(
-            PathBuf::from(local)
-                .join("victory")
-                .join("native")
-                .join("bin")
-                .join("victory-native.exe"),
-        );
+
+    if native_exe.is_none() {
+        native_exe = native_bundle::ensure_extracted()?;
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("native").join("target").join("release").join("victory-native.exe"));
+
+    if native_exe.is_none() {
+        let mut fallback = Vec::new();
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            fallback.push(
+                PathBuf::from(local)
+                    .join("victory")
+                    .join("native")
+                    .join("bin")
+                    .join("victory-native.exe"),
+            );
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            fallback.push(cwd.join("native").join("target").join("release").join("victory-native.exe"));
+        }
+        native_exe = fallback.into_iter().find(|p| p.is_file());
     }
-    let Some(native_exe) = candidates.into_iter().find(|p| p.is_file()) else {
+
+    let Some(native_exe) = native_exe else {
         anyhow::bail!(
-            "victory-native.exe was not found beside victory.exe or in %LOCALAPPDATA%\\victory\\native\\bin. \
-             Build the native tools with `cargo build --release --manifest-path native/Cargo.toml` and place \
-             victory-native.exe, victory-native-host.exe, victory_native_game.dll, victory-shadermaker.exe, \
-             and victory-packtool.exe together."
+            "Native PC renderer tools are not bundled in this build and were not found beside victory.exe. \
+             Use a release build of victory.exe (which bundles them automatically) or build `native/` with \
+             `cargo build --release --manifest-path native/Cargo.toml`."
         );
     };
-    let status = std::process::Command::new(&native_exe)
-        .args(args)
+
+    let mut cmd = std::process::Command::new(&native_exe);
+    cmd.args(args);
+    if std::env::var_os("VICTORY_NATIVE_SDK_DIR").is_none_or(|v| v.is_empty())
+        && let Some(ref dir) = exe_dir
+    {
+        cmd.env("VICTORY_NATIVE_SDK_DIR", dir);
+    }
+    if std::env::var_os("VICTORY_NATIVE_AUTO_FETCH").is_none_or(|v| v.is_empty()) {
+        cmd.env("VICTORY_NATIVE_AUTO_FETCH", "1");
+    }
+
+    let status = cmd
         .status()
         .map_err(|e| anyhow::anyhow!("failed to start {}: {e}", native_exe.display()))?;
     if !status.success() {

@@ -284,10 +284,12 @@ fn checks(app: &App, p: Palette, d: Density) -> Element<'_, Message> {
         Upscaler::Off | Upscaler::Dlss | Upscaler::Nis => {}
     }
     if effective_setting_value(&app.cfg, "renderer", "default").eq_ignore_ascii_case("native") {
-        let (ntint, nlabel) = if app.checks.native_ok {
+        let (ntint, nlabel) = if app.native_embedded {
+            (p.accent, "bundled")
+        } else if app.checks.native_ok {
             (p.accent, "ready")
         } else {
-            (p.amber, "build native tools")
+            (p.amber, "not bundled")
         };
         rows = rows.push(line(ntint, "Native PC renderer", status(ntint, nlabel.into())));
     }

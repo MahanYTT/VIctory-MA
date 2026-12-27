@@ -139,6 +139,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=VICTORY_BUILD_ID");
     println!("cargo:rerun-if-env-changed=RC");
     println!("cargo:rerun-if-env-changed=WINDRES");
+    println!("cargo:rerun-if-env-changed=VICTORY_EMBED_NATIVE");
+    println!("cargo:rerun-if-env-changed=VICTORY_EMBED_NATIVE_DIR");
     source_commit();
     let build = std::env::var("VICTORY_BUILD_NAME")
         .ok()
@@ -160,6 +162,7 @@ fn main() {
     }
 
     embed_icon_and_version(&build);
+    embed_native_bundle();
 }
 
 fn embed_icon_and_version(build: &str) {
@@ -287,4 +290,181 @@ fn embed_icon_and_version(build: &str) {
             }
         }
     }
+}
+
+const NATIVE_BUNDLE_MAGIC: &[u8; 8] = b"VNBNDL01";
+const NATIVE_BUNDLE_FILES: [&str; 5] = [
+    "victory-native.exe",
+    "victory-native-host.exe",
+    "victory_native_game.dll",
+    "victory-shadermaker.exe",
+    "victory-packtool.exe",
+];
+
+fn embed_native_bundle() {
+    let Ok(out_dir) = std::env::var("OUT_DIR") else {
+        return;
+    };
+    let out_path = Path::new(&out_dir).join("native_bundle.bin");
+    let stamp_path = Path::new(&out_dir).join("native_bundle.stamp");
+
+    let disabled = std::env::var("VICTORY_EMBED_NATIVE")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"));
+    if disabled {
+        write_empty_bundle(&out_path, &stamp_path);
+        return;
+    }
+
+    let explicit_dir = std::env::var_os("VICTORY_EMBED_NATIVE_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let profile = std::env::var("PROFILE").unwrap_or_default();
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
+    let default_dir = Path::new(&manifest_dir)
+        .join("..")
+        .join("..")
+        .join("native")
+        .join("target")
+        .join("release");
+
+    let source_dir = if let Some(dir) = explicit_dir {
+        for name in NATIVE_BUNDLE_FILES {
+            let p = dir.join(name);
+            assert!(
+                p.is_file(),
+                "VICTORY_EMBED_NATIVE_DIR={} is missing {name}",
+                dir.display()
+            );
+        }
+        Some(dir)
+    } else if profile == "release"
+        && NATIVE_BUNDLE_FILES.iter().all(|name| default_dir.join(name).is_file())
+    {
+        Some(default_dir)
+    } else {
+        None
+    };
+
+    let Some(dir) = source_dir else {
+        write_empty_bundle(&out_path, &stamp_path);
+        return;
+    };
+
+    let mut stamp = String::new();
+    for name in NATIVE_BUNDLE_FILES {
+        let path = dir.join(name);
+        println!("cargo:rerun-if-changed={}", path.display());
+        let meta = std::fs::metadata(&path).expect("native tool metadata");
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        stamp.push_str(&format!("{name}:{}:{modified}\n", meta.len()));
+    }
+
+    if out_path.is_file()
+        && std::fs::read_to_string(&stamp_path).is_ok_and(|prev| prev == stamp)
+    {
+        return;
+    }
+
+    let mut archive = Vec::new();
+    archive.extend_from_slice(NATIVE_BUNDLE_MAGIC);
+    archive.extend_from_slice(&(NATIVE_BUNDLE_FILES.len() as u32).to_le_bytes());
+    for name in NATIVE_BUNDLE_FILES {
+        let path = dir.join(name);
+        let raw = std::fs::read(&path).expect("reading native tool binary");
+        let raw_len = u32::try_from(raw.len()).expect("native tool exceeds 4 GiB");
+        let hash = fnv1a64(&raw);
+        let comp = lz4_compress(&raw);
+        let comp_len = u32::try_from(comp.len()).expect("compressed native tool exceeds 4 GiB");
+        archive.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        archive.extend_from_slice(name.as_bytes());
+        archive.extend_from_slice(&raw_len.to_le_bytes());
+        archive.extend_from_slice(&hash.to_le_bytes());
+        archive.extend_from_slice(&comp_len.to_le_bytes());
+        archive.extend_from_slice(&comp);
+    }
+
+    std::fs::write(&out_path, &archive).expect("writing native_bundle.bin");
+    std::fs::write(&stamp_path, &stamp).expect("writing native_bundle.stamp");
+}
+
+fn write_empty_bundle(out_path: &Path, stamp_path: &Path) {
+    if !out_path.is_file() || std::fs::metadata(out_path).is_ok_and(|m| m.len() != 0) {
+        let _ = std::fs::write(out_path, []);
+    }
+    let _ = std::fs::remove_file(stamp_path);
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn lz4_compress(src: &[u8]) -> Vec<u8> {
+    if src.is_empty() {
+        return Vec::new();
+    }
+    const MFLIMIT: usize = 12;
+    const LAST_LITERALS: usize = 5;
+    const MAX_DIST: usize = 65_535;
+    const HASH_BITS: usize = 16;
+
+    let mut out = Vec::with_capacity(src.len() / 2 + 64);
+    let emit_len = |out: &mut Vec<u8>, mut extra: usize| {
+        while extra >= 255 {
+            out.push(255);
+            extra -= 255;
+        }
+        out.push(extra as u8);
+    };
+
+    let mut anchor = 0usize;
+    if src.len() >= MFLIMIT {
+        let mut table = vec![0u32; 1 << HASH_BITS];
+        let limit = src.len() - MFLIMIT;
+        let match_limit = src.len() - LAST_LITERALS;
+        let mut ip = 0usize;
+        while ip <= limit {
+            let v = u32::from_le_bytes([src[ip], src[ip + 1], src[ip + 2], src[ip + 3]]);
+            let h = (v.wrapping_mul(2_654_435_761) >> (32 - HASH_BITS)) as usize;
+            let cand = table[h] as usize;
+            table[h] = ip as u32;
+            if ip > cand && ip - cand <= MAX_DIST && src[cand..cand + 4] == src[ip..ip + 4] {
+                let lit_len = ip - anchor;
+                let mut mlen = 4usize;
+                while ip + mlen < match_limit && src[cand + mlen] == src[ip + mlen] {
+                    mlen += 1;
+                }
+                let extra_mlen = mlen - 4;
+                out.push(((lit_len.min(15) as u8) << 4) | (extra_mlen.min(15) as u8));
+                if lit_len >= 15 {
+                    emit_len(&mut out, lit_len - 15);
+                }
+                out.extend_from_slice(&src[anchor..ip]);
+                out.extend_from_slice(&((ip - cand) as u16).to_le_bytes());
+                if extra_mlen >= 15 {
+                    emit_len(&mut out, extra_mlen - 15);
+                }
+                ip += mlen;
+                anchor = ip;
+                continue;
+            }
+            ip += 1;
+        }
+    }
+    let lit_len = src.len() - anchor;
+    out.push((lit_len.min(15) as u8) << 4);
+    if lit_len >= 15 {
+        emit_len(&mut out, lit_len - 15);
+    }
+    out.extend_from_slice(&src[anchor..]);
+    out
 }

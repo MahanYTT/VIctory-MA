@@ -189,6 +189,24 @@ fn the_launcher_keeps_the_players_settings_and_no_switch_of_a_renderer() {
     };
     let hosted = parse(&["--hosted"]).unwrap();
     assert_eq!(hosted.sdk(), env::temp_dir().join("installation"));
+    assert_eq!(
+        sdk_dir(
+            true,
+            &env::temp_dir().join("extracted").join("abc123"),
+            &env::temp_dir().join("root"),
+            Some(env::temp_dir().join("victory-dir")),
+        ),
+        env::temp_dir().join("victory-dir")
+    );
+    assert_eq!(
+        sdk_dir(
+            false,
+            &env::temp_dir().join("extracted").join("abc123"),
+            &env::temp_dir().join("root"),
+            Some(env::temp_dir().join("victory-dir")),
+        ),
+        env::temp_dir().join("root").join("sdk")
+    );
     assert_eq!(parse(&[]).unwrap().sdk(), env::temp_dir().join("root").join("sdk"));
     assert!(parse(&["--hosted", "--hosted"]).is_err());
 }
