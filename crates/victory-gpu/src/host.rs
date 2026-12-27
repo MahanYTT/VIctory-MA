@@ -16362,8 +16362,20 @@ impl HostList {
         if !self.has_dirty(DIRTY_ENTRIES) {
             return;
         }
-        for (copy, sub, layout) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            copy.stated(*sub, *layout);
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut i = 0;
+        while i < entries.len() {
+            let copy = &entries[i].0;
+            let mut end = i + 1;
+            while end < entries.len() && std::sync::Arc::ptr_eq(copy, &entries[end].0) {
+                end += 1;
+            }
+            if end == i + 1 {
+                copy.stated(entries[i].1, entries[i].2);
+            } else {
+                copy.stated_batch(entries[i..end].iter().map(|&(_, sub, layout)| (sub, layout)));
+            }
+            i = end;
         }
     }
 

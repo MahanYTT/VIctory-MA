@@ -2277,6 +2277,15 @@ impl HostTexture {
         layouts.state(self.shape, sub, layout);
     }
 
+    /// Applies multiple consecutive layout transitions to this texture under
+    /// one `layouts` mutex acquisition (e.g. multi-mip or multi-slice chains).
+    pub(crate) fn stated_batch(&self, items: impl IntoIterator<Item = ([u32; 6], u32)>) {
+        let mut layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        for (sub, layout) in items {
+            layouts.state(self.shape, sub, layout);
+        }
+    }
+
     /// The layout of flattened subresource `subresource` after the lists
     /// submitted so far, or `None` if out of range for `self.shape`.
     pub(crate) fn layout_of(&self, subresource: u32) -> Option<u32> {

@@ -19339,4 +19339,62 @@ mod promoted_stage_cache_tests {
         assert_eq!(cache.generation, 1);
         assert_eq!(cache.get(0x3000_0000, 128, 0), None);
     }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_overnight_hot_paths() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // 1. RootViewCache O(1) hit + scope sync throughput.
+        let mut rvc = RootViewCache::default();
+        let scope = (42, 1, 100, 0, 500);
+        rvc.sync(scope);
+        for i in 0..8u64 {
+            rvc.insert(0x1_0000_0000 + i * 0x1000, 256, (i & 1) as u8, 0x8_0000_0000 + i * 0x1000);
+        }
+        let iters = 2_000_000u64;
+        let t0 = Instant::now();
+        let mut acc = 0u64;
+        for i in 0..iters {
+            rvc.sync(black_box(scope));
+            let k = i & 7;
+            if let Some(gpu) = rvc.get(black_box(0x1_0000_0000 + k * 0x1000), 256, (k & 1) as u8) {
+                acc = acc.wrapping_add(gpu);
+            }
+        }
+        let rvc_ns = t0.elapsed().as_nanos() as f64 / iters as f64;
+        black_box(acc);
+
+        // 2. Batched read_records_handles_uninit (8 records, 1 Acquire fence) vs 8x single record_words.
+        let slots = [[0u64; 4]; 8];
+        let handles: [u64; 8] = std::array::from_fn(|i| std::ptr::from_ref(&slots[i]) as u64);
+        let batch_iters = 500_000u64;
+        let t1 = Instant::now();
+        let mut sum_single = 0u64;
+        for _ in 0..batch_iters {
+            for &h in &handles {
+                let w = crate::descriptor::record_words(black_box(h));
+                sum_single = sum_single.wrapping_add(w[0]);
+            }
+        }
+        let single_ns = t1.elapsed().as_nanos() as f64 / batch_iters as f64;
+
+        let t2 = Instant::now();
+        let mut sum_batch = 0u64;
+        let mut out = [std::mem::MaybeUninit::<[u64; 4]>::uninit(); 8];
+        for _ in 0..batch_iters {
+            let got = crate::descriptor::read_records_handles_uninit(black_box(&handles), &mut out);
+            for w in got {
+                sum_batch = sum_batch.wrapping_add(w[0]);
+            }
+        }
+        let batch_ns = t2.elapsed().as_nanos() as f64 / batch_iters as f64;
+        assert_eq!(sum_single, sum_batch);
+
+        eprintln!(
+            "BENCH RootViewCache hit+sync: {rvc_ns:.2} ns/op | 8x record_words: {single_ns:.1} ns vs batched read_records_handles_uninit: {batch_ns:.1} ns ({:.2}x faster)",
+            single_ns / batch_ns.max(0.1)
+        );
+    }
 }

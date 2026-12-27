@@ -237,6 +237,15 @@ impl ShaderHeaps {
         containing_heap(&snapshot.ranges, handle)
     }
 
+    fn find_range(&self, start: u64, end: u64, snapshot: &mut HeapSnapshot) -> RangeHit {
+        use std::sync::atomic::Ordering;
+        let generation = self.generation.load(Ordering::Acquire);
+        if snapshot.generation != generation || generation == u64::MAX {
+            self.refresh(snapshot);
+        }
+        containing_range(&snapshot.ranges, start, end)
+    }
+
     // Copy the ranges and their generation under the same lock. A writer
     // may already have advanced beyond the generation we saw in find.
     #[cold]
@@ -247,6 +256,33 @@ impl ShaderHeaps {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RangeHit {
+    None,
+    Whole(usize),
+    Mixed,
+}
+
+fn containing_range(ranges: &[(u64, u64, usize)], start: u64, end: u64) -> RangeHit {
+    if start >= end {
+        return RangeHit::None;
+    }
+    let mut found: Option<(u64, u64, usize)> = None;
+    for &(s, e, at) in ranges {
+        if s < end && start < e {
+            if found.is_some() {
+                return RangeHit::Mixed;
+            }
+            found = Some((s, e, at));
+        }
+    }
+    match found {
+        None => RangeHit::None,
+        Some((s, e, at)) if start >= s && end <= e => RangeHit::Whole(at),
+        Some(_) => RangeHit::Mixed,
+    }
+}
+
 fn containing_heap(ranges: &[(u64, u64, usize)], handle: u64) -> Option<usize> {
     let &(_, _, at) = ranges
         .iter()
@@ -254,14 +290,15 @@ fn containing_heap(ranges: &[(u64, u64, usize)], handle: u64) -> Option<usize> {
     Some(at)
 }
 
+thread_local! {
+    static LOCAL_SHADER_HEAPS: std::cell::RefCell<HeapSnapshot> = const {
+        std::cell::RefCell::new(HeapSnapshot { ranges: Vec::new(), generation: 0 })
+    };
+}
+
 /// The shader-visible heap holding `handle`, and the descriptor's index.
 fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
-    thread_local! {
-        static LOCAL: std::cell::RefCell<HeapSnapshot> = const {
-            std::cell::RefCell::new(HeapSnapshot { ranges: Vec::new(), generation: 0 })
-        };
-    }
-    let at = LOCAL
+    let at = LOCAL_SHADER_HEAPS
         .try_with(|local| SHADER_HEAPS.find(handle, &mut local.borrow_mut()))
         .unwrap_or_else(|_| {
             // Thread-local destruction may already have run.
@@ -271,6 +308,71 @@ fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
     // keep the heap live throughout access to its descriptors.
     let heap = unsafe { &*(at as *const Heap) };
     Some((heap, heap.index(handle)?))
+}
+
+/// Mirrors a contiguous range `[dst, dst + count * step)` of descriptor slots
+/// in a single shader-heap lookup, skipping CPU-only heaps in O(1) and
+/// batching `pending` queue pushes when unmaterialized.
+fn mirror_range(dst: u64, count: u32, step: u64, by: host::By) {
+    if count == 0 || step == 0 {
+        return;
+    }
+    if count == 1 {
+        mirror(dst, by);
+        return;
+    }
+    let Some(end) = dst.checked_add(u64::from(count) * step) else {
+        for i in 0..u64::from(count) {
+            mirror(dst + i * step, by);
+        }
+        return;
+    };
+    let hit = LOCAL_SHADER_HEAPS
+        .try_with(|local| SHADER_HEAPS.find_range(dst, end, &mut local.borrow_mut()))
+        .unwrap_or_else(|_| containing_range(&SHADER_HEAPS.read(), dst, end));
+    match hit {
+        RangeHit::None => {}
+        RangeHit::Whole(at) => {
+            // SAFETY: as in `shader_slot`, callers keep the heap live across descriptor writes.
+            let heap = unsafe { &*(at as *const Heap) };
+            let Some(first) = heap.index(dst) else {
+                return;
+            };
+            if u64::from(first) + u64::from(count) > u64::from(heap.desc.count)
+                || increment(heap.desc.kind).map(u64::from) != Some(step)
+            {
+                for i in 0..u64::from(count) {
+                    mirror(dst + i * step, by);
+                }
+                return;
+            }
+            if let Some(host) = heap.host.get() {
+                if let Some(host) = host {
+                    for i in 0..count {
+                        let _ = host.mirror_by(first + i, dst + u64::from(i) * step, by);
+                    }
+                }
+                return;
+            }
+            let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
+            match heap.host.get() {
+                None => pending.extend(first..first + count),
+                Some(host) => {
+                    drop(pending);
+                    if let Some(host) = host {
+                        for i in 0..count {
+                            let _ = host.mirror_by(first + i, dst + u64::from(i) * step, by);
+                        }
+                    }
+                }
+            }
+        }
+        RangeHit::Mixed => {
+            for i in 0..u64::from(count) {
+                mirror(dst + i * step, by);
+            }
+        }
+    }
 }
 
 /// Runs `f` on `handle`'s host heap slot once materialized, or queues `index`
@@ -2414,8 +2516,9 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
             // SAFETY: both ranges are descriptor slots the title owns.
             unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
         }
-        for i in 0..u64::from(count) {
-            mirror(dst + i * step, host::By::Write);
+        // Only CBV/SRV/UAV and Sampler heaps can be shader-visible in D3D12.
+        if kind == VIEWS_KIND || kind == SAMPLERS {
+            mirror_range(dst, count, step, host::By::Write);
         }
         // Advance every persistent table overlapped by the copy.
         if kind == VIEWS_KIND {
@@ -2442,19 +2545,20 @@ pub(crate) extern "system" fn copy(
         return;
     };
     // Each range as (start, count); a null size array means one descriptor
-    // per range.
-    let ranges = |n: u32, starts: *const u64, sizes: *const u32| -> Vec<(u64, u32)> {
-        (0..n as usize)
-            .map(|i| {
-                // SAFETY: the title passes `n` starts and sizes (or null sizes).
-                unsafe {
-                    (
-                        *starts.add(i),
-                        if sizes.is_null() { 1 } else { *sizes.add(i) },
-                    )
-                }
-            })
-            .collect()
+    // per range. Keep small copies (<= 16 ranges) off the heap.
+    let ranges = |n: u32, starts: *const u64, sizes: *const u32| -> smallvec::SmallVec<[(u64, u32); 16]> {
+        let mut out = smallvec::SmallVec::with_capacity(n as usize);
+        for i in 0..n as usize {
+            // SAFETY: the title passes `n` starts and sizes (or null sizes).
+            let entry = unsafe {
+                (
+                    *starts.add(i),
+                    if sizes.is_null() { 1 } else { *sizes.add(i) },
+                )
+            };
+            out.push(entry);
+        }
+        out
     };
     if dst_starts.is_null() || src_starts.is_null() {
         return;
@@ -3151,5 +3255,22 @@ mod placed_view_tests {
             }
             writer.join().unwrap();
         });
+    }
+
+    #[test]
+    fn containing_range_classifies_disjoint_whole_and_boundary_spans() {
+        let ranges = [(0x1000, 0x2000, 1usize), (0x4000, 0x5000, 2usize)];
+        assert_eq!(containing_range(&ranges, 0x2000, 0x2000), RangeHit::None);
+        assert_eq!(containing_range(&ranges, 0x2000, 0x3000), RangeHit::None);
+        assert_eq!(containing_range(&ranges, 0x1000, 0x1400), RangeHit::Whole(1));
+        assert_eq!(containing_range(&ranges, 0x4000, 0x5000), RangeHit::Whole(2));
+        assert_eq!(containing_range(&ranges, 0x0F00, 0x1100), RangeHit::Mixed);
+        assert_eq!(containing_range(&ranges, 0x1F00, 0x2100), RangeHit::Mixed);
+        assert_eq!(containing_range(&ranges, 0x1800, 0x4800), RangeHit::Mixed);
+
+        // Overlapping shader heaps must fall back to Mixed so first-match order stands.
+        let overlapping = [(0x1000, 0x2000, 1usize), (0x1800, 0x2800, 2usize)];
+        assert_eq!(containing_range(&overlapping, 0x1900, 0x1A00), RangeHit::Mixed);
+        assert_eq!(containing_range(&overlapping, 0x1000, 0x1400), RangeHit::Whole(1));
     }
 }
