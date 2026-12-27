@@ -158,6 +158,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORY_STACKS_AT_KILL",
     "VICTORY_TITLE_WATCHDOG",
     "VICTORY_SUBMIT_AHEAD",
+    "VICTORY_SUBMIT_AHEAD_THIN",
     "VICTORY_HIDE_PIPELINE_BANNER",
     "VICTORY_GAME_LANGUAGE",
     "VICTORY_WEATHER_FIX",
@@ -1253,6 +1254,7 @@ mod tests {
             "VICTORY_PLACE_MOVE", "VICTORY_COPY_ADMIT_RESERVE_MB", "VICTORY_COPY_SLAB_BUDGET", "VICTORY_COPY_SLAB_BINS",
             "VICTORY_BIND_SPARE_TRIM", "VICTORY_IDLE_INDIRECT_CAP_MB",
             "VICTORY_ASYNC_CLOSE", "VICTORY_CBV_SCRATCH_REUSE", "VICTORY_SECONDARY_MIP_BIAS",
+            "VICTORY_SUBMIT_AHEAD", "VICTORY_SUBMIT_AHEAD_THIN",
         ] {
             assert!(affects_blobs(OsStr::new(&format!("{key}_EXTRA"))));
             for spelling in [key.to_owned(), key.to_ascii_lowercase()] {

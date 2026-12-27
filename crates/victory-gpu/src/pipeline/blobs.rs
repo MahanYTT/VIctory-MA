@@ -751,15 +751,19 @@ fn loaded_pack() -> Option<&'static pack::BlobPack> {
     PACK.get().and_then(Option::as_ref)
 }
 
-fn trim_pack_working_set_async() {
+pub(super) fn trim_pack_working_set_async() {
     let Some(pack) = loaded_pack() else {
         return;
     };
-    // Only evict the memory-mapped pack working set when system memory is
-    // actually tight (< 2 GiB free RAM or commit). On systems with ample RAM,
-    // keeping `pack-v1.bin` warm avoids hard page faults on late gameplay/emote PSOs.
-    const TRIM_PRESSURE_BYTES: u64 = 2 << 30;
-    if let Some((avail_commit, avail_phys)) = super::make::avail_memory_headroom()
+    // Evict cold startup pages of large (>= 2 GiB) mapped packs immediately
+    // into Windows' Standby list (`VirtualUnlock`), or any pack when system
+    // RAM or commit headroom drops below 4 GiB. Standby pages remain in RAM
+    // with zero disk I/O if re-read, while letting Windows reclaim them for
+    // world streaming before free physical memory collapses below 1 GiB.
+    const TRIM_PRESSURE_BYTES: u64 = 4 << 30;
+    const LARGE_PACK_BYTES: usize = 2 << 30;
+    if pack.byte_len() < LARGE_PACK_BYTES
+        && let Some((avail_commit, avail_phys)) = super::make::avail_memory_headroom()
         && avail_phys >= TRIM_PRESSURE_BYTES
         && avail_commit >= TRIM_PRESSURE_BYTES
     {
@@ -776,11 +780,21 @@ fn trim_pack_working_set_async() {
     let _ = std::thread::Builder::new()
         .name("victory-pack-trim".into())
         .spawn(move || {
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                };
+                // SAFETY: current thread handle is always valid.
+                unsafe {
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+            }
             pack.trim_working_set();
-            tracing::debug!(
+            tracing::info!(
                 entries = pack.len(),
                 pack_mb = format_args!("{:.1}", pack.byte_len() as f64 / 1e6),
-                "pipeline blob pack: trimmed mapped working set after startup"
+                "pipeline blob pack: trimmed mapped working set to Standby cache"
             );
         });
 }

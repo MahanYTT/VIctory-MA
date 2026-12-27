@@ -3803,12 +3803,21 @@ mod closing {
         unsafe { list.Close() }.err().map_or(0, |e| e.code().0)
     }
 
+    fn async_close_enabled(threads: usize, raw: Option<&str>) -> bool {
+        match raw.map(str::trim) {
+            Some(v) if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") => true,
+            Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => false,
+            _ => threads >= 12,
+        }
+    }
+
     fn closer() -> Option<&'static Closer<ID3D12GraphicsCommandList>> {
         static CLOSER: OnceLock<Option<Arc<Closer<ID3D12GraphicsCommandList>>>> = OnceLock::new();
         CLOSER.get_or_init(|| {
-            // Opt-in until matched route benchmarks and the visual gate confirm it.
-            let on = std::env::var("VICTORY_ASYNC_CLOSE").is_ok_and(|v| v.trim() == "1");
-            tracing::info!(on, "perf: async command-list close worker (VICTORY_ASYNC_CLOSE)");
+            let threads = effective_frame_threads();
+            let raw = std::env::var("VICTORY_ASYNC_CLOSE").ok();
+            let on = async_close_enabled(threads, raw.as_deref());
+            tracing::info!(on, threads, "perf: async command-list close worker (VICTORY_ASYNC_CLOSE)");
             if !on {
                 return None;
             }
@@ -3972,6 +3981,20 @@ mod closing {
                 worker.join().unwrap();
             });
             assert!(counts.iter().all(|v| v.load(Ordering::Relaxed) == 1));
+        }
+
+        #[test]
+        fn async_close_defaults_on_for_twelve_or_more_frame_threads() {
+            assert!(!async_close_enabled(8, None));
+            assert!(!async_close_enabled(11, None));
+            assert!(async_close_enabled(12, None));
+            assert!(async_close_enabled(16, None));
+            assert!(!async_close_enabled(16, Some("0")));
+            assert!(!async_close_enabled(16, Some(" false ")));
+            assert!(!async_close_enabled(16, Some("OFF")));
+            assert!(async_close_enabled(8, Some("1")));
+            assert!(async_close_enabled(8, Some(" true ")));
+            assert!(async_close_enabled(8, Some("on")));
         }
     }
 
@@ -18816,6 +18839,7 @@ fn hitch_copy_samples_straddle_the_second_counter_reset() {
 struct Meter {
     since: std::time::Instant,
     frames: u32,
+    logged_frames: u64,
     #[cfg(feature = "diagnostics")]
     copy_stats_frames: u64,
     drawn: u64,
@@ -18838,6 +18862,7 @@ impl Meter {
         Meter {
             since: now,
             frames: 0,
+            logged_frames: 0,
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
@@ -18955,6 +18980,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         self.frames += 1;
+        self.logged_frames += 1;
         #[cfg(feature = "diagnostics")]
         {
             self.copy_stats_frames += 1;
@@ -18977,7 +19003,6 @@ impl Meter {
         let [cpu, gpu] = [0, 1].map(|i| {
             SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
         });
-        closing::line(frames);
         let prep = PREPARING.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
         let back = COPY_BACK.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
         if thresh != 0 {
@@ -19173,8 +19198,10 @@ impl Meter {
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
+            let logged_frames = std::mem::take(&mut self.logged_frames).max(1) as f64;
             self.intervals_line();
-            crate::submitahead::line(frames);
+            closing::line(logged_frames);
+            crate::submitahead::line(logged_frames);
             crate::reflex::line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();

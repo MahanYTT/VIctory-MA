@@ -253,6 +253,13 @@ fn reload_dxil(container: &[u8], quad: bool) -> Option<Arc<[u8]>> {
     }
     bytes
 }
+/// Reclaims cold pipeline blob pack working-set pages and resident DXIL
+/// bytecodes when host physical memory drops under pressure during gameplay.
+pub(crate) fn reclaim_on_low_memory() {
+    blobs::trim_pack_working_set_async();
+    shed_dxil();
+}
+
 /// Drops translated DXIL bytecodes from non-replaced shaders once warmup has
 /// finished, keeping `Shader::container` and binding metadata resident. Late
 /// pipelines reload DXIL on demand via `Shader::dxil_bytes` without re-pinning.
@@ -262,10 +269,10 @@ pub(crate) fn shed_dxil() {
         return;
     }
     // Mirror `blobs::trim_pack_working_set_async`: when the system has ample
-    // free RAM & commit (>= 2 GiB each), keep translated DXIL resident so late
+    // free RAM & commit (>= 3 GiB each), keep translated DXIL resident so late
     // gameplay / emote VFX pipelines never incur disk reload or re-translation.
-    const SHED_PRESSURE_BYTES: u64 = 2 << 30;
-    const SHED_RECOVER_BYTES: u64 = 3 << 30;
+    const SHED_PRESSURE_BYTES: u64 = 3 << 30;
+    const SHED_RECOVER_BYTES: u64 = 4 << 30;
     if let Some((avail_commit, avail_phys)) = make::avail_memory_headroom()
         && avail_phys >= SHED_PRESSURE_BYTES
         && avail_commit >= SHED_PRESSURE_BYTES

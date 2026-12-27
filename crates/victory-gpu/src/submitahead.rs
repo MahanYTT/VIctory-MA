@@ -138,10 +138,30 @@ pub(crate) fn on() -> bool {
     })
 }
 
+/// Whether async thin-list pipelining through `victory-submit-ahead` is active
+/// (`VICTORY_SUBMIT_AHEAD_THIN`, default ON when `VICTORY_SUBMIT_AHEAD` is on;
+/// set `0`/`off`/`false` to wait for thin translation on the title thread).
+pub(crate) fn thin_on() -> bool {
+    static THIN_ON: OnceLock<bool> = OnceLock::new();
+    *THIN_ON.get_or_init(|| {
+        if !on() {
+            return false;
+        }
+        let enabled = enabled_value(std::env::var("VICTORY_SUBMIT_AHEAD_THIN").ok().as_deref());
+        tracing::info!(
+            on = enabled,
+            "submit ahead (VICTORY_SUBMIT_AHEAD_THIN): thin-list translation drains asynchronously on victory-submit-ahead"
+        );
+        enabled
+    })
+}
+
 /// A call queued for `victory-submit-ahead`.
 enum Work {
     /// A detached title submission.
     Lists(crate::queue::Ahead),
+    /// A detached batch of thin-list recordings drained and submitted on `victory-submit-ahead`.
+    ThinLists { queue: usize, batch: crate::list::ThinBatch },
     /// A queued `Signal` (inline, zero heap allocation).
     Signal { queue: usize, fence: crate::fence::FenceRef, value: u64 },
     /// A queued `Wait` (inline, zero heap allocation).
@@ -284,6 +304,15 @@ pub(crate) fn push_lists(ahead: crate::queue::Ahead, began: Instant) {
     add(TAKE_US, began.elapsed().as_micros() as u64);
 }
 
+/// Enqueues a detached thin-list batch (closed and promoted starting at `began`)
+/// so the title submit thread returns immediately without blocking on translation.
+pub(crate) fn push_thin_lists(queue: usize, batch: crate::list::ThinBatch, began: Instant) {
+    add(CALLS, 1);
+    add(LISTS, batch.lists() as u64);
+    push(Work::ThinLists { queue, batch });
+    add(TAKE_US, began.elapsed().as_micros() as u64);
+}
+
 /// Enqueues a queue `Signal` behind pending calls ([`busy`]) without heap allocation.
 pub(crate) fn push_signal(queue: usize, fence: crate::fence::FenceRef, value: u64) {
     add(OTHER, 1);
@@ -335,6 +364,7 @@ fn wait_all(why: Drain) {
 fn run(work: Work) {
     match work {
         Work::Lists(ahead) => ahead.run(),
+        Work::ThinLists { queue, batch } => crate::queue::run_thin_ahead(queue, batch),
         Work::Signal { queue, fence, value } => crate::queue::run_signal(queue, fence, value),
         Work::Wait { queue, fence, value } => crate::queue::run_wait(queue, fence, value),
         #[cfg(test)]
@@ -483,6 +513,19 @@ mod tests {
         assert!(!opted_value("false"));
         assert!(!opted_value(""));
         assert!(!opted_value("2"));
+    }
+
+    #[test]
+    fn default_on_parsing_respects_explicit_opt_outs() {
+        assert!(super::enabled_value(None));
+        assert!(super::enabled_value(Some("1")));
+        assert!(super::enabled_value(Some("true")));
+        assert!(super::enabled_value(Some("")));
+        assert!(!super::enabled_value(Some("0")));
+        assert!(!super::enabled_value(Some(" 0 ")));
+        assert!(!super::enabled_value(Some("off")));
+        assert!(!super::enabled_value(Some("OFF")));
+        assert!(!super::enabled_value(Some("false")));
     }
 
     /// Calls run in strict FIFO order even past a full line, and `wait_all` waits for completion.

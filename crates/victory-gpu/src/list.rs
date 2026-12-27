@@ -3825,7 +3825,7 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
 mod thin;
 pub use thin::{set_stream_topology, update_dstorage_pressure};
-pub(crate) use thin::{DetileQueued, WorkerSlot, pack_owner, unpack_owner};
+pub(crate) use thin::{DetileQueued, ThinBatch, ThinKeep, WorkerSlot, pack_owner, unpack_owner};
 
 /// Configured Windows priority of the list translators, without starting them.
 pub fn translator_priority() -> i32 {
@@ -3848,6 +3848,18 @@ pub(crate) fn thin_frame(now: std::time::Instant) {
 /// written down, the lists of ours they were translated into (waited for).
 pub(crate) fn thin_submitted(lists: &[This]) -> Vec<This> {
     thin::submitted(lists)
+}
+
+/// Closes thin fronts and schedules their recordings for workers without
+/// blocking the title thread, handing the batch to `victory-submit-ahead`.
+pub(crate) fn thin_take_submitted(lists: &[This]) -> Option<ThinBatch> {
+    thin::take_submitted(lists)
+}
+
+/// Completes a [`ThinBatch`] on `victory-submit-ahead` and resolves its
+/// translated back-lists while keeping the recordings alive until detach.
+pub(crate) fn thin_finish_submitted(batch: ThinBatch) -> (Vec<This>, ThinKeep) {
+    thin::finish_submitted(batch)
 }
 
 /// Before the title rewrites a global block's table (the caller lets one

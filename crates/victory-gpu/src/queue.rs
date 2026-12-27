@@ -563,6 +563,25 @@ impl Ahead {
     }
 }
 
+/// Drains a [`crate::list::ThinBatch`] on `victory-submit-ahead`, detaches its
+/// translated back-lists, hands DLSS-FG inputs over, drops the recordings so
+/// their empty back shells return to the pool, and executes the submission.
+pub(crate) fn run_thin_ahead(queue_addr: usize, batch: crate::list::ThinBatch) {
+    let this = queue_addr as This;
+    let (made, keep) = crate::list::thin_finish_submitted(batch);
+    let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
+    #[cfg(feature = "diagnostics")]
+    crate::passes::submitted(
+        queue_addr,
+        queue(this).kind,
+        made.iter().flat_map(|&l| crate::list::host_parts(l)),
+    );
+    let ahead = Ahead::take(this, &made);
+    crate::dlssfg::submitted(&made);
+    drop(keep);
+    ahead.run();
+}
+
 /// Keep the fast path in `release_held` in sync with every source of waits,
 /// including a queue waiting on its first fence (victory-rdna 66a9a94).
 fn mark_waiting(this: This) {
@@ -1187,6 +1206,18 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        // Async thin-list pipeline (`VICTORY_SUBMIT_AHEAD_THIN`): close fronts,
+        // promote recordings to `victory-list-*` workers, and hand the batch to
+        // `victory-submit-ahead` so the title submit thread never blocks on
+        // thin-list translation.
+        if !this.is_null() && crate::list::thin_on() && crate::submitahead::thin_on() {
+            let began = std::time::Instant::now();
+            if let Some(batch) = crate::list::thin_take_submitted(lists) {
+                victory_tracy::title_thread_name("title: submits");
+                crate::submitahead::push_thin_lists(this as usize, batch, began);
+                return;
+            }
+        }
         // Lists whose calls are written down: the lists of ours made from them.
         let made;
         let lists = if crate::list::thin_on() {

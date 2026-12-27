@@ -961,6 +961,9 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         compactions_abandoned = rt.compactions_abandoned,
         "card memory summary"
     );
+    if pc_ram_free_mb.is_some_and(|mb| mb < 3072) {
+        crate::pipeline::reclaim_on_low_memory();
+    }
     #[cfg(feature = "diagnostics")]
     placeline::pressure_log::summary();
 }
