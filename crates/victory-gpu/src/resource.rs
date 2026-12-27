@@ -1330,8 +1330,7 @@ impl Layouts {
                 changed = true;
             }
         } else {
-            // MAX counts extend to the edge, even at a nonzero start
-            // (MrEikka, jaxe 7f9a303 via ByBogdy).
+            // MAX counts extend to the edge, even at a nonzero start.
             let plane_stride = mips * slices;
             for plane in sub[4]..sub[4].saturating_add(sub[5]).min(planes) {
                 let p_off = plane * plane_stride;

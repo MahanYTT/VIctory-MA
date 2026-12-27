@@ -874,6 +874,8 @@ mod tests {
                 "shader_cache.rs",
                 "hash.update(&[u8::from(victory_shader::emit::host_nvidia())]);",
             ),
+            ("shader_cache.rs", "victory_shader::emit::host_is_amd(),"),
+            ("shader_cache.rs", "victory_shader::emit::host_nvidia(),"),
             (
                 "pipeline/manifest.rs",
                 "hash.update(&[u8::from(victory_shader::emit::host_nvidia())]);",
