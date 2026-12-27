@@ -10,7 +10,7 @@ use windows_sys::Wdk::System::Threading::{
 };
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    CONTEXT, CONTEXT_FULL_AMD64, GetThreadContext,
+    CONTEXT, CONTEXT_FULL_AMD64, GetThreadContext, RtlLookupFunctionEntry,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
@@ -58,10 +58,104 @@ struct BasicInfo {
 #[repr(C, align(16))]
 struct Aligned(CONTEXT);
 
-/// Prints every other thread's stack to stderr. Each thread is suspended
-/// only while its context is read and unwound into a buffer allocated
-/// beforehand (it may hold the heap lock).
-pub fn dump_stacks() {
+/// A thread of this process, held open for repeated inspection.
+pub struct Thread {
+    id: u32,
+    handle: HANDLE,
+    /// Its TEB pointer, valid for the lifetime of the thread.
+    teb: *const usize,
+}
+
+impl Thread {
+    /// Returns every other live thread in the current process.
+    pub fn others() -> Vec<Thread> {
+        ids_of_others().into_iter().filter_map(Thread::open).collect()
+    }
+
+    fn open(id: u32) -> Option<Thread> {
+        let access = THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION;
+        // SAFETY: opens a thread belonging to our own process.
+        let handle = unsafe { OpenThread(access, 0, id) };
+        if handle.is_null() {
+            return None;
+        }
+        let mut thread = Thread { id, handle, teb: std::ptr::null() };
+        thread.teb = thread.basic()?.teb;
+        (!thread.teb.is_null()).then_some(thread)
+    }
+
+    /// OS thread identifier.
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    /// Thread description string, if set.
+    pub fn name(&self) -> String {
+        name_of(self.handle)
+    }
+
+    /// Suspends the thread briefly and unwinds its stack into `frames`.
+    pub fn stack(&self, frames: &mut Vec<u64>) {
+        frames.clear();
+        frames.reserve(MAX_FRAMES);
+        // SAFETY: zeroed is a valid CONTEXT.
+        let mut context = Aligned(unsafe { std::mem::zeroed() });
+        context.0.ContextFlags = CONTEXT_FULL_AMD64;
+        // SAFETY: suspends another thread of our process, reads its TEB stack bounds
+        // (+8 base, +0x10 limit) and context without allocating, then resumes it.
+        unsafe {
+            if SuspendThread(self.handle) == u32::MAX {
+                return;
+            }
+            if GetThreadContext(self.handle, &mut context.0) != 0 {
+                let (high, low) = (self.teb.add(1).read_volatile(), self.teb.add(2).read_volatile());
+                unwind_into(context.0, low, high, frames);
+            }
+            ResumeThread(self.handle);
+        }
+    }
+
+    /// Start address of the function covering `address`, or `address` itself if unknown.
+    pub fn function(address: u64) -> u64 {
+        let mut image = 0;
+        // SAFETY: looks up the unwind entry covering `address` without taking ownership.
+        unsafe {
+            let entry = RtlLookupFunctionEntry(address, &mut image, std::ptr::null_mut());
+            if entry.is_null() { address } else { image + u64::from((*entry).BeginAddress) }
+        }
+    }
+
+    fn basic(&self) -> Option<BasicInfo> {
+        let mut info = BasicInfo {
+            exit_status: 0,
+            teb: std::ptr::null(),
+            client_id: [0; 2],
+            affinity: 0,
+            priority: 0,
+            base_priority: 0,
+        };
+        // SAFETY: writes `info`, whose layout and size match `THREAD_BASIC_INFORMATION`.
+        let status = unsafe {
+            NtQueryInformationThread(
+                self.handle,
+                ThreadBasicInformation,
+                (&raw mut info).cast(),
+                size_of::<BasicInfo>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        (status == 0).then_some(info)
+    }
+}
+
+impl Drop for Thread {
+    fn drop(&mut self) {
+        // SAFETY: closes the thread handle opened by `Thread::open`.
+        unsafe { CloseHandle(self.handle) };
+    }
+}
+
+fn ids_of_others() -> Vec<u32> {
     // SAFETY: plain queries and a snapshot of this process's threads.
     let (me, process, snapshot) = unsafe {
         (
@@ -70,10 +164,10 @@ pub fn dump_stacks() {
             CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0),
         )
     };
-    if snapshot == INVALID_HANDLE_VALUE {
-        return;
-    }
     let mut ids = Vec::new();
+    if snapshot == INVALID_HANDLE_VALUE {
+        return ids;
+    }
     // SAFETY: zeroed is a valid THREADENTRY32; its size is set before use.
     let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
     entry.dwSize = size_of::<THREADENTRY32>() as u32;
@@ -88,78 +182,29 @@ pub fn dump_stacks() {
     }
     // SAFETY: we opened it.
     unsafe { CloseHandle(snapshot) };
-    let mut stderr = std::io::stderr();
-    let _ = writeln!(stderr, "victory: stacks of {} threads", ids.len());
-    for id in ids {
-        // SAFETY: opens a thread of our own process.
-        let thread = unsafe {
-            OpenThread(
-                THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
-                0,
-                id,
-            )
-        };
-        if thread.is_null() {
-            continue;
-        }
-        let (frames, (priority, base)) = frames_of(thread);
-        let _ = writeln!(
-            stderr,
-            "  thread {id} \"{}\" start {} priority {priority} (base {base})",
-            name_of(thread),
-            locate(start_of(thread))
-        );
-        for (i, pc) in frames.into_iter().enumerate() {
-            let _ = writeln!(stderr, "    #{i:<2} {}", locate(pc as usize));
-        }
-        // SAFETY: we opened it.
-        unsafe { CloseHandle(thread) };
-    }
+    ids
 }
 
-/// The thread's frames and its current and base scheduling priority (0-31).
-fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
-    let mut frames = Vec::with_capacity(MAX_FRAMES);
-    let mut info: BasicInfo = BasicInfo {
-        exit_status: 0,
-        teb: std::ptr::null(),
-        client_id: [0; 2],
-        affinity: 0,
-        priority: 0,
-        base_priority: 0,
-    };
-    // SAFETY: writes `info`, whose layout and size are the system's.
-    let status = unsafe {
-        NtQueryInformationThread(
-            thread,
-            ThreadBasicInformation,
-            (&raw mut info).cast(),
-            size_of::<BasicInfo>() as u32,
-            std::ptr::null_mut(),
-        )
-    };
-    if status != 0 || info.teb.is_null() {
-        return (frames, (0, 0));
-    }
-    // SAFETY: the TEB of a live thread of this process: its NT_TIB holds
-    // the stack base at +8 and the stack limit at +0x10.
-    let (high, low) = unsafe { (info.teb.add(1).read(), info.teb.add(2).read()) };
-    // SAFETY: zeroed is a valid CONTEXT.
-    let mut context = Aligned(unsafe { std::mem::zeroed() });
-    context.0.ContextFlags = CONTEXT_FULL_AMD64;
-    // SAFETY: suspends, reads and resumes a thread that is not this one;
-    // nothing between suspend and resume allocates or takes a lock the
-    // thread could hold besides the unwinder's own.
-    unsafe {
-        if SuspendThread(thread) == u32::MAX {
-            return (frames, (info.priority, info.base_priority));
+/// Prints every other thread's stack to stderr.
+pub fn dump_stacks() {
+    let threads = Thread::others();
+    let mut stderr = std::io::stderr();
+    let _ = writeln!(stderr, "victory: stacks of {} threads", threads.len());
+    let mut frames = Vec::new();
+    for thread in threads {
+        thread.stack(&mut frames);
+        let (priority, base) = thread.basic().map_or((0, 0), |b| (b.priority, b.base_priority));
+        let _ = writeln!(
+            stderr,
+            "  thread {} \"{}\" start {} priority {priority} (base {base})",
+            thread.id,
+            thread.name(),
+            locate(start_of(thread.handle))
+        );
+        for (i, &pc) in frames.iter().enumerate() {
+            let _ = writeln!(stderr, "    #{i:<2} {}", locate(pc as usize));
         }
-        if GetThreadContext(thread, &mut context.0) != 0 {
-            unwind_into(context.0, low, high, &mut frames);
-        }
-        ResumeThread(thread);
     }
-    (frames, (info.priority, info.base_priority))
 }
 
 fn start_of(thread: HANDLE) -> usize {
@@ -188,5 +233,51 @@ fn name_of(thread: HANDLE) -> String {
         let text = String::from_utf16_lossy(std::slice::from_raw_parts(name, len));
         LocalFree(name.cast::<c_void>());
         text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+
+    static AT: AtomicU32 = AtomicU32::new(0);
+
+    #[inline(never)]
+    fn stands_here(go_on: &std::sync::mpsc::Receiver<()>) -> u32 {
+        // SAFETY: plain thread ID query.
+        AT.store(unsafe { GetCurrentThreadId() }, SeqCst);
+        go_on.recv().unwrap();
+        AT.fetch_add(1, SeqCst)
+    }
+
+    #[test]
+    fn a_thread_is_looked_at_and_goes_on() {
+        let (go_on, waits) = std::sync::mpsc::channel();
+        let one = std::thread::Builder::new().name("victory-stack-wait".into()).spawn(move || stands_here(&waits)).unwrap();
+        while AT.load(SeqCst) == 0 {
+            std::thread::yield_now();
+        }
+        let id = AT.load(SeqCst);
+        let all = Thread::others();
+        // SAFETY: plain thread ID query.
+        assert!(all.iter().all(|t| t.id() != unsafe { GetCurrentThreadId() }));
+        let thread = all.into_iter().find(|t| t.id() == id).expect("worker thread listed");
+        assert_eq!(thread.name(), "victory-stack-wait");
+        let (mut frames, here) = (Vec::new(), Thread::function(stands_here as *const () as u64));
+        let found = |frames: &[u64]| frames.iter().skip(1).any(|&pc| Thread::function(pc) == here);
+        for _ in 0..1000 {
+            thread.stack(&mut frames);
+            if found(&frames) {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(found(&frames), "{:?}", frames.iter().map(|&pc| locate(pc as usize)).collect::<Vec<_>>());
+        go_on.send(()).unwrap();
+        assert_eq!(one.join().unwrap(), id);
+        thread.stack(&mut frames);
+        assert!(frames.is_empty());
+        assert_eq!(Thread::function(0x10), 0x10);
     }
 }

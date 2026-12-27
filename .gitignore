@@ -1,3 +1,5 @@
 /target
+/native/target
+/launcher/target
 **/*.rs.bk
 

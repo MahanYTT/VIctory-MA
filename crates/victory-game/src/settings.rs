@@ -234,6 +234,24 @@ pub enum ScreenEffect {
     HeatHaze,
 }
 
+impl ScreenEffect {
+    /// Default on/off state when unset (depth of field defaults off in the native renderer).
+    pub const fn by_default(self) -> bool {
+        !matches!(self, ScreenEffect::DepthOfField)
+    }
+}
+
+/// Sentinel value for `auto` frame rate (resolved to monitor refresh via [`auto_frame_rate`]).
+pub const AUTO_RATE: f64 = -1.0;
+
+const AUTO_FRAME_RATES: &[u32] = &[20, 30, 40, 60, 72, 90, 100, 120, 144, 165, 180, 240, 300];
+
+/// Resolves `auto` frame rate to the lowest standard step `>= refresh` (minimum 60 Hz).
+pub fn auto_frame_rate(refresh: Option<u32>) -> u32 {
+    let hz = refresh.unwrap_or(60).max(60);
+    AUTO_FRAME_RATES.iter().copied().find(|&rate| rate >= hz).unwrap_or(hz)
+}
+
 /// A size as one number, a [`Choice`]'s value for [`Target::OutputSize`]:
 /// width x 65536 + height. Both sides are below 65536, so the number is
 /// below 2^32 and an f64 holds it exactly; [`size_of`] gives the two back.
@@ -372,6 +390,11 @@ impl Setting {
     /// None is now: Reflex 2 Frame Warp is listed in F10 with its reach.
     pub const fn ini_only(&self) -> bool {
         false
+    }
+
+    /// Whether this setting is supplied at launch time only (resolution).
+    pub const fn at_launch(&self) -> bool {
+        matches!(self.target, Target::OutputSize { .. })
     }
 }
 

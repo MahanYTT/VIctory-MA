@@ -36,6 +36,12 @@ pub fn title_tls_index() -> Option<u32> {
     (index != u32::MAX).then_some(index)
 }
 
+/// The title is the process's own program ([`crate::own_program`]): Windows
+/// gave it the first TLS index, as its code expects.
+pub(crate) fn own_program() {
+    TITLE_INDEX.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Redirects the image's TLS-array loads if the OS gave it an index other
 /// than 0. Returns the number of loads patched.
 ///

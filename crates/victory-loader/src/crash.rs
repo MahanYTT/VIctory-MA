@@ -212,6 +212,22 @@ fn format_title_output<'a>(messages: impl Iterator<Item = &'a str>) -> String {
     output
 }
 
+/// Final crash callback run after logging an unhandled crash, given the faulting RIP.
+static LAST_CRASH: std::sync::OnceLock<fn(usize)> = std::sync::OnceLock::new();
+
+/// Registers a callback invoked after logging an unhandled crash. The first caller wins.
+pub fn before_a_crash_ends_it(last: fn(usize)) {
+    let _ = LAST_CRASH.set(last);
+}
+
+/// Optional memory annotator queried for register pointers during crash formatting.
+static ABOUT_MEMORY: std::sync::OnceLock<fn(usize) -> Option<String>> = std::sync::OnceLock::new();
+
+/// Registers a memory-region annotator consulted when logging crash registers.
+pub fn tell_about_memory(about: fn(usize) -> Option<String>) {
+    let _ = ABOUT_MEMORY.set(about);
+}
+
 /// Install only the final crash reporter for tools that run the GPU driver
 /// without loading the title. Do not intercept handled exceptions or emulate
 /// any title instructions during offline shader compilation.
@@ -219,6 +235,10 @@ pub fn report_unhandled_crashes() {
     unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
         // SAFETY: the system passes the exception being dispatched.
         unsafe { report_unhandled(info) };
+        if let Some(last) = LAST_CRASH.get() {
+            // SAFETY: `info` and its `ContextRecord` are provided by Windows SEH dispatch.
+            last(unsafe { (*(*info).ContextRecord).Rip } as usize);
+        }
         EXCEPTION_CONTINUE_SEARCH
     }
     // SAFETY: the callback is valid until process exit and continues the
@@ -1050,6 +1070,29 @@ fn report_details(
         )
         .as_str(),
     );
+    if let Some(about) = ABOUT_MEMORY.get() {
+        for (name, val) in [
+            ("rax", context.Rax),
+            ("rbx", context.Rbx),
+            ("rcx", context.Rcx),
+            ("rdx", context.Rdx),
+            ("rsi", context.Rsi),
+            ("rdi", context.Rdi),
+            ("rbp", context.Rbp),
+            ("r8", context.R8),
+            ("r9", context.R9),
+            ("r10", context.R10),
+            ("r11", context.R11),
+            ("r12", context.R12),
+            ("r13", context.R13),
+            ("r14", context.R14),
+            ("r15", context.R15),
+        ] {
+            if let Some(desc) = about(val as usize) {
+                line(fixed!(256, "  at {name}: {val:#x} ({desc})").as_str());
+            }
+        }
+    }
     let (mut low, mut high) = (0, 0);
     // SAFETY: writes the current thread's stack bounds.
     unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };

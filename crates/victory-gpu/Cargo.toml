@@ -43,6 +43,8 @@ diagnostics = []
 replay = []
 # NVIDIA's Aftermath (`aftermath.rs`): off in every build unless asked for.
 aftermath = []
+# Offline native shader pack builder (`packmake.rs`), used by `victory-shadermaker`.
+packmaker = []
 
 [lints]
 workspace = true

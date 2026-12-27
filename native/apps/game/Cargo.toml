@@ -1,0 +1,27 @@
+[package]
+name = "victory-native-game"
+description = "The library the game's own PC program begins in, and the tool that makes that program (docs/PC_SYSTEM.md)."
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "victory_native_game"
+crate-type = ["cdylib"]
+# (The start of a program, called by Windows: nothing a test could call.)
+test = false
+doctest = false
+
+[[bin]]
+name = "victory-native-host"
+path = "src/main.rs"
+
+[dependencies]
+blake3.workspace = true
+victory-native-pc.workspace = true
+mimalloc.workspace = true
+
+[lints]
+workspace = true

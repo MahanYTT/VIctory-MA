@@ -10,7 +10,10 @@ use std::sync::atomic::AtomicU64;
 use anyhow::{Context, Result, bail};
 use victory_pe::{ImageInfo, ImportSymbol};
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW};
+use windows_sys::Win32::System::LibraryLoader::{
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    GetModuleHandleExW, GetModuleHandleW, GetProcAddress, LoadLibraryExW,
+};
 use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 
 use crate::thunks::{ImportSite, ThunkBlock, UnimplementedPolicy};
@@ -98,6 +101,32 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     );
     crate::threads::mapped(&loaded);
     Ok(loaded)
+}
+
+/// Registers the process's own PE executable as a mapped title image when
+/// launched through the native PC entry point.
+pub fn own_program(info: ImageInfo, path: PathBuf) -> Result<LoadedImage> {
+    // SAFETY: handle to the process's main executable; no reference count taken.
+    let module = unsafe { GetModuleHandleW(std::ptr::null()) };
+    crate::tls::own_program();
+    let own = LoadedImage { module, path, info };
+    // SAFETY: mapped, and no title code has executed yet.
+    unsafe { crate::console_insn::patch_clzero_loops(own.base(), &own.info) }?;
+    Ok(own)
+}
+
+/// Base address of the module containing this code.
+pub fn own_module() -> usize {
+    let mut module: HMODULE = std::ptr::null_mut();
+    // SAFETY: address lookup with `UNCHANGED_REFCOUNT` does not take a reference.
+    unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            own_module as *const () as *const u16,
+            &mut module,
+        )
+    };
+    module as usize
 }
 
 /// Maps the DLLs the title ships in `title_dir` that `main` imports,
@@ -513,6 +542,23 @@ impl LoadedImage {
                 Ok(unsafe { entry(std::ptr::null_mut()) })
             })
             .context("spawning title main thread")
+    }
+
+    /// Attaches `dlls` in order and returns the title's original entry address
+    /// so the native executable entry shim can tail-jump straight into it.
+    ///
+    /// # Safety
+    /// Runs title code. Imports of the image and of `dlls` must be bound.
+    pub unsafe fn enter(&self, dlls: &[(String, LoadedImage)], on_start: fn()) -> Result<usize> {
+        if self.info.entry_rva == 0 {
+            bail!("image has no entry point");
+        }
+        on_start();
+        for (name, dll) in dlls {
+            // SAFETY: forwarded from the caller.
+            unsafe { dll.attach() }.with_context(|| format!("attaching {name}"))?;
+        }
+        Ok(self.base() + self.info.entry_rva as usize)
     }
 
     /// Unmaps the image.

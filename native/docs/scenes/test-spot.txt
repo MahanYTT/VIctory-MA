@@ -1,0 +1,9 @@
+# Sample scene script used by scene parser unit tests.
+go testspot -652.87 -182.82 2.39 -
+clock 12:00
+weather am_sunny
+empty on
+player hide
+freeze on
+wait 5
+shot testspot-noon

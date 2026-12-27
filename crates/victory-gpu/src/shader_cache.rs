@@ -404,6 +404,37 @@ fn build() -> &'static [u8; 32] {
     })
 }
 
+/// What goes into [`build`], formatted for pack metadata so a native pack built
+/// under different hardware or translator settings is detected cleanly.
+#[cfg(feature = "packmaker")]
+pub(crate) fn settings() -> String {
+    use std::fmt::Write;
+    let mut sources = blake3::Hasher::new();
+    for source in victory_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
+        hash_source_normalized(&mut sources, source);
+    }
+    crate::descriptor::host::probe_view_limit();
+    let mut out = format!(
+        "sources {} loops {} views {}/{} wave32 {} most {} float {:#x} amd {} nvidia {} passes {:#x}",
+        &sources.finalize().to_hex()[..8],
+        victory_shader::emit::loop_limit(),
+        victory_shader::emit::view_heap_limit(),
+        victory_shader::emit::view_title_limit(),
+        victory_shader::emit::host_uses_wave32(),
+        victory_shader::emit::host_max_wave(),
+        victory_shader::emit::host_float_bits(),
+        victory_shader::emit::host_is_amd(),
+        victory_shader::emit::host_nvidia(),
+        victory_shader::emit::shader_opt(),
+    );
+    for name in victory_shader::SWITCHES {
+        if let Some(value) = std::env::var_os(name) {
+            let _ = write!(out, " {name}={}", value.to_string_lossy());
+        }
+    }
+    out
+}
+
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
@@ -580,6 +611,49 @@ fn translation_with_strips(
         stripped(container, variant_id(variant), strips, &out);
     }
     out
+}
+
+/// For `render.pack`: the translation of `container` in `form`, and its encoded
+/// host binding interface without DXIL bytes.
+#[cfg(feature = "packmaker")]
+pub(crate) fn interface(
+    container: &[u8],
+    quad: bool,
+    form: crate::native_pack::Form,
+) -> Result<(HostShader, Vec<u8>), String> {
+    let (lean, strips) = form.parts();
+    let variant = match (quad, lean) {
+        (false, false) => Variant::Base,
+        (true, false) => Variant::Quad,
+        (false, true) => Variant::BaseUnpromoted,
+        (true, true) => Variant::QuadUnpromoted,
+    };
+    let make = || {
+        if quad {
+            victory_shader::emit::translate_quad_masked(container)
+        } else {
+            victory_shader::emit::translate(container)
+        }
+    };
+    let host = victory_shader::emit::with_postfx_strips(strips, || {
+        if lean {
+            victory_shader::emit::with_promote_cbvs_disabled(make)
+        } else {
+            make()
+        }
+    })
+    .map_err(|e| e.to_string())?;
+    let mut bare = host.clone();
+    bare.dxil = Vec::new();
+    Ok((host, encode(&translation_key(container, variant, strips), &bare)))
+}
+
+/// What the host binds for the usual translation of `container` when modified
+/// into `host` (with empty DXIL bytes), as [`interface`] writes it.
+#[cfg(feature = "packmaker")]
+pub(crate) fn interface_of(container: &[u8], quad: bool, host: &HostShader) -> Vec<u8> {
+    let variant = if quad { Variant::Quad } else { Variant::Base };
+    encode(&translation_key(container, variant, Strips::default()), host)
 }
 
 /// Whether each screen effect is kept, as the settings asked ([`ask_depth_of_field`],

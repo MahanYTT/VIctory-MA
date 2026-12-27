@@ -124,6 +124,10 @@ pub use sampler::{
 };
 pub mod shader_cache;
 pub mod shader_replace;
+#[cfg(feature = "packmaker")]
+pub(crate) mod native_pack;
+#[cfg(feature = "packmaker")]
+pub mod packmake;
 pub mod sharpen;
 mod worldprops;
 mod memory;

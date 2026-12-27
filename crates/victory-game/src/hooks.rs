@@ -875,6 +875,24 @@ pub struct RenderPhases {
     pub id: usize,
     /// Our names for the numbers we know.
     pub names: &'static [(u32, &'static str)],
+    /// The ring the recording threads take the phases' tasks from.
+    pub ring: PhaseRing,
+}
+
+/// The ring of tasks between the render thread and the subrender workers.
+/// Offsets are relative to the ring's lock argument.
+#[derive(Debug, Clone, Copy)]
+pub struct PhaseRing {
+    pub take: crate::mips::CallSite,
+    pub unlock: crate::mips::CallSite,
+    pub task_init: Function,
+    pub slots_before: usize,
+    pub len: usize,
+    pub read_at: usize,
+    pub count_at: usize,
+    pub task_id: usize,
+    pub number: usize,
+    pub threads: usize,
 }
 
 /// The title's statements that a range of its graphics heap (regions R2 to
@@ -1577,6 +1595,22 @@ const HOOKS: &[Hooks] = &[Hooks {
             (79, "g-buffer, hair"),
             (82, "g-buffer, last"),
         ],
+        ring: PhaseRing {
+            take: crate::mips::CallSite { rva: 0x43C_42AC, bytes: [0xE8, 0x8F, 0x73, 0xAD, 0x00] },
+            unlock: crate::mips::CallSite { rva: 0x43C_42DC, bytes: [0xE8, 0x4F, 0x73, 0xAD, 0x00] },
+            task_init: Function {
+                rva: 0x55C_C030,
+                entry: &[0x48, 0x89, 0x11, 0x48, 0xC7, 0x41, 0x10, 0x00, 0x00, 0x00, 0x00],
+                rip_relative: &[],
+            },
+            slots_before: 0x400,
+            len: 0x80,
+            read_at: 0x1C,
+            count_at: 0x20,
+            task_id: 8,
+            number: 0x2C,
+            threads: 0x9C3_D660,
+        },
     }),
     global_tables: Some(GlobalTables {
         // Each begins with four pushes (r15, r14, r13, r12).

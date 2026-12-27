@@ -70,6 +70,15 @@ pub fn stage_name(stage: HwStage) -> Option<&'static str> {
     }
 }
 
+/// What a program was bound with, as 32 hex digits: the BLAKE3 of everything
+/// in `host` except its DXIL bytes.
+pub fn fingerprint(host: &HostShader) -> String {
+    let mut binds = host.clone();
+    binds.dxil = Vec::new();
+    let text = format!("{binds:?}");
+    blake3::hash(text.as_bytes()).to_hex()[..32].to_owned()
+}
+
 /// A resource bound by register, as `PSV0` lists it.
 #[derive(Debug, Clone, Copy)]
 struct Binding {

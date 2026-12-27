@@ -571,7 +571,7 @@ fn batch_rfl_enabled() -> bool {
     *ON.get_or_init(|| env_switch_on("VICTORY_BATCH_RFL"))
 }
 
-fn linked_exports(outputs: &[SigElement], inputs: &[SigElement]) -> Vec<(u32, u8)> {
+pub(super) fn linked_exports(outputs: &[SigElement], inputs: &[SigElement]) -> Vec<(u32, u8)> {
     let mut id = 0;
     outputs.iter().map(|out| {
         let mut cols = out.cols;

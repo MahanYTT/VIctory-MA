@@ -724,6 +724,33 @@ pub fn link_pixel(original: &[u8], quad: bool, lean: bool) -> Result<HostShader,
     })
 }
 
+fn inputs_read(pixel: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
+    let ps = Container::parse(pixel)?;
+    let mut inputs = Vec::new();
+    if let Some(part) = ps.part(FourCC::ISG1) {
+        inputs = signature(part.data)?;
+        let base = crate::dxbc::u32_at(part.data, 4)? as usize;
+        for (i, input) in inputs.iter_mut().enumerate() {
+            input.usage = part.data.get(base + 32 * i + 25)
+                .ok_or(ShaderError::Malformed("missing pixel usage"))? >> input.col;
+        }
+    }
+    Ok(inputs)
+}
+
+/// What [`link_mesh`] makes of mesh program `original` depends on the pixel program through this
+/// alone: how much of each of its values that one reads.
+pub fn link_key(original: &[u8], pixel: &[u8]) -> Result<u64, ShaderError> {
+    let mesh = Container::parse(original)?;
+    let outputs = mesh.part(FourCC::OSG1).map_or(Ok(Vec::new()), |part| signature(part.data))?;
+    let mut read = blake3::Hasher::new();
+    for (id, cols) in lower::linked_exports(&outputs, &inputs_read(pixel)?) {
+        read.update(&id.to_le_bytes());
+        read.update(&[cols]);
+    }
+    Ok(u64::from_le_bytes(read.finalize().as_bytes()[..8].try_into().expect("eight of 32 bytes")))
+}
+
 /// Oversized mesh stages cache a depth-only form. A color pipeline must
 /// link these against its actual pixel signature before PSO creation. Keep
 /// the same root ABI and never infer reachability from a shader hash.
@@ -737,20 +764,18 @@ pub fn link_mesh(
     if element_count(original)? <= element_count(cached)? {
         return Ok(None);
     }
-    let ps = Container::parse(pixel)?;
-    let mut inputs = Vec::new();
-    if let Some(part) = ps.part(FourCC::ISG1) {
-        inputs = signature(part.data)?;
-        let base = crate::dxbc::u32_at(part.data, 4)? as usize;
-        for (i, input) in inputs.iter_mut().enumerate() {
-            input.usage = part.data.get(base + 32 * i + 25)
-                .ok_or(ShaderError::Malformed("missing pixel usage"))? >> input.col;
-        }
-    }
-    lower::with_mesh_inputs(inputs, || {
+    lower::with_mesh_inputs(inputs_read(pixel)?, || {
         let emit = || translate(original);
         if lean { with_promote_cbvs_disabled(emit) } else { emit() }
     }).map(Some)
+}
+
+/// The values (dwords) the vertex or mesh program of `container` hands on for a vertex, without the
+/// system's.
+pub fn values_handed_on(container: &[u8]) -> u32 {
+    let Ok(c) = Container::parse(container) else { return 0 };
+    let Some(Ok(outputs)) = c.part(FourCC::OSG1).map(|part| signature(part.data)) else { return 0 };
+    outputs.iter().filter(|e| e.kind == 0).map(|e| u32::from(e.cols)).sum()
 }
 
 /// [`translate`] of a pixel program's container, as the variant that takes the
