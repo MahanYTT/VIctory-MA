@@ -495,7 +495,53 @@ fn installed_app() -> App {
     std::fs::create_dir_all(&game).unwrap();
     std::fs::write(game.join(deck_core::GAME_EXE_NAME), b"stand-in").unwrap();
     app.cfg.game_dir = Some(game);
-    app.checks = crate::RuntimeChecks { agility_ok: true, dlss_ok: true, fsr_ok: true, xess_ok: false };
+    app.checks = crate::RuntimeChecks {
+        agility_ok: true,
+        dlss_ok: true,
+        fsr_ok: true,
+        xess_ok: false,
+        native_ok: false,
+    };
+    app
+}
+
+fn app_with_gpu(vendor: GpuVendor, gpu_name: &str, cfg: DeckConfig) -> App {
+    let paths = scratch_paths();
+    let hw = HardwareSpecs {
+        gpu_name: gpu_name.into(),
+        gpu_vendor: vendor,
+        vram_mb: 16_384,
+        ram_mb: 32_768,
+        cpu_brand: "AMD Ryzen 7 9800X3D 8-Core Processor".into(),
+        logical_cpus: 16,
+        cpu_mhz: Some(4700),
+        has_avx2: true,
+        os_label: "Windows".into(),
+        is_hyprland: false,
+        nvidia_shader_heap_mb: (vendor == GpuVendor::Nvidia).then_some(2048),
+    };
+    let host = LaunchHost {
+        embedded_build: Some("v2026.12.27-ma.1".into()),
+        ..LaunchHost::default()
+    };
+    App::assemble(paths, cfg, hw, &host)
+}
+
+fn amd_rx_app() -> App {
+    let cfg = DeckConfig {
+        rpc_discord_enabled: false,
+        rpc_local_enabled: false,
+        game_dir: Some(PathBuf::from("D:/Games/Title")),
+        ..DeckConfig::default()
+    };
+    let mut app = app_with_gpu(GpuVendor::Amd, "AMD Radeon RX 9070 XT", cfg);
+    app.checks = crate::RuntimeChecks {
+        agility_ok: true,
+        dlss_ok: false,
+        fsr_ok: true,
+        xess_ok: false,
+        native_ok: false,
+    };
     app
 }
 
@@ -665,6 +711,13 @@ fn scenes() -> Vec<Scene> {
             app.hovered_setting = Some("water_quality");
             app
         }),
+        ("play-amd-rx", amd_rx_app),
+        ("settings-amd-rx", || {
+            let mut app = amd_rx_app();
+            app.tab = deck_core::DeckTab::Settings;
+            app.settings_section = SettingsSection::Graphics;
+            app
+        }),
     ]
 }
 
@@ -700,4 +753,145 @@ fn resets_survive_a_restart() {
     assert_eq!(value(&cfg, "perfOverlay", "off"), "off", "overlay size came back");
     assert_eq!(cfg.keybinds.get("Sprint").map(String::as_str), Some("none"), "optional bind came back");
     let _ = std::fs::remove_dir_all(&app.paths.victory_home);
+}
+
+#[test]
+fn hardware_aware_settings_match_detected_gpu() {
+    use deck_core::Upscaler;
+    use deck_core::settings::ALL_SETTINGS;
+
+    const RTX_ONLY_KEYS: &[&str] = &[
+        "ray_reconstruction",
+        "rawReflections",
+        "rrGlassGuides",
+        "rrFireflyDamper",
+        "neural_rendering",
+        "neural_rendering_scale",
+        "frame_warp",
+        "frame_warp_reach",
+        "dlssPreset",
+        "dlssInt8",
+        "mfgUnlocker",
+    ];
+    const NVIDIA_ALL_KEYS: &[&str] = &["reflex", "driverProfile"];
+
+    // 1. AMD Radeon RX 9070 XT: no DLSS, no RR, no DLSS 5 (NR), no Reflex, no 3x/4x MFG;
+    //    must show AMD Anti-Lag 2 and sanitize any stale NVIDIA config copied over.
+    let mut dirty_rtx_cfg = DeckConfig {
+        rpc_discord_enabled: false,
+        rpc_local_enabled: false,
+        upscaler: Upscaler::Dlss,
+        frame_gen_mult: 4,
+        ..DeckConfig::default()
+    };
+    dirty_rtx_cfg.extra_ini.insert("frame_generator".into(), "dlss".into());
+    dirty_rtx_cfg.extra_ini.insert("ray_reconstruction".into(), "on".into());
+    dirty_rtx_cfg.extra_ini.insert("neural_rendering".into(), "on".into());
+    dirty_rtx_cfg.extra_ini.insert("frame_warp".into(), "on".into());
+    dirty_rtx_cfg.extra_ini.insert("reflex".into(), "boost".into());
+    dirty_rtx_cfg.extra_ini.insert("rawReflections".into(), "on".into());
+    dirty_rtx_cfg.extra_ini.insert("rrGlassGuides".into(), "off".into());
+    dirty_rtx_cfg.extra_ini.insert("dlssPreset".into(), "K".into());
+    dirty_rtx_cfg.extra_ini.insert("dlssInt8".into(), "auto-precision".into());
+
+    let amd = app_with_gpu(GpuVendor::Amd, "AMD Radeon RX 9070 XT", dirty_rtx_cfg);
+    assert_eq!(amd.cfg.upscaler, Upscaler::Fsr);
+    assert_eq!(amd.cfg.frame_gen_mult, 2);
+    assert_eq!(amd.cfg.extra_ini.get("frame_generator").map(String::as_str), Some("default"));
+    assert_eq!(amd.cfg.extra_ini.get("ray_reconstruction").map(String::as_str), Some("off"));
+    assert_eq!(amd.cfg.extra_ini.get("neural_rendering").map(String::as_str), Some("off"));
+    assert_eq!(amd.cfg.extra_ini.get("frame_warp").map(String::as_str), Some("off"));
+    assert_eq!(amd.cfg.extra_ini.get("reflex").map(String::as_str), Some("off"));
+    assert!(!amd.cfg.extra_ini.contains_key("rawReflections"));
+    assert!(!amd.cfg.extra_ini.contains_key("rrGlassGuides"));
+    assert!(!amd.cfg.extra_ini.contains_key("dlssPreset"));
+    assert!(!amd.cfg.extra_ini.contains_key("dlssInt8"));
+
+    let amd_keys: Vec<&str> = crate::views::settings::shown_settings(&amd, "").map(|s| s.key).collect();
+    for key in RTX_ONLY_KEYS.iter().chain(NVIDIA_ALL_KEYS.iter()) {
+        assert!(!amd_keys.contains(key), "AMD RX must hide NVIDIA setting {key}");
+    }
+    for must_show in ["anti_lag", "shadow_smoothing", "renderer", "stereoAudio", "uiPlane4k", "resizableBar"] {
+        assert!(amd_keys.contains(&must_show), "AMD RX should show {must_show}");
+    }
+    assert_eq!(
+        crate::hw_choices(&amd.hw, &amd.cfg, "upscaler", &["dlss", "fsr", "xess", "off"]),
+        vec!["fsr", "xess", "off"]
+    );
+    assert_eq!(
+        crate::hw_choices(&amd.hw, &amd.cfg, "frame_generator", &["default", "dlss", "fsr", "xess"]),
+        vec!["default", "fsr", "xess"]
+    );
+    assert_eq!(
+        crate::hw_choices(&amd.hw, &amd.cfg, "frame_generation", &["off", "2x", "3x", "4x"]),
+        vec!["off", "2x"]
+    );
+    assert_eq!(crate::views::settings::format_choice_for("upscaler_mode", "native", false), "Native");
+    assert_eq!(crate::views::settings::format_choice_for("upscaler_mode", "native", true), "Native (DLAA)");
+
+    let upscaler_spec = ALL_SETTINGS.iter().find(|s| s.key == "upscaler").unwrap();
+    assert!(!crate::is_modified_for_hw(&amd.cfg, &amd.hw, upscaler_spec));
+
+    // 2. NVIDIA RTX 5070 Ti: shows all RTX + NVIDIA settings, hides Anti-Lag 2, allows 4x MFG.
+    let rtx50 = app_with_gpu(
+        GpuVendor::Nvidia,
+        "NVIDIA GeForce RTX 5070 Ti",
+        DeckConfig { rpc_discord_enabled: false, rpc_local_enabled: false, ..DeckConfig::default() },
+    );
+    let rtx50_keys: Vec<&str> = crate::views::settings::shown_settings(&rtx50, "").map(|s| s.key).collect();
+    for key in RTX_ONLY_KEYS.iter().chain(NVIDIA_ALL_KEYS.iter()) {
+        assert!(rtx50_keys.contains(key), "RTX 50 must show {key}");
+    }
+    assert!(!rtx50_keys.contains(&"anti_lag"), "NVIDIA must hide AMD Anti-Lag 2");
+    assert_eq!(
+        crate::hw_choices(&rtx50.hw, &rtx50.cfg, "frame_generation", &["off", "2x", "3x", "4x"]),
+        vec!["off", "2x", "3x", "4x"]
+    );
+
+    // 3. NVIDIA RTX 4070 SUPER: caps FG at 2x without an MFG unlocker.
+    let rtx40 = app_with_gpu(
+        GpuVendor::Nvidia,
+        "NVIDIA GeForce RTX 4070 SUPER",
+        DeckConfig { rpc_discord_enabled: false, rpc_local_enabled: false, ..DeckConfig::default() },
+    );
+    assert_eq!(
+        crate::hw_choices(&rtx40.hw, &rtx40.cfg, "frame_generation", &["off", "2x", "3x", "4x"]),
+        vec!["off", "2x"]
+    );
+
+    // 4. NVIDIA GTX 1660 Ti: Reflex & driverProfile only, NO RTX features, NO Anti-Lag 2.
+    let gtx = app_with_gpu(
+        GpuVendor::Nvidia,
+        "NVIDIA GeForce GTX 1660 Ti",
+        DeckConfig { rpc_discord_enabled: false, rpc_local_enabled: false, ..DeckConfig::default() },
+    );
+    assert_eq!(gtx.cfg.upscaler, Upscaler::Fsr);
+    let gtx_keys: Vec<&str> = crate::views::settings::shown_settings(&gtx, "").map(|s| s.key).collect();
+    for key in RTX_ONLY_KEYS {
+        assert!(!gtx_keys.contains(key), "GTX must hide RTX-only setting {key}");
+    }
+    assert!(gtx_keys.contains(&"reflex"));
+    assert!(gtx_keys.contains(&"driverProfile"));
+    assert!(!gtx_keys.contains(&"anti_lag"));
+
+    // 5. Intel Arc B580: hides both NVIDIA & AMD vendor features, defaults to XeSS, allows 4x XeSS-FG.
+    let arc = app_with_gpu(
+        GpuVendor::Intel,
+        "Intel(R) Arc(TM) B580 Graphics",
+        DeckConfig { rpc_discord_enabled: false, rpc_local_enabled: false, ..DeckConfig::default() },
+    );
+    assert_eq!(arc.cfg.upscaler, Upscaler::Xess);
+    let arc_keys: Vec<&str> = crate::views::settings::shown_settings(&arc, "").map(|s| s.key).collect();
+    for key in RTX_ONLY_KEYS.iter().chain(NVIDIA_ALL_KEYS.iter()) {
+        assert!(!arc_keys.contains(key), "Intel Arc must hide NVIDIA setting {key}");
+    }
+    assert!(!arc_keys.contains(&"anti_lag"), "Intel Arc must hide AMD Anti-Lag 2");
+    assert_eq!(
+        crate::hw_choices(&arc.hw, &arc.cfg, "frame_generation", &["off", "2x", "3x", "4x"]),
+        vec!["off", "2x", "3x", "4x"]
+    );
+
+    for app in [amd, rtx50, rtx40, gtx, arc] {
+        let _ = std::fs::remove_dir_all(&app.paths.victory_home);
+    }
 }

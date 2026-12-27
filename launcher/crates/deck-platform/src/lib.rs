@@ -115,30 +115,58 @@ pub fn launch_victory(exe: &Path, cfg: &DeckConfig) -> Result<std::process::Chil
         )));
     }
 
-    let mut args = vec!["play".to_string()];
-    if let Some(ref game_dir) = cfg.game_dir {
-        args.push(game_dir.to_string_lossy().into_owned());
-    }
-    if cfg.console == ConsoleProfile::Ps5Pro {
-        args.push("--console".into());
-        args.push("ps5-pro".into());
-    }
-    // Never pass `--framegen 6x`: engine settings cap frame generation at 4x
-    // (handled via `settings.ini` so F10 stays live-editable).
-    if let Some(mb) = extra_positive_u64(cfg, "cardBudget") {
-        args.push("--card-budget".into());
-        args.push(mb.to_string());
-    }
-    if let Some(mb) = extra_positive_u64(cfg, "streamBudget") {
-        args.push("--stream-budget".into());
-        args.push(mb.to_string());
-    }
-    if !cfg.use_vise {
-        args.push("--no-vise".into());
-    }
-    if !cfg.auto_runtimes {
-        args.push("--no-auto-fetch".into());
-    }
+    let use_native = extra_trimmed(cfg, "renderer")
+        .is_some_and(|v| v.eq_ignore_ascii_case("native"));
+
+    let mut args = if use_native {
+        let mut a = vec!["native".to_string(), "play".to_string()];
+        if let Some(ref game_dir) = cfg.game_dir {
+            a.push(game_dir.to_string_lossy().into_owned());
+        }
+        a.push("--hosted".into());
+        let res = format!("{}x{}", cfg.output_width, cfg.output_height);
+        if matches!(
+            res.as_str(),
+            "1280x720" | "1664x936" | "1920x1080" | "2560x1440" | "3840x2160"
+        ) {
+            a.push("--resolution".into());
+            a.push(res);
+        }
+        let wants_nv = cfg.upscaler == deck_core::Upscaler::Dlss
+            || extra_trimmed(cfg, "frame_generator")
+                .is_some_and(|v| v.eq_ignore_ascii_case("dlss"));
+        if wants_nv {
+            a.push("--nvidia".into());
+        }
+        a
+    } else {
+        let mut a = vec!["play".to_string()];
+        if let Some(ref game_dir) = cfg.game_dir {
+            a.push(game_dir.to_string_lossy().into_owned());
+        }
+        if cfg.console == ConsoleProfile::Ps5Pro {
+            a.push("--console".into());
+            a.push("ps5-pro".into());
+        }
+        // Never pass `--framegen 6x`: engine settings cap frame generation at 4x
+        // (handled via `settings.ini` so F10 stays live-editable).
+        if let Some(mb) = extra_positive_u64(cfg, "cardBudget") {
+            a.push("--card-budget".into());
+            a.push(mb.to_string());
+        }
+        if let Some(mb) = extra_positive_u64(cfg, "streamBudget") {
+            a.push("--stream-budget".into());
+            a.push(mb.to_string());
+        }
+        if !cfg.use_vise {
+            a.push("--no-vise".into());
+        }
+        if !cfg.auto_runtimes {
+            a.push("--no-auto-fetch".into());
+        }
+        a
+    };
+    let _ = &mut args;
 
     #[cfg(target_os = "windows")]
     let mut cmd = {
@@ -643,10 +671,10 @@ mod tests {
                 }
             }
         }
-        // The first 22 rows are deck-config's; the typed fields and paths need
+        // The first 25 rows are deck-config's; the typed fields and paths need
         // more than a value in `extra_ini` to show up here.
         let elsewhere = ["weatherFix", "mfgUnlocker", "shaderReplace", "bindings"];
-        for (key, vars) in LAUNCH_ENV.iter().skip(22).filter(|(k, _)| !elsewhere.contains(k)) {
+        for (key, vars) in LAUNCH_ENV.iter().skip(25).filter(|(k, _)| !elsewhere.contains(k)) {
             for var in *vars {
                 assert!(covered.contains(*var), "{key}: {var} is never set");
             }

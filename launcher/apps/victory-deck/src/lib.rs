@@ -28,8 +28,8 @@ use deck_config::{
 };
 use deck_core::palette::Palette;
 use deck_core::settings::{
-    ALL_SETTINGS, BINDINGS_PREF_KEYS, ENGINE_OVERRIDES, ENGINE_SETTINGS_KEYS, KEYBIND_GROUPS,
-    SettingKind, SettingSpec, SettingsSection, SettingsSubview,
+    ALL_SETTINGS, BINDINGS_PREF_KEYS, ENGINE_OVERRIDES, ENGINE_SETTINGS_KEYS, HardwareReq,
+    KEYBIND_GROUPS, SettingKind, SettingSpec, SettingsSection, SettingsSubview, setting_hw_req,
 };
 use deck_core::{
     ConsoleProfile, DeckConfig, DeckTab, GAME_EXE_NAME, QualityPreset, ReleaseInfo, ThemeKind,
@@ -191,6 +191,7 @@ pub struct RuntimeChecks {
     pub dlss_ok: bool,
     pub fsr_ok: bool,
     pub xess_ok: bool,
+    pub native_ok: bool,
 }
 
 impl RuntimeChecks {
@@ -212,17 +213,22 @@ impl RuntimeChecks {
         ];
         let mut fsr_dirs = vec![paths.victory_home.join("amd-fidelityfx")];
         let mut xess_dirs = vec![paths.victory_home.join("xess")];
+        let mut native_dirs = vec![paths.victory_home.join("native").join("bin")];
         if let Some(ref gd) = cfg.game_dir {
             nv_dirs.push(gd.join("nvidia-sdk").join("Streamline").join("bin").join("x64"));
             nv_dirs.push(gd.join("nvidia-sdk"));
             fsr_dirs.push(gd.join("amd-fidelityfx"));
             xess_dirs.push(gd.join("xess"));
+            native_dirs.push(gd.clone());
+            native_dirs.push(gd.join("native"));
         }
         if let Some(ref ed) = exe_dir {
             nv_dirs.push(ed.join("nvidia-sdk").join("Streamline").join("bin").join("x64"));
             nv_dirs.push(ed.join("nvidia-sdk"));
             fsr_dirs.push(ed.join("amd-fidelityfx"));
             xess_dirs.push(ed.join("xess"));
+            native_dirs.push(ed.clone());
+            native_dirs.push(ed.join("native"));
         }
         let dlss_ok = nv_dirs
             .iter()
@@ -233,11 +239,15 @@ impl RuntimeChecks {
         let xess_ok = xess_dirs
             .iter()
             .any(|d| d.join("libxess.dll").is_file() || d.join("libxess_fg.dll").is_file());
+        let native_ok = native_dirs
+            .iter()
+            .any(|d| d.join("victory-native.exe").is_file());
         Self {
             agility_ok,
             dlss_ok,
             fsr_ok,
             xess_ok,
+            native_ok,
         }
     }
 }
@@ -417,7 +427,8 @@ impl App {
     /// Builds the launcher state from already-resolved inputs. `boot` feeds it the
     /// real machine; the layout tests feed it a scratch profile so they never
     /// read or write the player's own config or saves.
-    fn assemble(paths: DeckPaths, cfg: DeckConfig, hw: HardwareSpecs, host: &LaunchHost) -> Self {
+    fn assemble(paths: DeckPaths, mut cfg: DeckConfig, hw: HardwareSpecs, host: &LaunchHost) -> Self {
+        sanitize_config_for_hw(&mut cfg, &hw);
         let checks = RuntimeChecks::probe(&paths, &cfg);
         let maximized = cfg.remember_window && cfg.window.maximized;
         let palette = Palette::for_theme(cfg.theme);
@@ -1042,6 +1053,7 @@ impl App {
                 if self.cfg.preset != preset {
                     self.remember(format!("{} preset", preset.label()), Some("preset"));
                     self.cfg.apply_preset(preset);
+                    sanitize_config_for_hw(&mut self.cfg, &self.hw);
                     self.hero_kick += 1;
                     self.changed();
                 }
@@ -1113,11 +1125,12 @@ impl App {
                 if apply_setting_value(&mut self.cfg, &k, &v) {
                     self.rpc.reconfigure(rpc_config_from(&self.cfg));
                 }
+                sanitize_config_for_hw(&mut self.cfg, &self.hw);
                 self.changed();
             }
             Message::ResetSetting(key) => {
                 self.remember(setting_label(key), Some(key));
-                if reset_setting(&mut self.cfg, key) {
+                if reset_setting_for_hw(&mut self.cfg, &self.hw, key) {
                     self.rpc.reconfigure(rpc_config_from(&self.cfg));
                 }
                 self.changed();
@@ -1137,10 +1150,11 @@ impl App {
                     .iter()
                     .filter(|s| s.section == sec && s.kind != SettingKind::Path && s.key != "preset")
                 {
-                    reset_setting(&mut self.cfg, spec.key);
+                    reset_setting_for_hw(&mut self.cfg, &self.hw, spec.key);
                 }
                 if sec == SettingsSection::Graphics {
                     self.cfg.apply_preset(QualityPreset::Good);
+                    sanitize_config_for_hw(&mut self.cfg, &self.hw);
                 }
                 self.rpc.reconfigure(rpc_config_from(&self.cfg));
                 self.set_toast(format!("{} settings are back to their defaults.", sec.pro_label()), ToastKind::Success);
@@ -1915,9 +1929,129 @@ fn store_default(cfg: &mut DeckConfig, key: &str) {
     }
 }
 
-/// Resets one setting or engine override; returns whether Rich Presence needs
-/// reconfiguring.
-fn reset_setting(cfg: &mut DeckConfig, key: &str) -> bool {
+/// Returns whether `key` is supported on the detected GPU hardware.
+pub fn setting_supported(hw: &HardwareSpecs, key: &str) -> bool {
+    match setting_hw_req(key) {
+        HardwareReq::Any => true,
+        HardwareReq::Nvidia => hw.is_nvidia(),
+        HardwareReq::NvidiaRtx => hw.supports_dlss(),
+        HardwareReq::Amd => hw.is_amd(),
+    }
+}
+
+/// Hardware-appropriate default value for `spec` (e.g. `"fsr"` on AMD RX,
+/// `"xess"` on Intel, `"dlss"` on NVIDIA RTX).
+pub fn hw_default_val(hw: &HardwareSpecs, spec: &SettingSpec) -> &'static str {
+    match spec.key {
+        "upscaler" => hw.default_upscaler_str(),
+        "reflex" if !hw.supports_reflex() => "off",
+        "anti_lag" if !hw.supports_antilag2() => "off",
+        _ => spec.default_val,
+    }
+}
+
+/// Filters `opts` for choice setting `key` down to values supported by `hw`.
+pub fn hw_choices(
+    hw: &HardwareSpecs,
+    cfg: &DeckConfig,
+    key: &str,
+    opts: &'static [&'static str],
+) -> Vec<&'static str> {
+    match key {
+        "upscaler" | "frame_generator" if !hw.supports_dlss() => opts
+            .iter()
+            .copied()
+            .filter(|&o| !o.eq_ignore_ascii_case("dlss"))
+            .collect(),
+        "frame_generation" => {
+            let unlocker = cfg.mfg_unlocker_path.as_ref().is_some_and(|p| p.is_file());
+            let max_fg = hw.max_fg_mult(unlocker);
+            opts.iter()
+                .copied()
+                .filter(|&o| {
+                    if o.eq_ignore_ascii_case("off") {
+                        return true;
+                    }
+                    o.trim_end_matches('x')
+                        .parse::<u8>()
+                        .is_ok_and(|n| n <= max_fg)
+                })
+                .collect()
+        }
+        _ => opts.to_vec(),
+    }
+}
+
+/// Coerces any incompatible vendor settings in `cfg` to safe, supported values
+/// for `hw` (for instance when moving a config from an RTX GPU to an AMD RX GPU
+/// or booting on a fresh non-NVIDIA machine where `DeckConfig::default()` starts
+/// with `Upscaler::Dlss`).
+pub fn sanitize_config_for_hw(cfg: &mut DeckConfig, hw: &HardwareSpecs) {
+    if !hw.supports_dlss() {
+        if matches!(cfg.upscaler, Upscaler::Dlss | Upscaler::Nis) {
+            cfg.upscaler = if hw.is_intel() {
+                Upscaler::Xess
+            } else {
+                Upscaler::Fsr
+            };
+        }
+        if cfg
+            .extra_ini
+            .get("frame_generator")
+            .is_some_and(|v| v.eq_ignore_ascii_case("dlss"))
+        {
+            cfg.extra_ini.insert("frame_generator".into(), "default".into());
+        }
+        for rtx_engine_toggle in ["ray_reconstruction", "neural_rendering", "frame_warp"] {
+            if cfg
+                .extra_ini
+                .get(rtx_engine_toggle)
+                .is_some_and(|v| toggle_is_on(v, "off"))
+            {
+                cfg.extra_ini.insert(rtx_engine_toggle.into(), "off".into());
+            }
+        }
+        for rtx_env in [
+            "rawReflections",
+            "rrGlassGuides",
+            "rrFireflyDamper",
+            "neural_rendering_scale",
+            "frame_warp_reach",
+            "dlssPreset",
+            "dlssInt8",
+        ] {
+            cfg.extra_ini.remove(rtx_env);
+        }
+    }
+    if !hw.supports_nv_driver_profile() {
+        cfg.extra_ini.remove("driverProfile");
+    }
+    if !hw.supports_reflex()
+        && cfg
+            .extra_ini
+            .get("reflex")
+            .is_some_and(|v| !v.eq_ignore_ascii_case("off") && !v.eq_ignore_ascii_case("default"))
+    {
+        cfg.extra_ini.insert("reflex".into(), "off".into());
+    }
+    if !hw.supports_antilag2()
+        && cfg
+            .extra_ini
+            .get("anti_lag")
+            .is_some_and(|v| !v.eq_ignore_ascii_case("off") && !v.eq_ignore_ascii_case("default"))
+    {
+        cfg.extra_ini.insert("anti_lag".into(), "off".into());
+    }
+    let unlocker = cfg.mfg_unlocker_path.as_ref().is_some_and(|p| p.is_file());
+    let max_fg = hw.max_fg_mult(unlocker);
+    if cfg.frame_gen_mult > max_fg {
+        cfg.frame_gen_mult = max_fg;
+    }
+}
+
+/// Resets one setting or engine override using hardware-aware defaults; returns
+/// whether Rich Presence needs reconfiguring.
+fn reset_setting_for_hw(cfg: &mut DeckConfig, hw: &HardwareSpecs, key: &str) -> bool {
     let Some(spec) = ALL_SETTINGS.iter().find(|s| s.key == key) else {
         store_default(cfg, key);
         return false;
@@ -1925,10 +2059,26 @@ fn reset_setting(cfg: &mut DeckConfig, key: &str) -> bool {
     if matches!(spec.kind, SettingKind::Subview(_) | SettingKind::Action) {
         return false;
     }
-    apply_typed(cfg, key, spec.default_val).unwrap_or_else(|| {
+    let default_val = hw_default_val(hw, spec);
+    apply_typed(cfg, key, default_val).unwrap_or_else(|| {
         store_default(cfg, key);
         false
     })
+}
+
+/// Whether a setting differs from its hardware-aware default.
+pub fn is_modified_for_hw(cfg: &DeckConfig, hw: &HardwareSpecs, spec: &SettingSpec) -> bool {
+    if !setting_supported(hw, spec.key)
+        || matches!(spec.kind, SettingKind::Subview(_) | SettingKind::Action)
+    {
+        return false;
+    }
+    let default_val = hw_default_val(hw, spec);
+    let cur = effective_setting_value(cfg, spec.key, default_val);
+    if spec.kind == SettingKind::Toggle {
+        return toggle_is_on(&cur, default_val) != toggle_is_on(default_val, default_val);
+    }
+    !cur.eq_ignore_ascii_case(default_val)
 }
 
 /// Brings back the settings in `before`, keeping what is not a setting (where

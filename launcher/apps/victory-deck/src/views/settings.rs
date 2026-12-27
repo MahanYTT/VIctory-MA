@@ -18,7 +18,10 @@ use crate::theme::{
     card_style, card_tinted, ghost_skin, input_style, mix, pick_list_style, pick_menu_style, row_skin, slider_style,
     solid_skin,
 };
-use crate::{App, Message, SEARCH_ID, effective_setting_value, is_modified, override_value, toggle_is_on};
+use crate::{
+    App, Message, SEARCH_ID, effective_setting_value, hw_choices, hw_default_val,
+    is_modified_for_hw, override_value, setting_supported, toggle_is_on,
+};
 use deck_core::palette::Palette;
 use deck_core::settings::{
     ALL_SETTINGS, Applies, ENGINE_OVERRIDES, EngineOverrideSpec, KEYBIND_GROUPS, KeybindActionSpec, SettingImpact,
@@ -48,9 +51,19 @@ impl fmt::Display for ChoiceItem {
     }
 }
 
+#[cfg(test)]
 fn format_choice(key: &str, opt: &str) -> String {
+    format_choice_for(key, opt, true)
+}
+
+pub(crate) fn format_choice_for(key: &str, opt: &str, upscaler_is_dlss: bool) -> String {
     match (key, opt) {
         ("preset", "max-fps") => "Max FPS".into(),
+        ("renderer", "default") => "Default".into(),
+        ("renderer", "native") => "Native (Beta)".into(),
+        ("first_person", "off") => "Off".into(),
+        ("first_person", "on") => "Everywhere".into(),
+        ("first_person", "vehicles") => "In vehicles".into(),
         ("upscaler", "default") => "Auto".into(),
         ("upscaler", "off") => "Off".into(),
         ("upscaler", "xess") => "XeSS".into(),
@@ -60,7 +73,13 @@ fn format_choice(key: &str, opt: &str) -> String {
         ("upscaler_mode", "balanced") => "Balanced".into(),
         ("upscaler_mode", "quality") => "Quality".into(),
         ("upscaler_mode", "ultra quality") => "Ultra Quality".into(),
-        ("upscaler_mode", "native") => "Native (DLAA)".into(),
+        ("upscaler_mode", "native") => {
+            if upscaler_is_dlss {
+                "Native (DLAA)".into()
+            } else {
+                "Native".into()
+            }
+        }
         ("upscaler_sharpener", "default" | "rcas") => "RCAS".into(),
         ("upscaler_sharpener", v) => v.to_ascii_uppercase(),
         ("frame_generation", "off") => "Off".into(),
@@ -181,8 +200,18 @@ fn format_choice(key: &str, opt: &str) -> String {
 }
 
 /// Few enough short options to show all of them side by side.
+fn use_segmented_for(key: &str, opts: &[&str], upscaler_is_dlss: bool) -> bool {
+    opts.len() <= 5
+        && opts
+            .iter()
+            .map(|o| format_choice_for(key, o, upscaler_is_dlss).chars().count())
+            .sum::<usize>()
+            <= 28
+}
+
+#[cfg(test)]
 fn use_segmented(key: &str, opts: &[&str]) -> bool {
-    opts.len() <= 5 && opts.iter().map(|o| format_choice(key, o).chars().count()).sum::<usize>() <= 28
+    use_segmented_for(key, opts, true)
 }
 
 /// Whether the game accepts what was typed. Text it cannot read is ignored at
@@ -211,8 +240,12 @@ fn active_overrides(cfg: &DeckConfig) -> usize {
     ENGINE_OVERRIDES.iter().filter(|o| override_modified(cfg, o.key)).count()
 }
 
-fn total_modified(cfg: &DeckConfig) -> usize {
-    ALL_SETTINGS.iter().filter(|s| is_modified(cfg, s)).count() + active_overrides(cfg)
+fn total_modified(cfg: &DeckConfig, hw: &deck_hw::HardwareSpecs) -> usize {
+    ALL_SETTINGS
+        .iter()
+        .filter(|s| is_modified_for_hw(cfg, hw, s))
+        .count()
+        + active_overrides(cfg)
 }
 
 /// The key bound to an action; empty when it is unbound.
@@ -311,7 +344,7 @@ pub fn view(app: &App, p: Palette) -> Element<'_, Message> {
 
 /// What the list shows, and what can be done to all of it.
 fn toolbar<'a>(app: &'a App, p: Palette, filtering: bool, query: &str) -> Element<'a, Message> {
-    let changed = total_modified(&app.cfg);
+    let changed = total_modified(&app.cfg, &app.hw);
     let label = |s: String| text(s).size(T_BODY).font(FONT_BODY_SEMI);
     let filter = {
         let content = row![label("Modified".into()), text(changed.to_string()).size(T_SMALL).font(FONT_MONO_BOLD)]
@@ -436,8 +469,9 @@ fn name<'a>(p: Palette, label: &'a str, tag: Option<String>) -> Element<'a, Mess
 }
 
 fn setting_row<'a>(app: &'a App, p: Palette, spec: &'static SettingSpec) -> Element<'a, Message> {
-    let cur = effective_setting_value(&app.cfg, spec.key, spec.default_val);
-    let reset = is_modified(&app.cfg, spec).then_some(Message::ResetSetting(spec.key));
+    let default_val = hw_default_val(&app.hw, spec);
+    let cur = effective_setting_value(&app.cfg, spec.key, default_val);
+    let reset = is_modified_for_hw(&app.cfg, &app.hw, spec).then_some(Message::ResetSetting(spec.key));
     let tag = match spec.key {
         "experimental" => Some(format!("{} keys", ENGINE_OVERRIDES.len())),
         _ => spec.tag.map(str::to_owned),
@@ -449,7 +483,7 @@ fn setting_row<'a>(app: &'a App, p: Palette, spec: &'static SettingSpec) -> Elem
 
 fn override_row<'a>(app: &'a App, p: Palette, ov: &'static EngineOverrideSpec) -> Element<'a, Message> {
     let reset = override_modified(&app.cfg, ov.key).then_some(Message::ResetSetting(ov.key));
-    let control = choice(p, ov.key, ov.choices, override_value(&app.cfg, ov.key));
+    let control = choice(p, ov.key, ov.choices, override_value(&app.cfg, ov.key), false);
     frame(p, name(p, ov.label, None), reset, control).on_enter(Message::FocusSetting(ov.key)).into()
 }
 
@@ -483,10 +517,18 @@ fn section<'a>(app: &'a App, p: Palette) -> Vec<Element<'a, Message>> {
     }
     let mut groups: Vec<(&'static str, Vec<Element<'a, Message>>)> = Vec::new();
     for spec in ALL_SETTINGS {
-        if spec.section != app.settings_section || spec.key == "preset" || is_dormant(&app.cfg, spec) {
+        if spec.section != app.settings_section
+            || spec.key == "preset"
+            || !setting_supported(&app.hw, spec.key)
+            || is_dormant(&app.cfg, spec)
+        {
             continue;
         }
-        let caption = if spec.key == "console" { "Console" } else { spec.group };
+        let caption = if spec.key == "console" || spec.key == "renderer" {
+            "Console & renderer"
+        } else {
+            spec.group
+        };
         match groups.iter_mut().find(|(g, _)| *g == caption) {
             Some((_, rows)) => rows.push(setting_row(app, p, spec)),
             None => groups.push((caption, vec![setting_row(app, p, spec)])),
@@ -506,10 +548,11 @@ fn matches_query(query: &str, words: &[&str], key: &str) -> bool {
     words.iter().chain(std::iter::once(&key)).chain(env).any(|w| w.to_lowercase().contains(query))
 }
 
-fn shown_settings<'a>(app: &'a App, query: &str) -> impl Iterator<Item = &'static SettingSpec> + use<'a> {
+pub(crate) fn shown_settings<'a>(app: &'a App, query: &str) -> impl Iterator<Item = &'static SettingSpec> + use<'a> {
     let query = query.to_owned();
     ALL_SETTINGS.iter().filter(move |s| {
-        (!app.settings_changed_only || is_modified(&app.cfg, s))
+        setting_supported(&app.hw, s.key)
+            && (!app.settings_changed_only || is_modified_for_hw(&app.cfg, &app.hw, s))
             && matches_query(&query, &[s.label, s.hint, s.group, s.section.pro_label()], s.key)
     })
 }
@@ -561,27 +604,35 @@ fn game_folder<'a>(app: &'a App, p: Palette) -> Element<'a, Message> {
     frame(p, label.into(), None, state).into()
 }
 
-fn choice<'a>(p: Palette, key: &'static str, opts: &'static [&'static str], cur: &str) -> Element<'a, Message> {
+fn choice<'a>(
+    p: Palette,
+    key: &'static str,
+    opts: &[&'static str],
+    cur: &str,
+    upscaler_is_dlss: bool,
+) -> Element<'a, Message> {
     let at = opts.iter().position(|o| o.eq_ignore_ascii_case(cur));
-    if use_segmented(key, opts) {
+    if use_segmented_for(key, opts, upscaler_is_dlss) {
         let stops = opts
             .iter()
             .map(|&o| {
                 Stop::new(
-                    text(format_choice(key, o)).size(T_BODY).font(FONT_BODY_SEMI),
+                    text(format_choice_for(key, o, upscaler_is_dlss)).size(T_BODY).font(FONT_BODY_SEMI),
                     Message::SetExtraIni(key.into(), o.into()),
                 )
             })
             .collect();
         return PresetRail::new(p, RailLook::Solid, stops, at).key(id_of(key)).slot(26.0, 10.0).into();
     }
-    let items: Vec<ChoiceItem> =
-        opts.iter().map(|&value| ChoiceItem { value, label: format_choice(key, value) }).collect();
+    let items: Vec<ChoiceItem> = opts
+        .iter()
+        .map(|&value| ChoiceItem { value, label: format_choice_for(key, value, upscaler_is_dlss) })
+        .collect();
     let selected = at.map(|i| items[i].clone());
     pick_list(items, selected, move |item| Message::SetExtraIni(key.into(), item.value.into()))
         // A value outside the list (typed into the file, or a custom preset) is
         // shown as what it is, not as the first option.
-        .placeholder(format_choice(key, cur))
+        .placeholder(format_choice_for(key, cur, upscaler_is_dlss))
         .width(FIELD_W)
         .menu_height(Length::Shrink)
         .padding([7, 12])
@@ -603,7 +654,11 @@ fn control<'a>(app: &'a App, p: Palette, spec: &'static SettingSpec, cur: String
         return slider;
     }
     match spec.kind {
-        SettingKind::Choice(opts) => choice(p, key, opts, &cur),
+        SettingKind::Choice(opts) => {
+            let filtered = hw_choices(&app.hw, &app.cfg, key, opts);
+            let upscaler_is_dlss = app.cfg.upscaler == deck_core::Upscaler::Dlss;
+            choice(p, key, &filtered, &cur, upscaler_is_dlss)
+        }
         SettingKind::Toggle => {
             let on = toggle_is_on(&cur, spec.default_val);
             let next = if on { "off" } else { "on" };
@@ -873,7 +928,7 @@ fn inspector<'a>(app: &'a App, p: Palette) -> Element<'a, Message> {
     let spec = shown.and_then(|k| ALL_SETTINGS.iter().find(|s| s.key == k));
     let over = shown.and_then(|k| ENGINE_OVERRIDES.iter().find(|o| o.key == k));
     let content = match (spec, over) {
-        (Some(spec), _) => inspect_setting(p, spec),
+        (Some(spec), _) => inspect_setting(app, p, spec),
         (None, Some(ov)) => column![
             eyebrow(p, ov.group.to_uppercase()),
             title(p, ov.label),
@@ -894,7 +949,7 @@ fn inspector<'a>(app: &'a App, p: Palette) -> Element<'a, Message> {
     .into()
 }
 
-fn inspect_setting<'a>(p: Palette, spec: &'static SettingSpec) -> Element<'a, Message> {
+fn inspect_setting<'a>(app: &'a App, p: Palette, spec: &'static SettingSpec) -> Element<'a, Message> {
     let mut content = column![
         eyebrow(p, format!("{} / {}", spec.section.pro_label(), spec.group).to_uppercase()),
         title(p, spec.label),
@@ -904,8 +959,10 @@ fn inspect_setting<'a>(p: Palette, spec: &'static SettingSpec) -> Element<'a, Me
     if let Some(affects) = affects(p, spec.impact) {
         content = content.push(affects);
     }
-    if !spec.default_val.is_empty() {
-        content = content.push(fact(p, "DEFAULT", format_choice(spec.key, spec.default_val)));
+    let default_val = hw_default_val(&app.hw, spec);
+    if !default_val.is_empty() {
+        let dlss = app.cfg.upscaler == deck_core::Upscaler::Dlss;
+        content = content.push(fact(p, "DEFAULT", format_choice_for(spec.key, default_val, dlss)));
     }
     content.push(target_facts(p, spec.key)).into()
 }
@@ -943,6 +1000,7 @@ fn active_setup<'a>(app: &'a App, p: Palette) -> Element<'a, Message> {
         .spacing(8)
     };
     let frame_gen = if cfg.frame_gen_mult > 1 { format!("{}×", cfg.frame_gen_mult) } else { "Off".into() };
+    let dlss = cfg.upscaler == deck_core::Upscaler::Dlss;
     column![
         eyebrow(p, "ACTIVE SETUP"),
         title(p, format_preset(cfg.preset)),
@@ -950,7 +1008,7 @@ fn active_setup<'a>(app: &'a App, p: Palette) -> Element<'a, Message> {
             line("Profile", cfg.console.label().into()),
             line("Resolution", cfg.resolution_label()),
             line("Upscaler", cfg.upscaler.label().into()),
-            line("Mode", format_choice("upscaler_mode", cfg.upscaler_mode.ini_value())),
+            line("Mode", format_choice_for("upscaler_mode", cfg.upscaler_mode.ini_value(), dlss)),
             line("Frame generation", frame_gen),
             line("Draw distance", format!("{}%", cfg.draw_scale_pct)),
             line("Pedestrians", format!("{}%", cfg.crowd_density_pct)),

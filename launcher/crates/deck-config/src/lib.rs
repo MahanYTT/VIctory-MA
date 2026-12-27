@@ -930,9 +930,15 @@ fn normalize_engine_value(key: &str, val: &str) -> Option<String> {
         "rt_parts_off" => VALID_RT_PARTS_OFF
             .contains(&lower.as_str())
             .then_some(lower),
-        "light_cache" | "colour_filter" | "occlusion_batch" => {
+        "light_cache" | "colour_filter" | "occlusion_batch" | "anti_lag" | "shadow_smoothing" => {
             parse_bool_word(&lower).map(|on| if on { "on" } else { "off" }.into())
         }
+        "first_person" => match lower.as_str() {
+            "off" | "0" | "false" | "no" => Some("off".into()),
+            "on" | "1" | "true" | "yes" | "everywhere" => Some("on".into()),
+            "vehicles" | "vehicle" | "car" | "cars" | "2" => Some("vehicles".into()),
+            _ => None,
+        },
         _ => Some(trimmed.to_owned()),
     }
 }
@@ -962,10 +968,17 @@ pub fn build_launch_env(cfg: &DeckConfig) -> BTreeMap<String, String> {
         ("mipBiasStatic", "VICTORY_MIP_BIAS_STATIC"),
         ("drawRecords80k", "VICTORY_DRAW_RECORDS_80K"),
         ("constantHeapOverflow", "VICTORY_CONSTANT_HEAP_OVERFLOW"),
+        ("stereoAudio", "VICTORY_STEREO_AUDIO"),
+        ("uiPlane4k", "VICTORY_4K_UI_PLANE"),
     ] {
         if extra_trimmed(cfg, key).and_then(parse_bool_word) == Some(true) {
             env.insert(var.into(), "1".into());
         }
+    }
+
+    // Resizable BAR defaults on; explicit opt-out passes `off`.
+    if extra_trimmed(cfg, "resizableBar").and_then(parse_bool_word) == Some(false) {
+        env.insert("VICTORY_RESIZABLE_BAR".into(), "off".into());
     }
 
     // Opt-out toggles (default on -> emit "=0" only when explicitly disabled).
@@ -1274,7 +1287,7 @@ mod tests {
     #[test]
     fn launch_env_table_names_the_variables_really_built() {
         use deck_core::settings::{ALL_SETTINGS, LAUNCH_ENV, SettingKind};
-        for (key, vars) in &LAUNCH_ENV[..22] {
+        for (key, vars) in &LAUNCH_ENV[..25] {
             let spec = ALL_SETTINGS.iter().find(|s| s.key == *key).unwrap();
             let options: &[&str] = match spec.kind {
                 SettingKind::Choice(options) => options,
@@ -1325,6 +1338,12 @@ mod tests {
         assert!(normalize_engine_value("motion_blur_limit", "16").is_some());
         assert!(normalize_engine_value("left_stick_sensitivity", "120%").is_some());
         assert_eq!(normalize_engine_value("upscaler", "nis").as_deref(), Some("dlss"));
+        assert_eq!(normalize_engine_value("first_person", "vehicles").as_deref(), Some("vehicles"));
+        assert_eq!(normalize_engine_value("first_person", "on").as_deref(), Some("on"));
+        assert_eq!(normalize_engine_value("first_person", "off").as_deref(), Some("off"));
+        assert!(normalize_engine_value("first_person", "invalid").is_none());
+        assert_eq!(normalize_engine_value("anti_lag", "on").as_deref(), Some("on"));
+        assert_eq!(normalize_engine_value("shadow_smoothing", "off").as_deref(), Some("off"));
     }
 
     #[test]
@@ -1369,8 +1388,8 @@ mod tests {
     }
 
     #[test]
-    fn uses_all_132_engine_keys_and_12_bindings_prefs() {
-        assert_eq!(ENGINE_SETTINGS_KEYS.len(), 132);
+    fn uses_all_134_engine_keys_and_12_bindings_prefs() {
+        assert_eq!(ENGINE_SETTINGS_KEYS.len(), 134);
         assert_eq!(BINDINGS_PREF_KEYS.len(), 12);
         assert_eq!(DEFAULT_BINDINGS_MAP.len(), 12);
     }
@@ -1431,12 +1450,15 @@ mod tests {
             ("detileGpuXor", "on"),
             ("drawRecords80k", "off"),
             ("constantHeapOverflow", "off"),
+            ("stereoAudio", "off"),
+            ("uiPlane4k", "off"),
+            ("resizableBar", "on"),
         ] {
             cfg.extra_ini.insert(k.into(), v.into());
         }
         assert!(build_launch_env(&cfg).is_empty());
 
-        // Flip every single one of the 22 settings to a non-default value.
+        // Flip every single one of the 25 settings to a non-default value.
         for (k, v) in [
             ("fastLighting", "on"),
             ("sharpSunShadows", "on"),
@@ -1460,6 +1482,9 @@ mod tests {
             ("detileGpuXor", "off"),
             ("drawRecords80k", "on"),
             ("constantHeapOverflow", "on"),
+            ("stereoAudio", "on"),
+            ("uiPlane4k", "on"),
+            ("resizableBar", "off"),
         ] {
             cfg.extra_ini.insert(k.into(), v.into());
         }
@@ -1490,6 +1515,9 @@ mod tests {
             ("VICTORY_DETILE_GPU_XOR", "0"),
             ("VICTORY_DRAW_RECORDS_80K", "1"),
             ("VICTORY_CONSTANT_HEAP_OVERFLOW", "1"),
+            ("VICTORY_STEREO_AUDIO", "1"),
+            ("VICTORY_4K_UI_PLANE", "1"),
+            ("VICTORY_RESIZABLE_BAR", "off"),
         ];
         assert_eq!(env.len(), expected.len());
         for (var, val) in expected {

@@ -118,10 +118,45 @@ pub const fn imp(gpu: u8, vram: u8, cpu: u8, latency: u8) -> SettingImpact {
 
 const NONE: SettingImpact = SettingImpact { gpu: 0, vram: 0, cpu: 0, latency: 0 };
 
-/// All 132 exact `settings.ini` keys defined in `crates/victory-game/src/settings.rs::SETTINGS`
-/// (51 Picture + 81 Untested).
+/// Hardware gate for a launcher setting so unsupported vendor features are
+/// never shown or enabled on incompatible GPUs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HardwareReq {
+    /// Supported on all GPU vendors (individual choices may still be filtered).
+    Any,
+    /// Requires any NVIDIA GPU (GTX or RTX).
+    Nvidia,
+    /// Requires an NVIDIA RTX GPU (Tensor cores: DLSS, RR, NR / DLSS 5, Frame Warp).
+    NvidiaRtx,
+    /// Requires an AMD Radeon GPU (Anti-Lag 2).
+    Amd,
+}
+
+/// Hardware requirement for `key`. Keeps NVIDIA-only features hidden on AMD/Intel
+/// and AMD-only features hidden on NVIDIA/Intel.
+pub fn setting_hw_req(key: &str) -> HardwareReq {
+    match key {
+        "ray_reconstruction"
+        | "rawReflections"
+        | "rrGlassGuides"
+        | "rrFireflyDamper"
+        | "neural_rendering"
+        | "neural_rendering_scale"
+        | "frame_warp"
+        | "frame_warp_reach"
+        | "dlssPreset"
+        | "dlssInt8"
+        | "mfgUnlocker" => HardwareReq::NvidiaRtx,
+        "reflex" | "driverProfile" => HardwareReq::Nvidia,
+        "anti_lag" => HardwareReq::Amd,
+        _ => HardwareReq::Any,
+    }
+}
+
+/// All 134 exact `settings.ini` keys defined in `crates/victory-game/src/settings.rs::SETTINGS`
+/// (53 Picture + 81 Untested).
 pub const ENGINE_SETTINGS_KEYS: &[&str] = &[
-    // Picture (51)
+    // Picture (53)
     "resolution",
     "display_mode",
     "hdr",
@@ -140,12 +175,14 @@ pub const ENGINE_SETTINGS_KEYS: &[&str] = &[
     "frame_generation",
     "frame_generator",
     "reflex",
+    "anti_lag",
     "frame_warp",
     "frame_warp_reach",
     "texture_detail",
     "depth_of_field",
     "texture_sharpness",
     "anisotropic_filtering",
+    "shadow_smoothing",
     "full_reflections",
     "first_person",
     "first_person_fov",
@@ -313,6 +350,7 @@ pub const ALL_SETTINGS: &[SettingSpec] = &[
     // Preset
     SettingSpec { section: Graphics, group: "Preset", key: "preset", label: "Quality preset", hint: "Sets upscaling, frame generation, texture quality, draw distance, and crowd and traffic density.", default_val: "performance", kind: Choice(&["max-fps", "performance", "balanced", "quality"]), restart_only: false, tag: None, impact: NONE },
     SettingSpec { section: Graphics, group: "Preset", key: "console", label: "Console profile", hint: "Series S saves VRAM. Series X adds detail. PS5 Pro uses Series X memory with higher detail presets.", default_val: "series-s", kind: Choice(&["series-s", "series-x", "ps5-pro"]), restart_only: true, tag: None, impact: imp(2, 3, 0, 0) },
+    SettingSpec { section: Graphics, group: "Preset", key: "renderer", label: "Renderer backend", hint: "Default uses the D3D12.X translation layer. Native uses the experimental native PC renderer built locally from your game files.", default_val: "default", kind: Choice(&["default", "native"]), restart_only: true, tag: Some("Beta"), impact: imp(2, 1, 2, 0) },
 
     // Image quality
     SettingSpec { section: Graphics, group: "Image quality", key: "upscaler", label: "Upscaling", hint: "Renders below your display resolution and rebuilds a sharp image from it.", default_val: "dlss", kind: Choice(&["dlss", "fsr", "xess", "off"]), restart_only: false, tag: None, impact: imp(2, 0, 0, 0) },
@@ -344,6 +382,7 @@ pub const ALL_SETTINGS: &[SettingSpec] = &[
 
     // Input delay
     SettingSpec { section: Graphics, group: "Input delay", key: "reflex", label: "NVIDIA Reflex", hint: "Reduces input latency by keeping the CPU from queuing frames ahead of the GPU. Boost also holds GPU clocks high.", default_val: "on", kind: Choice(&["off", "on", "boost"]), restart_only: false, tag: None, impact: imp(0, 0, 0, 3) },
+    SettingSpec { section: Graphics, group: "Input delay", key: "anti_lag", label: "AMD Radeon Anti-Lag 2", hint: "Reduces input latency on AMD Radeon GPUs by pacing CPU frame starts directly to the GPU.", default_val: "off", kind: Choice(&["off", "on"]), restart_only: false, tag: None, impact: imp(0, 0, 0, 3) },
     SettingSpec { section: Graphics, group: "Input delay", key: "frame_warp", label: "Reflex 2 Frame Warp", hint: "Shifts each frame to your latest mouse movement just before it reaches the screen for faster camera response.", default_val: "off", kind: Toggle, restart_only: false, tag: Some("Beta"), impact: imp(0, 0, 0, 3) },
     SettingSpec { section: Graphics, group: "Input delay", key: "frame_warp_reach", label: "Frame Warp reach", hint: "Max camera shift per frame in degrees. Above 1.9 leaves NGX's cleanest kernel and can smear edges.", default_val: "1.9", kind: Choice(&["1.0", "1.5", "1.9", "2.5", "3.0", "4.0"]), restart_only: false, tag: None, impact: NONE },
 
@@ -351,6 +390,7 @@ pub const ALL_SETTINGS: &[SettingSpec] = &[
     SettingSpec { section: Graphics, group: "Detail", key: "texture_detail", label: "Texture detail", hint: "Lower this if you run out of VRAM. Each level down drops streamed textures one step coarser.", default_val: "full", kind: Choice(&["full", "1 level down", "2 levels down"]), restart_only: false, tag: None, impact: imp(0, 3, 0, 0) },
     SettingSpec { section: Graphics, group: "Detail", key: "texture_sharpness", label: "Texture sharpness", hint: "Sharp keeps fine detail when upscaling. Choose Soft if metal grating or fabric shimmers.", default_val: "sharp", kind: Choice(&["sharp", "soft", "off"]), restart_only: true, tag: None, impact: NONE },
     SettingSpec { section: Graphics, group: "Detail", key: "anisotropic_filtering", label: "16x anisotropic filtering", hint: "Keeps roads, floors and walls sharp when seen at a low angle. Off uses the game's lower levels.", default_val: "on", kind: Toggle, restart_only: true, tag: None, impact: NONE },
+    SettingSpec { section: Graphics, group: "Detail", key: "shadow_smoothing", label: "Shadow smoothing", hint: "Applies a spatial filter to local RT shadows to reduce flicker and shimmer.", default_val: "on", kind: Toggle, restart_only: true, tag: None, impact: NONE },
     SettingSpec { section: Graphics, group: "Detail", key: "full_reflections", label: "Full-detail reflections", hint: "Reflections in water and glass look sharper. Costs some FPS.", default_val: "off", kind: Toggle, restart_only: true, tag: None, impact: imp(2, 0, 0, 0) },
     SettingSpec { section: Graphics, group: "Detail", key: "draw_scale", label: "Draw distance", hint: "How far away the game draws detailed objects. Lowering it raises the frame rate, most in the city.", default_val: "80%", kind: Choice(DRAW_SCALE_CHOICES), restart_only: false, tag: None, impact: imp(2, 0, 3, 0) },
     SettingSpec { section: Graphics, group: "Detail", key: "crowd_density", label: "Pedestrian density", hint: "Fewer pedestrians reduce CPU load in busy areas.", default_val: "75%", kind: Choice(DENSITY_CHOICES), restart_only: false, tag: None, impact: imp(0, 0, 2, 0) },
@@ -373,6 +413,7 @@ pub const ALL_SETTINGS: &[SettingSpec] = &[
     SettingSpec { section: Display, group: "Screen", key: "display_mode", label: "Display mode", hint: "Borderless fills the monitor with Direct Flip. Alt+Enter switches modes in game.", default_val: "borderless", kind: Choice(&["borderless", "windowed"]), restart_only: false, tag: None, impact: NONE },
     SettingSpec { section: Display, group: "Screen", key: "resolution", label: "Resolution", hint: "Output frame resolution for window and back buffers.", default_val: "1920x1080", kind: Choice(&["3840x2400", "3840x2160", "3440x1440", "2560x1600", "2560x1440", "1920x1200", "1920x1080", "1680x1050", "1664x936", "1280x800", "1280x720"]), restart_only: true, tag: None, impact: imp(3, 2, 0, 0) },
     SettingSpec { section: Display, group: "Screen", key: "ultrawide", label: "Ultrawide options (uw-options.ini)", hint: "Enables any-resolution patches and FOV/HUD options from uw-options.ini.", default_val: "off", kind: Toggle, restart_only: true, tag: None, impact: NONE },
+    SettingSpec { section: Display, group: "Screen", key: "uiPlane4k", label: "4K UI & HUD plane", hint: "Renders HUD elements and menus on a 3840×2160 plane even when playing below 4K.", default_val: "off", kind: Toggle, restart_only: true, tag: None, impact: imp(0, 1, 0, 0) },
     SettingSpec { section: Display, group: "Screen", key: "vsync", label: "VSync", hint: "Matches frames to the display's refresh rate to prevent tearing. Adds input latency.", default_val: "off", kind: Toggle, restart_only: true, tag: None, impact: imp(0, 0, 0, 2) },
     SettingSpec { section: Display, group: "Screen", key: "frame_rate", label: "Frame rate limit", hint: "Target FPS cap (20 to 240 or unlimited).", default_val: "unlimited", kind: Choice(&["20", "30", "40", "60", "75", "90", "120", "144", "165", "240", "unlimited"]), restart_only: false, tag: None, impact: imp(0, 0, 2, 0) },
 
@@ -426,9 +467,12 @@ pub const ALL_SETTINGS: &[SettingSpec] = &[
     SettingSpec { section: Game, group: "Gameplay", key: "consolePreset", label: "Native presets.zmt override", hint: "Selects the title's internal presets.zmt quality table independently of memory layout.", default_val: "default", kind: Choice(&["default", "series-s", "series-x", "ps5-pro"]), restart_only: true, tag: None, impact: imp(2, 2, 0, 0) },
 
     // Camera
-    SettingSpec { section: Game, group: "Camera", key: "first_person", label: "First-person view", hint: "Plays on foot and in vehicles from first person. F7 switches views in game.", default_val: "off", kind: Toggle, restart_only: false, tag: None, impact: NONE },
+    SettingSpec { section: Game, group: "Camera", key: "first_person", label: "First-person view", hint: "Plays from first person everywhere or in vehicles only. F7 toggles views in game.", default_val: "off", kind: Choice(&["off", "on", "vehicles"]), restart_only: false, tag: None, impact: NONE },
     SettingSpec { section: Game, group: "Camera", key: "first_person_fov", label: "First-person field of view", hint: "Base horizontal field of view at 16:9. Default leaves the camera alone.", default_val: "default", kind: Choice(FIRST_PERSON_FOV_CHOICES), restart_only: false, tag: None, impact: NONE },
     SettingSpec { section: Game, group: "Camera", key: "firstPersonSuite", label: "Native first-person suite", hint: "Integrates first-person into the camera cycle, HUD, pool cue aim, bikes, and phone.", default_val: "on", kind: Toggle, restart_only: true, tag: None, impact: NONE },
+
+    // Audio
+    SettingSpec { section: Game, group: "Audio", key: "stereoAudio", label: "Windows EQ stereo audio", hint: "Routes audio through a pure-Rust stereo WASAPI backend compatible with Windows EQ apps.", default_val: "off", kind: Toggle, restart_only: true, tag: None, impact: NONE },
 
     // Fixes
     SettingSpec { section: Game, group: "Fixes", key: "weatherFix", label: "Dynamic weather fix", hint: "Turn on if the weather stops changing.", default_val: "off", kind: Toggle, restart_only: true, tag: Some("Beta"), impact: NONE },
@@ -476,6 +520,7 @@ pub const ALL_SETTINGS: &[SettingSpec] = &[
 
     // Performance
     SettingSpec { section: Advanced, group: "Performance", key: "asyncCompute", label: "Async compute", hint: "Runs GPU work in parallel for higher FPS. Turn off if your driver crashes.", default_val: "on", kind: Toggle, restart_only: false, tag: None, impact: imp(2, 0, 0, 0) },
+    SettingSpec { section: Advanced, group: "Performance", key: "resizableBar", label: "Resizable BAR uploads", hint: "Uses direct GPU-mapped uploads when Resizable BAR is available. Turn off only for driver troubleshooting.", default_val: "on", kind: Toggle, restart_only: true, tag: None, impact: imp(1, 0, 1, 0) },
     SettingSpec { section: Advanced, group: "Performance", key: "subrenderWorkers", label: "Rendering threads", hint: "How many CPU threads prepare frames for the GPU. Leave on auto unless testing.", default_val: "auto", kind: Choice(&["auto", "5", "6", "7", "8", "10", "12"]), restart_only: false, tag: None, impact: imp(0, 0, 3, 0) },
     SettingSpec { section: Advanced, group: "Performance", key: "lazyPipelines", label: "Compile shaders on demand", hint: "Starts faster, but each new area stutters the first time you see it.", default_val: "off", kind: Toggle, restart_only: false, tag: None, impact: NONE },
     SettingSpec { section: Advanced, group: "Performance", key: "gpuCrashDiagnostics", label: "GPU crash diagnostics", hint: "Records extra detail for crash reports. Slightly lowers the frame rate.", default_val: "off", kind: Toggle, restart_only: false, tag: None, impact: NONE },
@@ -558,11 +603,13 @@ const ENGINE_ENV: &[(&str, &[&str])] = &[
     ("frame_generation", &["VICTORY_FRAME_GENERATION"]),
     ("frame_generator", &["VICTORY_FRAME_GENERATOR"]),
     ("reflex", &["VICTORY_REFLEX"]),
+    ("anti_lag", &["VICTORY_ANTI_LAG"]),
     ("frame_warp_reach", &["VICTORY_FRAME_WARP_MAX_DEG"]),
     ("texture_detail", &["VICTORY_TEXTURE_DETAIL"]),
     ("depth_of_field", &["VICTORY_DEPTH_OF_FIELD"]),
     ("texture_sharpness", &["VICTORY_SECONDARY_MIP_BIAS"]),
     ("anisotropic_filtering", &["VICTORY_ANISO_16"]),
+    ("shadow_smoothing", &["VICTORY_SHADOW_SMOOTHING"]),
     ("full_reflections", &["VICTORY_FULL_REFLECTIONS"]),
     ("first_person", &["VICTORY_FIRST_PERSON"]),
     ("vignette", &["VICTORY_VIGNETTE"]),
@@ -601,6 +648,9 @@ pub const LAUNCH_ENV: &[(&str, &[&str])] = &[
     ("fgEdgeGuard", &["VICTORY_FG_EDGE_GUARD"]),
     ("gpuPacer", &["VICTORY_GPU_PACER"]),
     ("consolePreset", &["VICTORY_CONSOLE_PRESET"]),
+    ("stereoAudio", &["VICTORY_STEREO_AUDIO"]),
+    ("uiPlane4k", &["VICTORY_4K_UI_PLANE"]),
+    ("resizableBar", &["VICTORY_RESIZABLE_BAR"]),
     ("vsync", &["VICTORY_VSYNC"]),
     ("allowTearing", &["VICTORY_NO_TEARING"]),
     ("ultrawide", &["VICTORY_ULTRAWIDE"]),
@@ -690,6 +740,7 @@ pub fn setting_target(key: &str) -> Option<SettingTarget> {
         "streamBudget" => return Some(flagged("streamBudget", "--stream-budget")),
         "useVise" => return Some(flagged("use_vise", "--no-vise")),
         "autoRuntimes" => return Some(flagged("auto_runtimes", "--no-auto-fetch")),
+        "renderer" => return Some(flagged("renderer", "native")),
         _ => {}
     }
     if let Some(k) = ENGINE_SETTINGS_KEYS.iter().copied().find(|k| *k == key) {
@@ -961,6 +1012,12 @@ mod tests {
             "detileGpuXor",
             "drawRecords80k",
             "constantHeapOverflow",
+            "anti_lag",
+            "shadow_smoothing",
+            "renderer",
+            "stereoAudio",
+            "uiPlane4k",
+            "resizableBar",
         ] {
             assert!(keys.contains(must_have), "missing key: {must_have}");
         }
@@ -997,11 +1054,11 @@ mod tests {
 
     #[test]
     fn engine_settings_keys_count_and_overrides_valid() {
-        assert_eq!(ENGINE_SETTINGS_KEYS.len(), 132);
+        assert_eq!(ENGINE_SETTINGS_KEYS.len(), 134);
         let engine_set: HashSet<&str> = ENGINE_SETTINGS_KEYS.iter().copied().collect();
-        assert_eq!(engine_set.len(), 132, "duplicate key in ENGINE_SETTINGS_KEYS");
+        assert_eq!(engine_set.len(), 134, "duplicate key in ENGINE_SETTINGS_KEYS");
 
-        for live_key in ["rt_parts_off", "light_cache", "colour_filter", "occlusion_batch"] {
+        for live_key in ["rt_parts_off", "light_cache", "colour_filter", "occlusion_batch", "anti_lag"] {
             assert!(engine_set.contains(live_key), "missing live engine key: {live_key}");
             let spec = ALL_SETTINGS
                 .iter()
@@ -1009,6 +1066,18 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing ALL_SETTINGS row for {live_key}"));
             assert!(!spec.restart_only, "{live_key} must be live (restart_only: false)");
         }
+        assert!(engine_set.contains("shadow_smoothing"));
+        assert_eq!(setting_hw_req("ray_reconstruction"), HardwareReq::NvidiaRtx);
+        assert_eq!(setting_hw_req("neural_rendering"), HardwareReq::NvidiaRtx);
+        assert_eq!(setting_hw_req("neural_rendering_scale"), HardwareReq::NvidiaRtx);
+        assert_eq!(setting_hw_req("frame_warp"), HardwareReq::NvidiaRtx);
+        assert_eq!(setting_hw_req("dlssPreset"), HardwareReq::NvidiaRtx);
+        assert_eq!(setting_hw_req("dlssInt8"), HardwareReq::NvidiaRtx);
+        assert_eq!(setting_hw_req("reflex"), HardwareReq::Nvidia);
+        assert_eq!(setting_hw_req("driverProfile"), HardwareReq::Nvidia);
+        assert_eq!(setting_hw_req("anti_lag"), HardwareReq::Amd);
+        assert_eq!(setting_hw_req("upscaler"), HardwareReq::Any);
+        assert_eq!(setting_hw_req("renderer"), HardwareReq::Any);
         for env_key in [
             "fastLighting",
             "sharpSunShadows",
@@ -1032,6 +1101,10 @@ mod tests {
             "detileGpuXor",
             "drawRecords80k",
             "constantHeapOverflow",
+            "renderer",
+            "stereoAudio",
+            "uiPlane4k",
+            "resizableBar",
         ] {
             assert!(
                 !engine_set.contains(env_key),

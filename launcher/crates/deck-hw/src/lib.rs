@@ -33,6 +33,22 @@ impl GpuVendor {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NvidiaTier {
+    /// Blackwell (RTX 50xx / RTX PRO Blackwell): DLSS, RR, NR, Reflex 2, DLSS-G & 3x/4x MFG.
+    Rtx50,
+    /// Ada Lovelace (RTX 40xx / Ada workstation): DLSS, RR, NR, Reflex 2, native 2x DLSS-G.
+    Rtx40,
+    /// Ampere (RTX 30xx / RTX A-series): DLSS, RR, NR, Reflex, FSR/XeSS or INT8 FG.
+    Rtx30,
+    /// Turing (RTX 20xx / Quadro RTX): DLSS, RR, NR, Reflex, FSR/XeSS or INT8 FG.
+    Rtx20,
+    /// Other RTX card whose exact generation could not be parsed.
+    RtxOther,
+    /// Non-RTX NVIDIA GPU (GTX, MX, GT): Reflex & driver profile only, no DLSS/RR/NR.
+    GtxOrOther,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HardwareSpecs {
     pub gpu_name: String,
@@ -119,6 +135,165 @@ impl HardwareSpecs {
             && self.nvidia_shader_heap_mb.unwrap_or(512) < 1024
             && cfg!(target_os = "windows")
     }
+
+    pub fn is_nvidia(&self) -> bool {
+        self.gpu_vendor == GpuVendor::Nvidia
+    }
+
+    pub fn is_amd(&self) -> bool {
+        self.gpu_vendor == GpuVendor::Amd
+    }
+
+    pub fn is_intel(&self) -> bool {
+        self.gpu_vendor == GpuVendor::Intel
+    }
+
+    /// Parses NVIDIA GPU generation from the DXGI adapter name (`None` on non-NVIDIA GPUs).
+    pub fn nvidia_tier(&self) -> Option<NvidiaTier> {
+        if self.gpu_vendor != GpuVendor::Nvidia {
+            return None;
+        }
+        Some(parse_nvidia_tier(&self.gpu_name))
+    }
+
+    /// True on discrete/integrated Intel Arc GPUs (supports XeSS-FG 2x-4x).
+    pub fn is_intel_arc(&self) -> bool {
+        self.gpu_vendor == GpuVendor::Intel
+            && self.gpu_name.to_ascii_lowercase().contains("arc")
+    }
+
+    /// DLSS Super Resolution requires an NVIDIA RTX GPU (Tensor cores).
+    pub fn supports_dlss(&self) -> bool {
+        matches!(
+            self.nvidia_tier(),
+            Some(
+                NvidiaTier::Rtx50
+                    | NvidiaTier::Rtx40
+                    | NvidiaTier::Rtx30
+                    | NvidiaTier::Rtx20
+                    | NvidiaTier::RtxOther
+            )
+        )
+    }
+
+    /// DLSS Ray Reconstruction requires an NVIDIA RTX GPU.
+    pub fn supports_ray_reconstruction(&self) -> bool {
+        self.supports_dlss()
+    }
+
+    /// Neural Rendering (DLSS 5) requires an NVIDIA RTX GPU.
+    pub fn supports_neural_rendering(&self) -> bool {
+        self.supports_dlss()
+    }
+
+    /// NVIDIA Reflex is supported on NVIDIA GTX and RTX GPUs (never AMD/Intel).
+    pub fn supports_reflex(&self) -> bool {
+        self.is_nvidia()
+    }
+
+    /// Reflex 2 Frame Warp requires an NVIDIA RTX GPU.
+    pub fn supports_frame_warp(&self) -> bool {
+        self.supports_dlss()
+    }
+
+    /// Native NVIDIA DLSS Frame Generation (Ada RTX 40+ and Blackwell RTX 50+).
+    pub fn supports_dlss_fg(&self) -> bool {
+        matches!(self.nvidia_tier(), Some(NvidiaTier::Rtx50 | NvidiaTier::Rtx40))
+    }
+
+    /// Native NVIDIA DLSS Multi-Frame Generation (3x/4x) requires RTX 50 series.
+    pub fn supports_dlss_mfg(&self) -> bool {
+        matches!(self.nvidia_tier(), Some(NvidiaTier::Rtx50))
+    }
+
+    /// AMD Radeon Anti-Lag 2 is AMD Radeon GPUs only.
+    pub fn supports_antilag2(&self) -> bool {
+        self.is_amd()
+    }
+
+    /// NVIDIA driver profile (`nv-profile`) applies to NVIDIA GPUs only.
+    pub fn supports_nv_driver_profile(&self) -> bool {
+        self.is_nvidia()
+    }
+
+    /// Highest frame-generation multiplier this hardware can produce.
+    ///
+    /// - RTX 50 series: 4x (DLSS MFG)
+    /// - RTX 20/30/40 series: 2x (4x when a custom MFG unlocker DLL is configured)
+    /// - Intel Arc: 4x (XeSS-FG 2x-4x)
+    /// - AMD Radeon RX / NVIDIA GTX / other: 2x (FSR 3 / XeSS 2x)
+    pub fn max_fg_mult(&self, mfg_unlocker_present: bool) -> u8 {
+        match self.gpu_vendor {
+            GpuVendor::Nvidia => match self.nvidia_tier() {
+                Some(NvidiaTier::Rtx50) => 4,
+                Some(
+                    NvidiaTier::Rtx40
+                    | NvidiaTier::Rtx30
+                    | NvidiaTier::Rtx20
+                    | NvidiaTier::RtxOther,
+                ) if mfg_unlocker_present => 4,
+                _ => 2,
+            },
+            GpuVendor::Amd => 2,
+            GpuVendor::Intel => {
+                if self.is_intel_arc() {
+                    4
+                } else {
+                    2
+                }
+            }
+            GpuVendor::Unknown => 2,
+        }
+    }
+
+    /// Best default upscaler backend for this GPU.
+    pub fn default_upscaler_str(&self) -> &'static str {
+        if self.supports_dlss() {
+            "dlss"
+        } else if self.is_intel() {
+            "xess"
+        } else {
+            "fsr"
+        }
+    }
+}
+
+fn parse_nvidia_tier(name: &str) -> NvidiaTier {
+    let lower = name.to_ascii_lowercase();
+    if !lower.contains("rtx") && !lower.contains("blackwell") {
+        return NvidiaTier::GtxOrOther;
+    }
+    if lower.contains("blackwell") {
+        return NvidiaTier::Rtx50;
+    }
+    if lower.contains("ada") {
+        return NvidiaTier::Rtx40;
+    }
+    // Extract 4-digit model numbers after "rtx" (e.g. "rtx 5070 ti", "rtx a4000", "rtx 4090").
+    for token in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if token.len() == 4
+            && token.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(model) = token.parse::<u32>()
+        {
+            return match model {
+                5000..=5999 => NvidiaTier::Rtx50,
+                4000..=4999 => NvidiaTier::Rtx40,
+                3000..=3999 => NvidiaTier::Rtx30,
+                2000..=2999 => NvidiaTier::Rtx20,
+                _ => NvidiaTier::RtxOther,
+            };
+        }
+        if token.starts_with('a')
+            && token.len() == 5
+            && token[1..].bytes().all(|b| b.is_ascii_digit())
+        {
+            return NvidiaTier::Rtx30;
+        }
+    }
+    if lower.contains("quadro rtx") || lower.contains("titan rtx") {
+        return NvidiaTier::Rtx20;
+    }
+    NvidiaTier::RtxOther
 }
 
 fn trim_name(full: &str, vendors: &[&str]) -> String {
@@ -353,5 +528,86 @@ mod tests {
         assert_eq!(size_label(12_282).as_deref(), Some("12 GB"));
         assert_eq!(size_label(32_490).as_deref(), Some("32 GB"));
         assert_eq!(size_label(2048).as_deref(), Some("2.0 GB"));
+    }
+
+    fn specs(vendor: GpuVendor, name: &str) -> HardwareSpecs {
+        HardwareSpecs {
+            gpu_name: name.into(),
+            gpu_vendor: vendor,
+            vram_mb: 16_384,
+            ram_mb: 32_768,
+            cpu_brand: "Test CPU".into(),
+            logical_cpus: 16,
+            cpu_mhz: Some(4000),
+            has_avx2: true,
+            os_label: "Windows".into(),
+            is_hyprland: false,
+            nvidia_shader_heap_mb: None,
+        }
+    }
+
+    #[test]
+    fn gpu_capability_matrix_matches_vendor_and_architecture() {
+        // AMD RX cards must never advertise DLSS, RR, NR (DLSS 5), Reflex, or 3x/4x MFG.
+        for name in ["AMD Radeon RX 9070 XT", "AMD Radeon RX 7900 XTX", "AMD Radeon RX 6700 XT"] {
+            let hw = specs(GpuVendor::Amd, name);
+            assert!(hw.is_amd());
+            assert!(!hw.supports_dlss(), "{name}");
+            assert!(!hw.supports_ray_reconstruction(), "{name}");
+            assert!(!hw.supports_neural_rendering(), "{name}");
+            assert!(!hw.supports_reflex(), "{name}");
+            assert!(!hw.supports_frame_warp(), "{name}");
+            assert!(!hw.supports_nv_driver_profile(), "{name}");
+            assert!(hw.supports_antilag2(), "{name}");
+            assert_eq!(hw.max_fg_mult(false), 2, "{name}");
+            assert_eq!(hw.max_fg_mult(true), 2, "{name}");
+            assert_eq!(hw.default_upscaler_str(), "fsr", "{name}");
+        }
+
+        // NVIDIA RTX 50 series gets everything NVIDIA including 4x MFG, never Anti-Lag 2.
+        let rtx50 = specs(GpuVendor::Nvidia, "NVIDIA GeForce RTX 5070 Ti Laptop GPU");
+        assert_eq!(rtx50.nvidia_tier(), Some(NvidiaTier::Rtx50));
+        assert!(rtx50.supports_dlss() && rtx50.supports_ray_reconstruction() && rtx50.supports_neural_rendering());
+        assert!(rtx50.supports_reflex() && rtx50.supports_frame_warp() && rtx50.supports_dlss_fg() && rtx50.supports_dlss_mfg());
+        assert!(!rtx50.supports_antilag2());
+        assert_eq!(rtx50.max_fg_mult(false), 4);
+        assert_eq!(rtx50.default_upscaler_str(), "dlss");
+
+        // RTX 40 series: 2x native DLSS-G, 4x only with unlocker.
+        let rtx40 = specs(GpuVendor::Nvidia, "NVIDIA GeForce RTX 4070 SUPER");
+        assert_eq!(rtx40.nvidia_tier(), Some(NvidiaTier::Rtx40));
+        assert!(rtx40.supports_dlss_fg() && !rtx40.supports_dlss_mfg());
+        assert_eq!(rtx40.max_fg_mult(false), 2);
+        assert_eq!(rtx40.max_fg_mult(true), 4);
+
+        // RTX 30 / 20 series: DLSS + RR + NR, no native DLSS-G, 2x via FSR/XeSS/INT8.
+        let rtx30 = specs(GpuVendor::Nvidia, "NVIDIA GeForce RTX 3080");
+        assert_eq!(rtx30.nvidia_tier(), Some(NvidiaTier::Rtx30));
+        assert!(rtx30.supports_dlss() && !rtx30.supports_dlss_fg());
+        assert_eq!(rtx30.max_fg_mult(false), 2);
+        assert_eq!(specs(GpuVendor::Nvidia, "NVIDIA RTX A4000").nvidia_tier(), Some(NvidiaTier::Rtx30));
+        assert_eq!(specs(GpuVendor::Nvidia, "NVIDIA GeForce RTX 2060").nvidia_tier(), Some(NvidiaTier::Rtx20));
+
+        // NVIDIA GTX: Reflex + driver profile, NO DLSS/RR/NR/Frame Warp.
+        let gtx = specs(GpuVendor::Nvidia, "NVIDIA GeForce GTX 1660 Ti");
+        assert_eq!(gtx.nvidia_tier(), Some(NvidiaTier::GtxOrOther));
+        assert!(!gtx.supports_dlss() && !gtx.supports_ray_reconstruction() && !gtx.supports_neural_rendering() && !gtx.supports_frame_warp());
+        assert!(gtx.supports_reflex() && gtx.supports_nv_driver_profile());
+        assert!(!gtx.supports_antilag2());
+        assert_eq!(gtx.max_fg_mult(false), 2);
+        assert_eq!(gtx.default_upscaler_str(), "fsr");
+
+        // Intel Arc: XeSS default, up to 4x XeSS-FG, no NVIDIA/AMD features.
+        let arc = specs(GpuVendor::Intel, "Intel(R) Arc(TM) B580 Graphics");
+        assert!(arc.is_intel_arc());
+        assert!(!arc.supports_dlss() && !arc.supports_reflex() && !arc.supports_antilag2());
+        assert_eq!(arc.max_fg_mult(false), 4);
+        assert_eq!(arc.default_upscaler_str(), "xess");
+
+        // Intel non-Arc iGPU: XeSS default, 2x cap.
+        let uhd = specs(GpuVendor::Intel, "Intel(R) UHD Graphics 770");
+        assert!(!uhd.is_intel_arc());
+        assert_eq!(uhd.max_fg_mult(false), 2);
+        assert_eq!(uhd.default_upscaler_str(), "xess");
     }
 }

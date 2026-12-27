@@ -70,6 +70,12 @@ fn stage(app: &App, p: Palette, density: Density) -> Element<'_, Message> {
         "No saves yet".to_owned()
     };
 
+    let is_native = effective_setting_value(&app.cfg, "renderer", "default").eq_ignore_ascii_case("native");
+    let mut badges = row![].spacing(6).align_y(Alignment::Center);
+    if is_native {
+        badges = badges.push(chip(p, p.amber, "NATIVE"));
+    }
+    badges = badges.push(chip(p, p.ink_3, app.running_tag()));
     let header = row![
         column![
             text(headline).size(T_DISPLAY).line_height(1.0).font(FONT_PIXEL).color(c3(p.ink_1)),
@@ -77,7 +83,7 @@ fn stage(app: &App, p: Palette, density: Density) -> Element<'_, Message> {
         ]
         .spacing(6)
         .width(Length::Fill),
-        chip(p, p.ink_3, app.running_tag()),
+        badges,
     ]
     .spacing(12)
     .align_y(Alignment::Start);
@@ -203,10 +209,23 @@ fn setup(app: &App, p: Palette, d: Density) -> Element<'_, Message> {
         n => format!("{n}×"),
     };
     let display = if value("display_mode", "borderless") == "windowed" { "Windowed" } else { "Borderless" };
-    let reflex = match value("reflex", "on").as_str() {
-        "off" => "Off",
-        "boost" => "Boost",
-        _ => "On",
+    let (latency_label, latency_val) = if app.hw.supports_reflex() {
+        let reflex = match value("reflex", "on").as_str() {
+            "off" => "Off",
+            "boost" => "Boost",
+            _ => "On",
+        };
+        ("REFLEX", reflex)
+    } else if app.hw.supports_antilag2() {
+        let al2 = if value("anti_lag", "off").eq_ignore_ascii_case("on") { "On" } else { "Off" };
+        ("ANTI-LAG 2", al2)
+    } else {
+        let pacer = match value("gpuPacer", "auto").as_str() {
+            "off" => "Off",
+            "on" => "On",
+            _ => "Auto",
+        };
+        ("PACER", pacer)
     };
     column![
         row![
@@ -218,7 +237,7 @@ fn setup(app: &App, p: Palette, d: Density) -> Element<'_, Message> {
         row![
             cell(5, "UPSCALER", upscaler),
             cell(4, "FRAME GEN", frame_gen),
-            cell(4, "REFLEX", reflex.into()),
+            cell(4, latency_label, latency_val.into()),
         ]
         .spacing(8),
     ]
@@ -257,10 +276,20 @@ fn checks(app: &App, p: Palette, d: Density) -> Element<'_, Message> {
         component("D3D12 Agility SDK", app.checks.agility_ok),
     ];
     match app.cfg.upscaler {
-        Upscaler::Dlss | Upscaler::Nis => rows = rows.push(component("NVIDIA DLSS", app.checks.dlss_ok)),
+        Upscaler::Dlss | Upscaler::Nis if app.hw.supports_dlss() => {
+            rows = rows.push(component("NVIDIA DLSS", app.checks.dlss_ok));
+        }
         Upscaler::Fsr => rows = rows.push(component("AMD FSR", app.checks.fsr_ok)),
         Upscaler::Xess => rows = rows.push(component("Intel XeSS", app.checks.xess_ok)),
-        Upscaler::Off => {}
+        Upscaler::Off | Upscaler::Dlss | Upscaler::Nis => {}
+    }
+    if effective_setting_value(&app.cfg, "renderer", "default").eq_ignore_ascii_case("native") {
+        let (ntint, nlabel) = if app.checks.native_ok {
+            (p.accent, "ready")
+        } else {
+            (p.amber, "build native tools")
+        };
+        rows = rows.push(line(ntint, "Native PC renderer", status(ntint, nlabel.into())));
     }
     if app.hw.gpu_vendor == GpuVendor::Nvidia
         && cfg!(target_os = "windows")

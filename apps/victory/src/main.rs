@@ -352,6 +352,12 @@ enum Command {
     },
     /// Delete cached translated shaders and compiled D3D12 pipeline blobs.
     ClearShaders,
+    /// Delegate to the experimental native PC renderer launcher (`victory-native.exe`).
+    Native {
+        /// Arguments forwarded directly to `victory-native.exe` (`plan|prepare|play <game_dir> ...`).
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -603,12 +609,52 @@ fn main() -> Result<()> {
         Command::GetVise => sdks::get_vise(),
         Command::Vise { action } => vise::run_command(action),
         Command::ClearShaders => sdks::clear_shaders(),
+        Command::Native { args } => run_native_command(&args),
     };
     if let Err(ref e) = result {
         tracing::error!(error = %e, "victory exited with error");
         victory_core::logging::shutdown();
     }
     result
+}
+
+fn run_native_command(args: &[String]) -> Result<()> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+    let mut candidates = Vec::new();
+    if let Some(ref dir) = exe_dir {
+        candidates.push(dir.join("victory-native.exe"));
+        candidates.push(dir.join("native").join("victory-native.exe"));
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        candidates.push(
+            PathBuf::from(local)
+                .join("victory")
+                .join("native")
+                .join("bin")
+                .join("victory-native.exe"),
+        );
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("native").join("target").join("release").join("victory-native.exe"));
+    }
+    let Some(native_exe) = candidates.into_iter().find(|p| p.is_file()) else {
+        anyhow::bail!(
+            "victory-native.exe was not found beside victory.exe or in %LOCALAPPDATA%\\victory\\native\\bin. \
+             Build the native tools with `cargo build --release --manifest-path native/Cargo.toml` and place \
+             victory-native.exe, victory-native-host.exe, victory_native_game.dll, victory-shadermaker.exe, \
+             and victory-packtool.exe together."
+        );
+    };
+    let status = std::process::Command::new(&native_exe)
+        .args(args)
+        .status()
+        .map_err(|e| anyhow::anyhow!("failed to start {}: {e}", native_exe.display()))?;
+    if !status.success() {
+        std::process::exit(status.code().unwrap_or(1));
+    }
+    Ok(())
 }
 
 fn show_config() -> Result<()> {
@@ -722,5 +768,26 @@ mod tests {
         assert!(matches!(tog.command, Some(Command::Vise { action: vise::ViseAction::TogglePlugin { .. } })));
         let play = Cli::try_parse_from(["victory", "play", "--no-vise"]).unwrap();
         assert!(matches!(play.command, Some(Command::Play { no_vise: true, .. })));
+    }
+
+    #[test]
+    fn native_cli_subcommand_forwards_flags() {
+        let cli = Cli::try_parse_from([
+            "victory",
+            "native",
+            "play",
+            r"D:\Games\Title",
+            "--hosted",
+            "--nvidia",
+            "--resolution",
+            "2560x1440",
+        ])
+        .expect("native CLI must forward flags without rejecting hyphens");
+        match cli.command {
+            Some(Command::Native { args }) => {
+                assert_eq!(args, ["play", r"D:\Games\Title", "--hosted", "--nvidia", "--resolution", "2560x1440"]);
+            }
+            _ => panic!("expected Command::Native"),
+        }
     }
 }
