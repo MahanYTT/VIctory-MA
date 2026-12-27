@@ -7497,7 +7497,7 @@ impl State {
             // SAFETY: an open list and a live pipeline. A PSO's first bind is
             // serialized across deferred list threads (`FirstBind`).
             let set_pipeline = || {
-                p.first_bind.run(pso_raw, || unsafe { l.SetPipelineState(&p.pso) })
+                p.first_bind.run(pso_raw, &p.name, || unsafe { l.SetPipelineState(&p.pso) })
             };
             if let Some(trace) = &p.bind_trace {
                 let (bind, elapsed_us) = if compute {
@@ -8898,6 +8898,9 @@ impl State {
         if let Some(step @ crate::light_cache::Step::Sorted) = lc_step {
             self.light_cache_before_dispatch(list, step);
         }
+        if p.indirect.hair_resolve {
+            self.note_hair_tables(p.indirect.hair_views);
+        }
         if !self.bind(list, p, true) {
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(PrepPath::Direct, PrepFailure::Bind);
@@ -8907,7 +8910,24 @@ impl State {
         }
         self.observe_rr_dispatch(p);
         let asked = [x, y, z];
-        let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
+        let groups = if threads { groups_of(p, asked) } else { asked };
+        let [x, y, z] = if p.indirect.capped {
+            let capped = crate::indirect::cap_direct(groups);
+            if capped != groups {
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| {
+                    tracing::warn!(
+                        pipeline = format_args!("{:#x}", self.pipeline),
+                        requested = ?groups,
+                        clamped = ?capped,
+                        "dispatch: capped viewport sprite particle thread groups"
+                    );
+                });
+            }
+            capped
+        } else {
+            groups
+        };
         #[cfg(feature = "diagnostics")]
         if threads {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
@@ -9738,25 +9758,38 @@ impl State {
         out
     }
 
-    /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
-    /// programs are one-dimensional).
-    pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+    /// Runs a 3D mesh dispatch of `(x, y, z)` thread groups on the host
+    /// (`ID3D12GraphicsCommandList6::DispatchMesh`).
+    pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32, y: u32, z: u32) {
         self.rect_indirect_cache.clear();
         if self.masked_out() {
             return;
         }
+        let requested = (x, y, z);
+        let Some(([x, y, z], clamped)) = sanitize_mesh_groups(x, y, z) else {
+            return;
+        };
         self.flush_occlusion_boxes(list);
         // More than 65,535 groups in a dimension is undefined on the host
-        // (D3D12's limit); cut to that, said once.
-        let x = if x > 65_535 {
+        // (D3D12's limit); clamp each axis and warn once.
+        if clamped {
             static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| tracing::warn!(groups = x, "a mesh dispatch over 65,535 groups is cut to 65,535"));
-            65_535
-        } else {
-            x
-        };
+            SAID.call_once(|| {
+                tracing::warn!(
+                    x = requested.0,
+                    y = requested.1,
+                    z = requested.2,
+                    limit = MAX_MESH_GROUPS,
+                    "a mesh dispatch over 65,535 groups in a dimension is cut to 65,535"
+                );
+            });
+        }
         #[cfg(feature = "diagnostics")]
-        self.trace("mesh", x, 0);
+        if y == 1 && z == 1 {
+            self.trace("mesh", x, 0);
+        } else if tracing::enabled!(tracing::Level::DEBUG) {
+            self.trace(&format!("mesh {x}x{y}x{z}"), x.saturating_mul(y).saturating_mul(z), 0);
+        }
         let pipeline = Self::direct_pipeline(self.pipeline as This, true).filter(|p| {
             self.prepare_with(
                 list,
@@ -9769,7 +9802,7 @@ impl State {
         let ran = pipeline.is_some();
         if let Some(p) = pipeline {
             #[cfg(feature = "diagnostics")]
-            list.note_op(|| self.op_text(format!("mesh {x}"), false));
+            list.note_op(|| self.op_text(format!("mesh {x}x{y}x{z}"), false));
             #[cfg(not(feature = "diagnostics"))]
             list.note_program(|| self.program_text("mesh"));
             #[cfg(feature = "diagnostics")]
@@ -9777,7 +9810,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let cells = self.cells_before(list);
             #[cfg(feature = "diagnostics")]
-            let recorded = self.record_before(list, false, || format!("mesh {x}"));
+            let recorded = self.record_before(list, false, || format!("mesh {x}x{y}x{z}"));
             list.note_gpu_work();
             if p.stages.iter().any(|s| {
                 let t = s.translated();
@@ -9786,7 +9819,7 @@ impl State {
                 list.bump_indirect_epoch();
             }
             // SAFETY: an open list with everything set. List7 inherits DispatchMesh.
-            unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            unsafe { list.list7.DispatchMesh(x, y, z) };
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -9800,6 +9833,16 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
+        }
+    }
+
+    fn note_hair_tables(&self, entries: &[(usize, u64)]) {
+        if let Some(&Root::Table(first)) = self.compute.first() {
+            crate::hairtables::note_entries(entries, |at| {
+                let handle = first.checked_add(at)?;
+                self.heap_of(handle)?;
+                crate::descriptor::view(handle)
+            });
         }
     }
 
@@ -14385,6 +14428,9 @@ impl State {
             ));
             return false;
         }
+        if kind == DISPATCH && p.indirect.hair_resolve {
+            self.note_hair_tables(p.indirect.hair_views);
+        }
         let (arguments, len, count) = (records.address, records.bytes, records.counter);
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
             setup_failed("arguments outside title buffers");
@@ -14491,17 +14537,18 @@ impl State {
                     .map(|(b, o)| (Some(b), o, kind, stride))
             } else if kind == DISPATCH
                 && max != 0
-                && crate::indirect::guard_enabled()
-                && p.indirect.guarded
+                && (p.indirect.capped || (crate::indirect::guard_enabled() && p.indirect.guarded))
             {
-                // Bound RT lighting records before ExecuteIndirect. Rebind the
+                // Bound RT lighting and capped records before ExecuteIndirect. Rebind the
                 // original compute root and pipeline after the clamp pass.
                 let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
                 ran_compute = true;
                 crate::indirect::bound_guarded(list, (&args.buffer, offset), stride, max, count_arg)
                     .map(|(b, o)| {
-                        static LOGGED: std::sync::Once = std::sync::Once::new();
-                        LOGGED.call_once(|| tracing::info!("RT lighting dispatch guard recorded (VICTORY_GUARD_RT_DISPATCH=1)"));
+                        if p.indirect.guarded {
+                            static LOGGED: std::sync::Once = std::sync::Once::new();
+                            LOGGED.call_once(|| tracing::info!("RT lighting dispatch guard recorded (VICTORY_GUARD_RT_DISPATCH=1)"));
+                        }
                         (Some(b), o, kind, stride)
                     })
             } else {
@@ -15850,9 +15897,43 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     }
 }
 
+/// D3D12 `DispatchMesh` maximum thread groups per dimension (`D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION`).
+const MAX_MESH_GROUPS: u32 = 65_535;
+
+/// Sanitizes 3D `DispatchMesh` group counts per D3D12 spec: returns `None`
+/// when any dimension is zero (no-op dispatch) and clamps each dimension to
+/// `MAX_MESH_GROUPS` (`65_535`), reporting whether clamping occurred.
+#[inline]
+fn sanitize_mesh_groups(x: u32, y: u32, z: u32) -> Option<([u32; 3], bool)> {
+    if x == 0 || y == 0 || z == 0 {
+        return None;
+    }
+    let clamped = x > MAX_MESH_GROUPS || y > MAX_MESH_GROUPS || z > MAX_MESH_GROUPS;
+    Some(([x.min(MAX_MESH_GROUPS), y.min(MAX_MESH_GROUPS), z.min(MAX_MESH_GROUPS)], clamped))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sanitize_mesh_groups_elides_zeros_and_clamps_each_axis() {
+        assert_eq!(sanitize_mesh_groups(16, 4, 2), Some(([16, 4, 2], false)));
+        assert_eq!(sanitize_mesh_groups(1, 1, 1), Some(([1, 1, 1], false)));
+        assert_eq!(sanitize_mesh_groups(0, 1, 1), None);
+        assert_eq!(sanitize_mesh_groups(1, 0, 1), None);
+        assert_eq!(sanitize_mesh_groups(1, 1, 0), None);
+        assert_eq!(sanitize_mesh_groups(0, 0, 0), None);
+        assert_eq!(sanitize_mesh_groups(70_000, 0, 1), None);
+        assert_eq!(sanitize_mesh_groups(70_000, 2, 1), Some(([MAX_MESH_GROUPS, 2, 1], true)));
+        assert_eq!(sanitize_mesh_groups(2, 70_000, 1), Some(([2, MAX_MESH_GROUPS, 1], true)));
+        assert_eq!(sanitize_mesh_groups(2, 3, 99_999), Some(([2, 3, MAX_MESH_GROUPS], true)));
+        assert_eq!(
+            sanitize_mesh_groups(u32::MAX, u32::MAX, u32::MAX),
+            Some(([MAX_MESH_GROUPS, MAX_MESH_GROUPS, MAX_MESH_GROUPS], true))
+        );
+        assert_eq!(sanitize_mesh_groups(65_535, 65_535, 65_535), Some(([65_535, 65_535, 65_535], false)));
+    }
 
     #[test]
     fn sent_static_masks_are_consumed_once_and_isolated_by_bind_point() {

@@ -1348,8 +1348,10 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             if render == 0 || out.is_null() {
                 return FFX_PARAMETER;
             }
-            // As FSR: 8 times the ratio of pixel areas.
-            let count = (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32;
+            // NVIDIA DLSS Programming Guide §3.7.1 / DLSS-RR Guide §3.6:
+            // ceil(8 * (display / render)^2) with 16-phase SR / 32-phase RR floor.
+            let floor_32 = jitter_32_override().unwrap_or_else(crate::rr::ready);
+            let count = jitter_phase_count_with(render, display, floor_32);
             // SAFETY: the title's out pointer.
             unsafe { out.write(count) };
             FFX_OK
@@ -1845,6 +1847,44 @@ fn view_to_clip(planes: [f32; 2], fov: f32, aspect: f32, depth_inverted: bool) -
     Some([[sx, 0.0, 0.0, 0.0], [0.0, sy, 0.0, 0.0], [0.0, 0.0, a, -1.0], [0.0, 0.0, b, 0.0]])
 }
 
+const SR_MIN_PHASES: i32 = 16;
+const RR_MIN_PHASES: i32 = 32;
+
+/// Halton jitter phase count for a render-to-display width ratio:
+/// `ceil(8 * (display / render)^2)` with a floor of 16 under DLSS SR and 32
+/// while Ray Reconstruction is active; `VICTORY_DLSS_JITTER_32=0|1` overrides.
+fn jitter_phase_count_with(render: u32, display: u32, floor_32: bool) -> i32 {
+    let floor = if floor_32 { RR_MIN_PHASES } else { SR_MIN_PHASES };
+    if render == 0 || display == 0 {
+        return floor;
+    }
+    let ratio = f64::from(display) / f64::from(render);
+    let phases = (8.0 * ratio * ratio).ceil().clamp(1.0, f64::from(i32::MAX)) as i32;
+    phases.max(floor)
+}
+
+fn parse_jitter_32(value: Option<&str>) -> Option<bool> {
+    match value?.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" => Some(true),
+        "0" | "off" | "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn jitter_32_override() -> Option<bool> {
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    *ASKED.get_or_init(|| parse_jitter_32(std::env::var("VICTORY_DLSS_JITTER_32").ok().as_deref()))
+}
+
+fn mv_scale(scale: [f32; 2]) -> [f32; 2] {
+    scale.map(|v| if !v.is_finite() || v == 0.0 { 1.0 } else { v })
+}
+
+/// Non-finite jitter offsets (NaN or infinity) would poison temporal history.
+fn sanitize_jitter(jitter: [f32; 2]) -> [f32; 2] {
+    jitter.map(|v| if v.is_finite() { v } else { 0.0 })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn set_eval_common(
     map: &Map,
@@ -1865,10 +1905,12 @@ fn set_eval_common(
     map.set_resource(c"Depth", depth);
     map.set_resource(c"MotionVectors", vectors);
     map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
-    map.set_f32(c"Jitter.Offset.X", jitter[0]);
-    map.set_f32(c"Jitter.Offset.Y", jitter[1]);
-    map.set_f32(c"MV.Scale.X", if scale[0] == 0.0 { 1.0 } else { scale[0] });
-    map.set_f32(c"MV.Scale.Y", if scale[1] == 0.0 { 1.0 } else { scale[1] });
+    let [jx, jy] = sanitize_jitter(jitter);
+    map.set_f32(c"Jitter.Offset.X", jx);
+    map.set_f32(c"Jitter.Offset.Y", jy);
+    let [sx, sy] = mv_scale(scale);
+    map.set_f32(c"MV.Scale.X", sx);
+    map.set_f32(c"MV.Scale.Y", sy);
     map.set_i32(c"Reset", i32::from(reset));
     map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
     map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
@@ -2088,10 +2130,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
     let title_mask = resource(MASK_OFFSET);
     let raw_jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
-    let jitter = signed_jitter(
+    let jitter = sanitize_jitter(signed_jitter(
         raw_jitter,
         dlss_negates(ctx.fsr.is_some(), ctx.xess.is_some(), NGX.get().map(|ngx| ngx.negate_jitter)),
-    );
+    ));
     let scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
     let render: [u32; 2] = [read(desc, 0x178), read(desc, 0x17C)];
     let upscale: [u32; 2] = [read(desc, 0x180), read(desc, 0x184)];
@@ -2605,8 +2647,54 @@ mod tests {
     use super::{
         Console, DLSS, Duration, FSR, Instant, Mutex, OWN, QUALITY, SrBackoff, SrIdle, XESS,
         feature_request, scaled_size, native_allowed, perf_quality,
-        resolved_scale, sanitize_pre_exposure,
+        resolved_scale, sanitize_jitter, sanitize_pre_exposure, mv_scale,
     };
+
+    #[test]
+    fn motion_scale_preserves_signed_units_and_defaults_zero_to_pixels() {
+        assert_eq!(mv_scale([0., -960.]), [1., -960.]);
+        assert_eq!(mv_scale([-1920., 0.]), [-1920., 1.]);
+        assert_eq!(mv_scale([f32::NAN, -960.]), [1., -960.]);
+        assert_eq!(mv_scale([-1920., f32::INFINITY]), [-1920., 1.]);
+        assert_eq!(mv_scale([f32::NEG_INFINITY, f32::NAN]), [1., 1.]);
+    }
+
+    #[test]
+    fn sanitize_jitter_replaces_non_finite_components_with_zero() {
+        assert_eq!(sanitize_jitter([0.25, -0.5]), [0.25, -0.5]);
+        assert_eq!(sanitize_jitter([f32::NAN, -0.5]), [0.0, -0.5]);
+        assert_eq!(sanitize_jitter([0.25, f32::INFINITY]), [0.25, 0.0]);
+        assert_eq!(sanitize_jitter([f32::NEG_INFINITY, f32::NAN]), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn dlss_jitter_phases_round_up_with_16_sr_and_32_rr_floors() {
+        for (render, display, sr, rr) in [
+            (2560, 2560, 16, 32),
+            (1972, 2560, 16, 32),
+            (1707, 2560, 18, 32),
+            (1712, 2560, 18, 32),
+            (1484, 2560, 24, 32),
+            (1280, 2560, 32, 32),
+            (848, 2560, 73, 73),
+            (8192, 1080, 16, 32),
+            (0, 2560, 16, 32),
+            (2560, 0, 16, 32),
+            (1, u32::MAX, i32::MAX, i32::MAX),
+        ] {
+            assert_eq!(super::jitter_phase_count_with(render, display, false), sr, "{render}->{display} sr");
+            assert_eq!(super::jitter_phase_count_with(render, display, true), rr, "{render}->{display} rr");
+        }
+        assert_eq!(super::parse_jitter_32(None), None);
+        assert_eq!(super::parse_jitter_32(Some("")), None);
+        assert_eq!(super::parse_jitter_32(Some("auto")), None);
+        for word in ["1", " on ", "TRUE"] {
+            assert_eq!(super::parse_jitter_32(Some(word)), Some(true), "{word:?}");
+        }
+        for word in ["0", " off ", "FaLsE"] {
+            assert_eq!(super::parse_jitter_32(Some(word)), Some(false), "{word:?}");
+        }
+    }
 
     #[test]
     fn unavailable_reports_only_the_selected_runtime_error() {

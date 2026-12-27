@@ -746,7 +746,11 @@ const SPLIT_BYTES: u64 = SPLIT as u64 * PART_BYTES;
 pub(crate) struct PipelineFlags {
     pub(crate) bound: Option<Bound>,
     pub(crate) guarded: bool,
+    /// [`CAPPED`]: always bounded regardless of `VICTORY_GUARD_RT_DISPATCH`.
+    pub(crate) capped: bool,
     pub(crate) water_resolve: bool,
+    pub(crate) hair_resolve: bool,
+    pub(crate) hair_views: &'static [(usize, u64)],
     window_mask: bool,
     pub(crate) writes_buffers: bool,
     pub(crate) rr_view: bool,
@@ -764,7 +768,10 @@ impl PipelineFlags {
         Self {
             bound: first.and_then(|_| bounded(hash)),
             guarded: guarded(hash),
+            capped: hash == CAPPED,
             water_resolve: hash.eq_ignore_ascii_case("9a33a94e28209a2f"),
+            hair_resolve: crate::hairtables::resolves(hash),
+            hair_views: crate::hairtables::views(hash),
             // PS_DistantWindowEmissivesDeferred reads arguments and instances
             // produced by the distant window culling dispatch.
             window_mask: stages
@@ -1024,6 +1031,21 @@ const GUARDED: &[&str] = &[
     "f22a76fcb967ee59", // ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar
     "f76abe011ea678b3", // ScreenProbes_TraceRays_BVH_Mixed_ShaderBinning
 ];
+
+/// Always held to the clamp's limits, direct and indirect:
+/// `ptfx_CS_PreRenderViewportSprite` (prevents explosion GPU hangs/TDRs).
+const CAPPED: &str = "186de5778eb555c8";
+
+/// Maximum total groups in one capped dispatch (`GROUPS` in [`SOURCE`]).
+const MOST_GROUPS: u64 = 1 << 20;
+
+/// Caps a direct dispatch to [`PART`] per axis and elides runaway totals
+/// exceeding [`MOST_GROUPS`].
+pub(crate) fn cap_direct(groups: [u32; 3]) -> [u32; 3] {
+    let groups = groups.map(|n| n.min(PART));
+    let all: u64 = groups.into_iter().map(u64::from).product();
+    if all > MOST_GROUPS { [0; 3] } else { groups }
+}
 
 pub(crate) fn guard_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1315,6 +1337,27 @@ mod guarded_tests {
         // The guard matters only where `bounded` would run the record as made.
         for h in GUARDED {
             assert!(bounded(h).is_some(), "{h} is already executed in parts");
+        }
+    }
+
+    #[test]
+    fn the_capped_program_is_in_no_other_list() {
+        // In parts it would pass the cap; among the guarded it would wait for the variable.
+        assert_eq!(bounded(CAPPED), Some(Bound::Unread));
+        assert!(!guarded(CAPPED));
+    }
+
+    #[test]
+    fn a_direct_dispatch_is_capped_as_the_clamp_caps_a_record() {
+        assert!(clamp_source(SPLIT).contains("static const uint GROUPS = 1u << 20;"));
+        assert_eq!(MOST_GROUPS, 1 << 20);
+        for kept in [[0; 3], [1; 3], [PART, 1, 1], [1024, 1024, 1], [0, PART, PART]] {
+            assert_eq!(cap_direct(kept), kept);
+        }
+        assert_eq!(cap_direct([PART + 1, 1, 1]), [PART, 1, 1]);
+        assert_eq!(cap_direct([u32::MAX, 0, 1]), [PART, 0, 1]);
+        for runaway in [[1024, 1024, 2], [1025, 1024, 1], [PART, 17, 1], [u32::MAX; 3]] {
+            assert_eq!(cap_direct(runaway), [0; 3], "{runaway:?}");
         }
     }
 }

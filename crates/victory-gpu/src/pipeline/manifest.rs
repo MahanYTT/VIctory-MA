@@ -173,6 +173,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORY_HDR_REFRESH",
     "VICTORY_OVERLAY_THEME",
     "VICTORY_DLSS_PRESET",
+    "VICTORY_DLSS_JITTER_32",
+    "VICTORY_HIT_RECORD_ENDS",
     "VICTORY_XESS_FG",
     // Frame pacing and memory reporting do not change pipeline descriptions.
     "VICTORY_FRAME_RATE",

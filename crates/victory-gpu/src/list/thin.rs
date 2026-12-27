@@ -340,6 +340,9 @@ impl Front {
             if op == UPLOAD {
                 // SAFETY: allocate_upload records each owned box exactly once.
                 unsafe { drop(Box::from_raw(args[0] as *mut Upload)) };
+            } else if op == COPY_TEXTURE_SNAPSHOT {
+                // SAFETY: encode_copy_texture_snapshot records each owned box exactly once.
+                unsafe { drop(Box::from_raw(args[0] as *mut HairCopySnapshot)) };
             }
         }
         self.words.clear();
@@ -2897,6 +2900,10 @@ const TABLE: u64 = after(17);
 const ROOT_VIEW: u64 = after(18);
 // after(19) .. after(21): UAV clears and discards, recorded where the list has them (not in this line:
 // its list table leaves those methods unimplemented, so they are not written down).
+const COPY_TEXTURE_SNAPSHOT: u64 = after(22);
+
+/// Recording-thread bytes owned by one [`COPY_TEXTURE_SNAPSHOT`] command.
+struct HairCopySnapshot(Box<[u8]>);
 
 /// Only translation that can be discarded with a fresh, unshared back.
 /// RESET's initial pipeline is just stored. SET_PIPELINE logs first use,
@@ -3252,6 +3259,44 @@ extern "system" fn clear_dsv(
         &[bytes_of(view.as_ptr(), RECORD), bytes_of(rects, count as usize)],
     );
 }
+fn encode_copy_texture_snapshot(
+    f: &mut Front,
+    bytes: Box<[u8]>,
+    dst: *const CopyLocation,
+    x: u32,
+    y: u32,
+    z: u32,
+    src: *const CopyLocation,
+    source_box: *const [u32; 6],
+) {
+    let boxed = !source_box.is_null();
+    let ptr = Box::into_raw(Box::new(HairCopySnapshot(bytes))) as u64;
+    f.put_with(
+        COPY_TEXTURE_SNAPSHOT,
+        &[ptr, u64::from(x) | u64::from(y) << 32, u64::from(z) | u64::from(boxed) << 32],
+        &[bytes_of(dst, 1), bytes_of(src, 1), bytes_of(source_box, usize::from(boxed))],
+    );
+}
+
+#[allow(clippy::type_complexity)]
+fn decode_copy_texture_snapshot(
+    w: &[u64],
+) -> (Box<HairCopySnapshot>, *const CopyLocation, u32, u32, u32, *const CopyLocation, *const [u32; 6]) {
+    // SAFETY: encode_copy_texture_snapshot records each owned snapshot once.
+    let snapshot = unsafe { Box::from_raw(w[0] as *mut HairCopySnapshot) };
+    let step = size_of::<CopyLocation>().div_ceil(8);
+    let boxed = (w[2] >> 32) as usize;
+    (
+        snapshot,
+        at_or(w, 3),
+        w[1] as u32,
+        (w[1] >> 32) as u32,
+        w[2] as u32,
+        at_or(w, 3 + step),
+        at(w, 3 + 2 * step, boxed),
+    )
+}
+
 extern "system" fn copy_texture_region(
     this: This,
     dst: *const CopyLocation,
@@ -3265,17 +3310,29 @@ extern "system" fn copy_texture_region(
         return;
     }
     let f = front(this);
+    if f.closed || f.recording.is_none() {
+        return;
+    }
     // SAFETY: checked non-null; the title passes copy locations.
-    unsafe {
+    let snapshot = unsafe {
         f.retain((*dst).resource);
         f.retain((*src).resource);
-    }
+        super::snapshot_hair_footprint(&*dst, &*src)
+    };
     let boxed = !source_box.is_null();
-    f.put_with(
-        COPY_TEXTURE,
-        &[u64::from(x) | u64::from(y) << 32, u64::from(z) | u64::from(boxed) << 32],
-        &[bytes_of(dst, 1), bytes_of(src, 1), bytes_of(source_box, usize::from(boxed))],
-    );
+    match snapshot {
+        super::HairSnapshot::Captured(bytes) => {
+            encode_copy_texture_snapshot(f, bytes, dst, x, y, z, src, source_box);
+        }
+        super::HairSnapshot::NotApplicable => {
+            f.put_with(
+                COPY_TEXTURE,
+                &[u64::from(x) | u64::from(y) << 32, u64::from(z) | u64::from(boxed) << 32],
+                &[bytes_of(dst, 1), bytes_of(src, 1), bytes_of(source_box, usize::from(boxed))],
+            );
+        }
+        super::HairSnapshot::Unavailable => {}
+    }
 }
 #[allow(clippy::too_many_arguments)] // the method's own arguments
 extern "system" fn copy_texture_region_x(
@@ -3358,6 +3415,10 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
             continue;
         }
         if skip && op != CLOSE && op != RESET {
+            if op == COPY_TEXTURE_SNAPSHOT {
+                // SAFETY: encode_copy_texture_snapshot records each owned snapshot once.
+                unsafe { drop(Box::from_raw(w[0] as *mut HairCopySnapshot)) };
+            }
             continue;
         }
         let n = w.first().map_or(0, |&n| n as usize);
@@ -3465,13 +3526,7 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                 let _zone = victory_tracy::zone_fine!("list: mesh dispatch");
                 counts.draws += 1;
                 let (x, y, z) = (word(w, 0) as u32, word(w, 1) as u32, word(w, 2) as u32);
-                if y * z != 1 {
-                    static ONCE: std::sync::Once = std::sync::Once::new();
-                    ONCE.call_once(|| {
-                        tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)")
-                    });
-                }
-                super::with_back_state(back_mut(), |host, s| s.dispatch_mesh(host, x));
+                super::with_back_state(back_mut(), |host, s| s.dispatch_mesh(host, x, y, z));
             }
             op if op == Plain::DISPATCH_MESH_X as u64 => {
                 let _zone = victory_tracy::zone_fine!("list: mesh dispatch");
@@ -3481,7 +3536,7 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                     static ONCE: std::sync::Once = std::sync::Once::new();
                     ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
                 } else {
-                    super::with_back_state(back_mut(), |host, s| s.dispatch_mesh(host, x));
+                    super::with_back_state(back_mut(), |host, s| s.dispatch_mesh(host, x, 1, 1));
                 }
             }
             op if op == Plain::EXECUTE_INDIRECT as u64 => {
@@ -3611,6 +3666,10 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                     at_or(w, 2 + step),
                     at(w, 2 + 2 * step, boxed),
                 );
+            }
+            COPY_TEXTURE_SNAPSHOT => {
+                let (snapshot, dst, x, y, z, src, source_box) = decode_copy_texture_snapshot(w);
+                super::copy_texture_region_snapshot(list, dst, x, y, z, src, source_box, Some(&snapshot.0));
             }
             _ => {
                 let _ = run_plain(op, list, w);
@@ -4780,7 +4839,7 @@ mod elision_tests {
             Plain::RESOLVE_QUERIES as u64, Plain::EXECUTE_INDIRECT as u64, Plain::WRITE32 as u64,
             Plain::WRITE64 as u64, Plain::WAIT_VALUE as u64, Plain::WAIT_VALUE64 as u64,
             Plain::SYNC_CACHE as u64, Plain::SYNC_WAIT as u64, UPLOAD, BARRIER, BARRIER_GROUPS,
-            TARGETS, CLEAR_RTV, CLEAR_DSV, COPY_TEXTURE, TABLE, after(19), after(20), after(21), 0xffff,
+            TARGETS, CLEAR_RTV, CLEAR_DSV, COPY_TEXTURE, COPY_TEXTURE_SNAPSHOT, TABLE, after(19), after(20), after(21), 0xffff,
         ];
         if cfg!(feature = "diagnostics") {
             work.extend([
@@ -4799,12 +4858,14 @@ mod elision_tests {
                 f.begin(0, std::ptr::null());
                 let rec = f.recording.clone().unwrap();
                 // Reserve the translator to inspect both writers' handoffs.
-                // Only UPLOAD owns data, so give it a real box and drain it.
+                // UPLOAD and COPY_TEXTURE_SNAPSHOT own data, so give each a real box and drain it.
                 held(&rec.inner).scheduled = true;
                 let arg = if op == UPLOAD {
                     Box::into_raw(Box::new(Upload {
                         block: vec![0; 16], place: 0, size: 16, _lifetime: None,
                     })) as u64
+                } else if op == COPY_TEXTURE_SNAPSHOT {
+                    Box::into_raw(Box::new(HairCopySnapshot(vec![0; 16].into_boxed_slice()))) as u64
                 } else {
                     0
                 };
@@ -4819,10 +4880,56 @@ mod elision_tests {
                 assert!(!rec.done());
                 assert_eq!(rec.handed.load(Acquire), 1);
                 assert_eq!(held(&rec.inner).chunks[0].last(), Some(&CLOSE));
-                if op == UPLOAD {
+                if op == UPLOAD || op == COPY_TEXTURE_SNAPSHOT {
+                    if op == COPY_TEXTURE_SNAPSHOT {
+                        rec.abandoned.store(true, Release);
+                    }
                     assert!(rec.run(true).is_none() && rec.done());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn hair_table_copy_snapshots_bytes_at_thin_recording_before_source_overwrite() {
+        for source_box in [None, Some([1u32, 2, 3, 4, 5, 6])] {
+            let mut source = vec![0x42u8; 256];
+            let mut captured = vec![0u8; source.len()];
+            crate::host::fill_at_recording(captured.as_mut_ptr(), source.as_ptr(), source.len());
+
+            // SAFETY: test copy-location payloads for verifying thin-stream encoding and decoding.
+            let mut dst: CopyLocation = unsafe { std::mem::zeroed() };
+            let mut src: CopyLocation = unsafe { std::mem::zeroed() };
+            dst.resource = 0x1110 as This;
+            src.resource = 0x2220 as This;
+
+            let mut f = Front::default();
+            f.begin(0, std::ptr::null());
+            let rec = f.recording.clone().unwrap();
+            held(&rec.inner).scheduled = true;
+            let box_ptr = source_box.as_ref().map_or(std::ptr::null(), |b| b as *const [u32; 6]);
+            encode_copy_texture_snapshot(&mut f, captured.into_boxed_slice(), &dst, 11, 22, 33, &src, box_ptr);
+            source.fill(0x99);
+            f.close();
+
+            let chunk = held(&rec.inner).chunks[0].clone();
+            let args = commands(&chunk)
+                .find_map(|(op, args)| (op == COPY_TEXTURE_SNAPSHOT).then_some(args))
+                .expect("queued snapshot op");
+            let (snapshot, got_dst, gx, gy, gz, got_src, got_box) = decode_copy_texture_snapshot(args);
+            assert_eq!((gx, gy, gz), (11, 22, 33));
+            // SAFETY: decoded pointers point inside `args` slice live for this test.
+            unsafe {
+                assert_eq!((*got_dst).resource, 0x1110 as This);
+                assert_eq!((*got_src).resource, 0x2220 as This);
+                assert_eq!(got_box.is_null(), source_box.is_none());
+                if let Some(expected) = source_box {
+                    assert_eq!(*got_box, expected);
+                }
+            }
+            assert!(snapshot.0.iter().all(|&b| b == 0x42));
+            // Drain chunk without double-freeing since we already decoded it above.
+            held(&rec.inner).chunks.clear();
         }
     }
 

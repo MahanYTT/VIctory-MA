@@ -544,7 +544,49 @@ pub(crate) fn switching(by_rr: bool) -> bool {
     last != 0 && last != want
 }
 
+const RR_STOCK_AFTER_FALLBACKS: u32 = 4;
+const RR_RAW_AFTER_RECONSTRUCTIONS: u32 = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DenoiseRuns {
+    denoising: bool,
+    fallbacks: u32,
+    reconstructions: u32,
+}
+
+impl DenoiseRuns {
+    const fn new() -> Self {
+        Self { denoising: true, fallbacks: 0, reconstructions: 0 }
+    }
+
+    fn evaluated(&mut self, reconstructed: bool) -> bool {
+        if reconstructed {
+            self.fallbacks = 0;
+            self.reconstructions = self.reconstructions.saturating_add(1);
+            if !self.denoising && self.reconstructions >= RR_RAW_AFTER_RECONSTRUCTIONS {
+                self.denoising = true;
+            }
+        } else {
+            self.reconstructions = 0;
+            self.fallbacks = self.fallbacks.saturating_add(1);
+            if self.denoising && self.fallbacks > RR_STOCK_AFTER_FALLBACKS {
+                self.denoising = false;
+            }
+        }
+        self.denoising
+    }
+}
+
+static DENOISE_RUNS: Mutex<DenoiseRuns> = Mutex::new(DenoiseRuns::new());
+
+/// Whether Ray Reconstruction is sustained (not in a >4-frame SR fallback run).
+#[allow(dead_code)]
+pub(crate) fn denoising_sustained() -> bool {
+    DENOISE_RUNS.lock().unwrap_or_else(|e| e.into_inner()).denoising
+}
+
 pub(crate) fn took(by_rr: bool) {
+    DENOISE_RUNS.lock().unwrap_or_else(|e| e.into_inner()).evaluated(by_rr);
     let want = if by_rr { 2 } else { 1 };
     let before = LAST_TAKEN.swap(want, Relaxed);
     if before != 0 && before != want {
@@ -1021,5 +1063,22 @@ mod tests {
         assert!(crate::enabled_by_default("VICTORY_RR_FIREFLY_DAMPER_UNSET_TEST_KEY"));
         assert_eq!(glass_guides_enabled(), crate::enabled_by_default("VICTORY_RR_GLASS_GUIDES"));
         assert_eq!(firefly_damper_enabled(), crate::enabled_by_default("VICTORY_RR_FIREFLY_DAMPER"));
+    }
+
+    #[test]
+    fn denoising_hands_back_only_after_a_sustained_sr_run() {
+        let mut runs = DenoiseRuns::new();
+        for _ in 0..RR_STOCK_AFTER_FALLBACKS {
+            assert!(runs.evaluated(false));
+        }
+        assert!(!runs.evaluated(false));
+        for _ in 1..RR_RAW_AFTER_RECONSTRUCTIONS {
+            assert!(!runs.evaluated(true));
+        }
+        assert!(!runs.evaluated(false));
+        for _ in 1..RR_RAW_AFTER_RECONSTRUCTIONS {
+            assert!(!runs.evaluated(true));
+        }
+        assert!(runs.evaluated(true));
     }
 }

@@ -731,7 +731,8 @@ pub(crate) struct TablePlan {
     pub(crate) halves: Vec<u32>,
     pub(crate) half_dwords: Vec<u32>,
     /// The entries whose dword the shader takes as a view's slot alone
-    /// (`slot_views`), as bits (entry k is bit k % 64 of word k / 64);
+    /// (`slot_views`), and those whose reads need the view's end
+    /// ([`ended_entries`]), as bits (entry k is bit k % 64 of word k / 64);
     /// `every_slot`: every entry of the table. At the others a buffer
     /// view's bytes may be named by their place.
     pub(crate) slot_bits: Vec<u64>,
@@ -743,8 +744,45 @@ pub(crate) struct TablePlan {
     pub(crate) constant_reads: Vec<(u32, u32, u32)>,
 }
 
+/// Whether hit-lookup 64-byte records get views with an end: on unless
+/// `VICTORY_HIT_RECORD_ENDS=0` (or `off`/`false`/`no`).
+fn parse_hit_record_ends(raw: Option<&str>) -> bool {
+    !raw.map(str::trim)
+        .is_some_and(|v| ["0", "off", "false", "no"].iter().any(|off| v.eq_ignore_ascii_case(off)))
+}
+
+fn hit_record_ends() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_hit_record_ends(std::env::var("VICTORY_HIT_RECORD_ENDS").ok().as_deref()))
+}
+
+/// The table entries (root parameter, entry) whose reads may pass the end of the title's view
+/// and rely on the zeros the console gives there. A buffer view named by its bytes' place has no
+/// end (`victory_shader::emit::BYTES_IN_HEAP`): such a read would return whatever memory follows.
+///
+/// They are the 64-byte records of the programs that look up what a ray hit: an object drawn in
+/// a batch reads its paint there by its number in the batch, and where the batch has no paint of
+/// its own the title binds one record, so that every object but the first reads past it. The
+/// programs are known by the two lists of the scene's records that only they read, of 68 and of
+/// 116 bytes each.
+fn ended_entries(table_used: &[victory_shader::UsedResource]) -> Vec<(u8, u32)> {
+    let records = |stride| {
+        table_used
+            .iter()
+            .filter(move |u| u.kind == victory_shader::ResourceType::Srv && u.stride == stride)
+    };
+    if records(68).next().is_none() || records(116).next().is_none() {
+        return Vec::new();
+    }
+    records(64).map(|u| (u.slot, u.table_offset_dwords / 8)).collect()
+}
+
 impl Plan {
     pub(super) fn of(t: &Translated) -> Plan {
+        Self::of_with(t, hit_record_ends())
+    }
+
+    fn of_with(t: &Translated, end_hit_records: bool) -> Plan {
         use victory_shader::RootType;
         use victory_shader::emit::{SLOT_MEMORY, SLOT_TABLES, USER_VIEW_BIAS, sites};
         let host = &t.host;
@@ -761,6 +799,7 @@ impl Plan {
                 .map(|u| (u.slot, u.dword));
         }
         let table_used: Vec<_> = t.used.iter().filter(|u| u.root == RootType::Table).copied().collect();
+        let ended = if end_hit_records { ended_entries(&table_used) } else { Vec::new() };
         let mut slots: Vec<u8> = host
             .user_data
             .iter()
@@ -811,7 +850,13 @@ impl Plan {
                     half_dwords,
                     slot_bits: {
                         let mut bits = Vec::new();
-                        for v in host.slot_views.iter().filter(|v| v.0 == slot && v.1 != victory_shader::emit::EVERY_ENTRY) {
+                        for v in host
+                            .slot_views
+                            .iter()
+                            .filter(|v| v.1 != victory_shader::emit::EVERY_ENTRY)
+                            .chain(&ended)
+                            .filter(|v| v.0 == slot)
+                        {
                             let at = v.1 as usize / 64;
                             if bits.len() <= at {
                                 bits.resize(at + 1, 0u64);
@@ -948,14 +993,15 @@ impl BindTrace {
 
 /// Serializes the first `SetPipelineState` of each host PSO across threads.
 ///
-/// With deferred lists several translation threads can bind the same new PSO
-/// at the same moment. On NVIDIA drivers two concurrent first binds of one PSO
-/// can race on internal driver state (`nvwgf2umx.dll` null deref at `+0x444` or
-/// `0xC0000409` fast-fail). One thread claims the per-PSO `AtomicU8` state
-/// (`UNSEEN -> BINDING`) and executes `SetPipelineState` lock-free while only
-/// same-PSO contenders park on a cache-line-aligned `Condvar` bucket. Unrelated
-/// cold PSOs never block each other even when hashed to the same wait bucket.
-/// `VICTORY_PSO_FIRST_BIND_LOCK=0` disables it.
+/// With deferred lists several translation threads can bind new PSOs at the
+/// same moment. On NVIDIA drivers two concurrent first binds of PSOs sharing
+/// shaders can race on internal driver objects (`nvwgf2umx.dll` null deref at
+/// `+0x444` or `0xC0000409` fast-fail).
+///
+/// After the first bind returns, every subsequent bind skips all locking via a
+/// single `Acquire` load. On NVIDIA, `VICTORY_PSO_FIRST_BIND_LOCK` defaults to
+/// per-shader stripe serialization (`shader`), `pso` locks each PSO alone,
+/// `all` serializes all first binds, and `0`/`off`/`false`/`no` disables it.
 #[derive(Default)]
 pub(crate) struct FirstBind(std::sync::atomic::AtomicU8);
 
@@ -964,7 +1010,7 @@ const FIRST_BIND_BINDING: u8 = 1;
 const FIRST_BIND_WAITED: u8 = 2;
 const FIRST_BIND_DONE: u8 = 3;
 
-const FIRST_BIND_STRIPES: usize = 64;
+const FIRST_BIND_STRIPES: usize = 256;
 
 #[repr(align(64))]
 struct FirstBindWaitBucket {
@@ -982,35 +1028,108 @@ static FIRST_BIND_WAITS: [FirstBindWaitBucket; FIRST_BIND_STRIPES] = [
     FIRST_BIND_STRIPES
 ];
 
-fn first_bind_lock_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_first_bind_lock(std::env::var("VICTORY_PSO_FIRST_BIND_LOCK").ok().as_deref()))
+static FIRST_BIND_LOCKS: [Mutex<()>; FIRST_BIND_STRIPES] = [const { Mutex::new(()) }; FIRST_BIND_STRIPES];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FirstBindLock {
+    Off,
+    PerPso,
+    Shaders,
+    OneTurn,
 }
 
-fn parse_first_bind_lock(raw: Option<&str>) -> bool {
-    !raw.map(str::trim).is_some_and(|v| {
-        ["0", "off", "false", "no"].iter().any(|off| v.eq_ignore_ascii_case(off))
+impl FirstBindLock {
+    /// Stripes to acquire in a fixed global order so concurrent shader sets
+    /// cannot deadlock. `shaders` is the pipeline's name (`[vertex <hash>, ...]`).
+    fn stripes(self, key: usize, shaders: &str) -> smallvec::SmallVec<[usize; 4]> {
+        match self {
+            Self::Off => smallvec::SmallVec::new(),
+            Self::PerPso => smallvec::smallvec![first_bind_stripe(key)],
+            Self::OneTurn => smallvec::smallvec![0],
+            Self::Shaders => {
+                let mut stripes: smallvec::SmallVec<[usize; 4]> = shaders
+                    .split(|c: char| !c.is_ascii_hexdigit())
+                    .filter(|hash| hash.len() == 16)
+                    .filter_map(|hash| u64::from_str_radix(hash, 16).ok())
+                    .map(|hash| first_bind_stripe(hash as usize))
+                    .collect();
+                if stripes.is_empty() {
+                    stripes.push(first_bind_stripe(key));
+                }
+                stripes.sort_unstable();
+                stripes.dedup();
+                stripes
+            }
+        }
+    }
+}
+
+fn first_bind_lock() -> FirstBindLock {
+    static LOCK: OnceLock<FirstBindLock> = OnceLock::new();
+    *LOCK.get_or_init(|| {
+        parse_first_bind_lock(
+            std::env::var("VICTORY_PSO_FIRST_BIND_LOCK").ok().as_deref(),
+            crate::vendor::is_nvidia_host(),
+        )
     })
+}
+
+fn parse_first_bind_lock(raw: Option<&str>, nvidia: bool) -> FirstBindLock {
+    let raw = raw.map_or("", str::trim);
+    if ["0", "off", "false", "no"].iter().any(|off| raw.eq_ignore_ascii_case(off)) {
+        FirstBindLock::Off
+    } else if raw.eq_ignore_ascii_case("all") {
+        FirstBindLock::OneTurn
+    } else if nvidia && !raw.eq_ignore_ascii_case("pso") {
+        FirstBindLock::Shaders
+    } else {
+        FirstBindLock::PerPso
+    }
 }
 
 fn first_bind_stripe(key: usize) -> usize {
     let mixed = (key as u64 >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    (mixed >> 58) as usize & (FIRST_BIND_STRIPES - 1)
+    (mixed >> 56) as usize & (FIRST_BIND_STRIPES - 1)
 }
 
 impl FirstBind {
-    pub(crate) fn run<R>(&self, key: usize, bind: impl FnOnce() -> R) -> R {
-        if self.0.load(std::sync::atomic::Ordering::Acquire) == FIRST_BIND_DONE
-            || !first_bind_lock_enabled()
-        {
+    pub(crate) fn run<R>(&self, key: usize, shaders: &str, bind: impl FnOnce() -> R) -> R {
+        self.run_with(first_bind_lock, key, shaders, bind)
+    }
+
+    #[inline]
+    fn run_with<R>(
+        &self,
+        lock: impl FnOnce() -> FirstBindLock,
+        key: usize,
+        shaders: &str,
+        bind: impl FnOnce() -> R,
+    ) -> R {
+        if self.0.load(std::sync::atomic::Ordering::Acquire) == FIRST_BIND_DONE {
             return bind();
         }
-        self.run_slow(key, bind)
+        match lock() {
+            FirstBindLock::Off => bind(),
+            FirstBindLock::PerPso => self.run_per_pso(key, bind),
+            mode => self.run_striped(&mode.stripes(key, shaders), bind),
+        }
     }
 
     #[cold]
     #[inline(never)]
-    fn run_slow<R>(&self, key: usize, bind: impl FnOnce() -> R) -> R {
+    fn run_striped<R>(&self, stripes: &[usize], bind: impl FnOnce() -> R) -> R {
+        let _held: smallvec::SmallVec<[_; 4]> = stripes
+            .iter()
+            .map(|&s| FIRST_BIND_LOCKS[s].lock().unwrap_or_else(|e| e.into_inner()))
+            .collect();
+        let result = bind();
+        self.0.store(FIRST_BIND_DONE, std::sync::atomic::Ordering::Release);
+        result
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_per_pso<R>(&self, key: usize, bind: impl FnOnce() -> R) -> R {
         use std::sync::atomic::Ordering::{AcqRel, Acquire};
         struct ResetOnPanic<'a> {
             state: &'a std::sync::atomic::AtomicU8,
@@ -4053,5 +4172,49 @@ mod tests {
             vis: D3D12_SHADER_VISIBILITY_ALL.0,
         };
         assert_ne!(k1, k14);
+    }
+
+    #[test]
+    fn first_bind_lock_policy_and_shader_stripes() {
+        use FirstBindLock::*;
+        for raw in [None, Some(""), Some("1"), Some("on"), Some(" yes ")] {
+            assert_eq!(parse_first_bind_lock(raw, true), Shaders, "{raw:?}");
+            assert_eq!(parse_first_bind_lock(raw, false), PerPso, "{raw:?}");
+        }
+        assert_eq!(parse_first_bind_lock(Some(" PSO "), true), PerPso);
+        assert_eq!(parse_first_bind_lock(Some(" all "), false), OneTurn);
+        assert_eq!(parse_first_bind_lock(Some(" ALL "), true), OneTurn);
+        for raw in [Some("0"), Some(" off "), Some("FALSE"), Some("No")] {
+            assert_eq!(parse_first_bind_lock(raw, true), Off);
+            assert_eq!(parse_first_bind_lock(raw, false), Off);
+        }
+        let s1 = Shaders.stripes(0x1000, "[vertex 0123456789abcdef, pixel fedcba9876543210]");
+        let s2 = Shaders.stripes(0x2000, "[pixel fedcba9876543210, vertex 0123456789abcdef]");
+        assert_eq!(s1, s2, "stripe ordering must be canonical across stage orders");
+        assert!(!s1.is_empty());
+        assert_eq!(Shaders.stripes(0x1230, "unnamed").as_slice(), &[first_bind_stripe(0x1230)]);
+    }
+
+    #[test]
+    fn hit_record_ends_matches_64_byte_srvs_only_with_68_and_116_scene_lists() {
+        use victory_shader::{ResourceType, RootType, UsedResource};
+        let srv = |slot: u8, entry: u32, stride: u32| UsedResource {
+            root: RootType::Table,
+            slot,
+            table_offset_dwords: entry * 8,
+            lower_bound: entry,
+            dwords: 8,
+            user_data: 0,
+            kind: ResourceType::Srv,
+            stride,
+        };
+        let used = vec![srv(1, 2, 68), srv(1, 3, 116), srv(1, 5, 64), srv(2, 9, 64), srv(1, 6, 32)];
+        assert_eq!(ended_entries(&used), vec![(1, 5), (2, 9)]);
+        assert!(ended_entries(&[srv(1, 2, 68), srv(1, 5, 64)]).is_empty());
+        assert!(ended_entries(&[srv(1, 3, 116), srv(1, 5, 64)]).is_empty());
+        assert!(parse_hit_record_ends(None));
+        assert!(parse_hit_record_ends(Some("1")));
+        assert!(!parse_hit_record_ends(Some("0")));
+        assert!(!parse_hit_record_ends(Some("off")));
     }
 }

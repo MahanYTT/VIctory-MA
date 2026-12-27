@@ -33,12 +33,24 @@ impl Feedback {
         }
     }
 
+    pub(super) fn rumble(self, levels: [f32; 4]) -> Motors {
+        let [low, high, left, right] =
+            levels.map(|level| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16);
+        Motors {
+            triggers: (left, right),
+            ..self.motors(low, high)
+        }
+    }
+
     pub(super) fn motors(self, low: u16, high: u16) -> Motors {
         if !self.enabled() {
             return Motors::default();
         }
-        // Even generation leaves bit 32 available as a pending flag.
-        Motors((u64::from(self.0 | 1) << 32) | (u64::from(low) << 16) | u64::from(high))
+        Motors {
+            generation: Some(self),
+            body: (low, high),
+            triggers: (0, 0),
+        }
     }
 }
 
@@ -61,28 +73,36 @@ pub(crate) fn set_feedback_strength(strength: u32) {
     }
 }
 
-/// Latest motor request. Zero is an empty mailbox, distinct from an
-/// explicit stop. A stale request resolves to a stop at the output device.
+/// Latest motor request. Only an empty mailbox lacks a generation.
+/// An explicit stop still has one, even with all four levels at zero.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) struct Motors(pub(super) u64);
+pub(super) struct Motors {
+    generation: Option<Feedback>,
+    body: (u16, u16),
+    triggers: (u16, u16),
+}
 
 impl Motors {
     pub(super) fn speeds(self) -> (u16, u16) {
-        self.at(Feedback::current())
+        self.at(Feedback::current()).body
     }
 
-    fn at(self, now: Feedback) -> (u16, u16) {
-        if now.enabled() && (self.0 >> 32) as u32 == (now.0 | 1) {
-            ((self.0 >> 16) as u16, self.0 as u16)
+    pub(super) fn triggers(self) -> (u16, u16) {
+        self.at(Feedback::current()).triggers
+    }
+
+    fn at(self, now: Feedback) -> Self {
+        if now.enabled() && self.generation == Some(now) {
+            self
         } else {
-            (0, 0)
+            Self::default()
         }
     }
 
     pub(super) fn needs_send(self, previous: &mut Feedback, now: Feedback) -> bool {
         let changed = *previous != now;
         *previous = now;
-        changed || self.0 != 0
+        changed || self.generation.is_some()
     }
 }
 
@@ -96,7 +116,7 @@ mod tests {
         let request = initial.motors(0x9876, 0xabcd);
         for strength in 1..=10 {
             assert_eq!(
-                request.at(initial.with_strength(strength)),
+                request.at(initial.with_strength(strength)).body,
                 (0x9876, 0xabcd)
             );
         }
@@ -112,10 +132,24 @@ mod tests {
         let request = initial.motors(1, u16::MAX);
         let muted = initial.with_strength(0);
         let resumed = muted.with_strength(1);
-        assert_eq!(request.at(muted), (0, 0));
-        assert_eq!(request.at(resumed), (0, 0));
-        assert_eq!(muted.motors(1, 1).at(resumed), (0, 0));
-        assert_eq!(resumed.motors(1, 2).at(resumed), (1, 2));
+        assert_eq!(request.at(muted).body, (0, 0));
+        assert_eq!(request.at(resumed).body, (0, 0));
+        assert_eq!(muted.motors(1, 1).at(resumed).body, (0, 0));
+        assert_eq!(resumed.motors(1, 2).at(resumed).body, (1, 2));
+    }
+
+    #[test]
+    fn trigger_only_requests_survive_until_mute_and_never_replay() {
+        let initial = Feedback::default();
+        let mut previous = initial;
+        let request = initial.rumble([0.0, 0.0, 1.0, 0.5]);
+        assert_ne!(request, initial.rumble([0.0; 4]));
+        assert_eq!(request.at(initial).body, (0, 0));
+        assert!(request.needs_send(&mut previous, initial));
+        assert_eq!(request.at(initial).triggers, (u16::MAX, 32767));
+        let muted = initial.with_strength(0);
+        assert_eq!(request.at(muted).triggers, (0, 0));
+        assert_eq!(request.at(muted.with_strength(5)).triggers, (0, 0));
     }
 
     #[test]
@@ -124,7 +158,7 @@ mod tests {
         let muted = seen.with_strength(0);
         let empty = Motors::default();
         assert!(empty.needs_send(&mut seen, muted));
-        assert_eq!(empty.at(muted), (0, 0));
+        assert_eq!(empty.at(muted).body, (0, 0));
         assert!(!empty.needs_send(&mut seen, muted));
         let resumed = muted.with_strength(10);
         assert!(empty.needs_send(&mut seen, resumed));

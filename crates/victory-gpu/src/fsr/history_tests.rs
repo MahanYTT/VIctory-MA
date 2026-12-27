@@ -51,6 +51,19 @@ fn a_failed_title_reset_is_retried_on_the_next_success() {
 }
 
 #[test]
+fn a_reset_waits_for_a_dispatch_that_records_it() {
+    let ctx = Context::new(None);
+    assert!(!ctx.reset_for(false));
+    assert!(ctx.reset_for(true));
+    assert!(ctx.reset_for(false));
+    ctx.recorded();
+    assert!(!ctx.reset_for(false));
+    assert!(ctx.reset_for(true));
+    ctx.recorded();
+    assert!(!ctx.reset_for(false));
+}
+
+#[test]
 #[ignore = "requires a D3D12 device and signed FidelityFX binaries under VICTORY_FSR_PATH"]
 fn native_aa_recovers_from_a_missed_dispatch() {
     use crate::host::transition;

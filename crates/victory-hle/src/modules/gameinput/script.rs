@@ -257,6 +257,9 @@ impl Source for Scripted {
     fn keys(&mut self) -> Vec<super::KeyState> {
         self.host.keys()
     }
+    fn trigger_rumble(&self) -> bool {
+        self.host.trigger_rumble()
+    }
     fn rumbler(&self) -> super::Rumbler {
         self.host.rumbler()
     }

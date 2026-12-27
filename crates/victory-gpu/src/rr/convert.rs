@@ -155,14 +155,45 @@ uint2 hit_coord_nearest(uint2 pixel, uint2 hit_size) {
 
 void write_reactive(uint3 id) {
     if ((flags & 2u) != 0u) {
-        float bias;
+        float bias = 0.0;
         if ((flags & 4u) != 0u) {
             bias = saturate(reactive_in[id.xy]);
         } else {
             float3 c = color_in[id.xy].rgb;
             float3 safe = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
             float luma = dot(safe, float3(0.2126, 0.7152, 0.0722));
-            bias = saturate((luma - 4.0) / 12.0) * 0.85;
+            if (luma > 4.0) {
+                // Local 3x3 spatial-contrast guard: flat sunlit surfaces stay at 0.0
+                // so DLSS-RR keeps full temporal stability, while isolated specular
+                // fireflies stay protected.
+                float n_sum = 0.0;
+                uint n_cnt = 0u;
+                int2 ci = int2(id.xy);
+                int2 c_max = int2(int(width) - 1, int(height) - 1);
+                [unroll] for (int dy = -1; dy <= 1; ++dy) {
+                    [unroll] for (int dx = -1; dx <= 1; ++dx) {
+                        if (dx == 0 && dy == 0) {
+                            continue;
+                        }
+                        int2 nq = ci + int2(dx, dy);
+                        if (nq.x < 0 || nq.y < 0 || nq.x > c_max.x || nq.y > c_max.y) {
+                            continue;
+                        }
+                        float3 nc = color_in[uint2(nq)].rgb;
+                        float3 nsafe = all(isfinite(nc)) ? max(nc, 0.0) : float3(0.0, 0.0, 0.0);
+                        n_sum += dot(nsafe, float3(0.2126, 0.7152, 0.0722));
+                        n_cnt += 1u;
+                    }
+                }
+                if (n_cnt > 0u) {
+                    float neighbor_mean = n_sum / float(n_cnt);
+                    if (luma > max(neighbor_mean * 2.5, 2.0)) {
+                        float ratio = luma / max(neighbor_mean, 0.25);
+                        float contrast = saturate((ratio - 2.5) / 1.5);
+                        bias = saturate((luma - 4.0) / 12.0) * 0.85 * contrast;
+                    }
+                }
+            }
         }
         if ((flags & 8u) != 0u) {
             bias = max(bias, saturate(transparency_in[id.xy]));
@@ -1269,9 +1300,22 @@ mod tests {
         assert_eq!(title.trim(), "bias = saturate(reactive_in[id.xy]);");
         let fallback = block_after("} else {");
         assert!(fallback.contains("color_in[id.xy]"));
-        assert!(fallback.contains("bias = saturate((luma - 4.0) / 12.0) * 0.85;"));
+        assert!(fallback.contains("neighbor_mean * 2.5"));
+        assert!(fallback.contains("bias = saturate((luma - 4.0) / 12.0) * 0.85 * contrast;"));
         let glass = block_after("if ((flags & 8u) != 0u) {");
         assert_eq!(glass.trim(), "bias = max(bias, saturate(transparency_in[id.xy]));");
+    }
+
+    #[test]
+    fn convert_shader_compiles_with_3x3_firefly_guard() {
+        let kinds = Kinds { oct24: true, rough_channel: 3, rough_in_normals: false, gloss: false, specular: 0 };
+        let source = format!("{}{SOURCE}", kinds.defines());
+        let main = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+            .expect("rr/convert main cs_5_1 must compile cleanly");
+        assert!(!main.is_empty());
+        let keep = crate::host::compile(&source, windows::core::s!("keep_water"), windows::core::s!("cs_5_1"))
+            .expect("rr/convert keep_water cs_5_1 must compile cleanly");
+        assert!(!keep.is_empty());
     }
 
     /// The body of the first block in [`SOURCE`] opened by `header`, braces matched.
