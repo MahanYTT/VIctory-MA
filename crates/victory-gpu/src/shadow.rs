@@ -609,12 +609,21 @@ fn card_sweep_due(any_dirty: &AtomicBool, active_sent: &AtomicUsize) -> bool {
     true
 }
 
+/// Lock-free pre-check for [`card_dirty`]: returns `false` when no carded
+/// shadow is dirty and no completed relay fetch is due to prune `sent`
+/// ranges, allowing [`crate::host::Host::card_before`] to skip flight and
+/// `QUEUE_ORDER` locks on clean submissions.
+#[inline]
+pub(crate) fn card_dirty_possible() -> bool {
+    if CARD_ANY_DIRTY.load(Ordering::Acquire) {
+        return true;
+    }
+    CARD_ACTIVE_SENT.load(Ordering::Acquire) != 0
+        && RELAY_FETCHED.load(Ordering::Acquire) > CARD_LAST_PRUNED_FETCHED.load(Ordering::Acquire)
+}
+
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
-    let fetched = RELAY_FETCHED.load(Ordering::Acquire);
-    if !CARD_ANY_DIRTY.load(Ordering::Acquire)
-        && (CARD_ACTIVE_SENT.load(Ordering::Acquire) == 0
-            || fetched <= CARD_LAST_PRUNED_FETCHED.load(Ordering::Acquire))
-    {
+    if !card_dirty_possible() {
         return Vec::new();
     }
     if !card_sweep_due(&CARD_ANY_DIRTY, &CARD_ACTIVE_SENT) {

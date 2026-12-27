@@ -7646,7 +7646,10 @@ impl State {
             let mut made = std::mem::take(&mut self.scratch.made);
             made.clear();
             let list_view = if plan.lists {
-                self.table_lists(list, t, plan, compute, list_ctx, &mut made)
+                let hoisted_moved = (stage_idx == 0)
+                    .then(|| hoisted_epochs.and_then(|e| e.3.map(|(moved, _)| moved)))
+                    .flatten();
+                self.table_lists(list, t, plan, compute, list_ctx, hoisted_moved, &mut made)
             } else {
                 #[cfg(feature = "diagnostics")]
                 if !plan.table_used.is_empty() {
@@ -12327,6 +12330,7 @@ impl State {
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, Option<(u32, u32)>, u64, u64)>,
+        hoisted_moved: Option<u64>,
         made: &mut Vec<(u8, u32)>,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
@@ -12334,7 +12338,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let _whole = (drawstat::span(drawstat::TABLES, drawstat::TABLES_T), drawstat::span(drawstat::LIST_BINDS, drawstat::LIST_T));
         let handle = self.with_table_scratch(|state, scratch| {
-            state.stage_lists(list, t, plan, compute, list_ctx, made, scratch)
+            state.stage_lists(list, t, plan, compute, list_ctx, hoisted_moved, made, scratch)
         });
         #[cfg(feature = "diagnostics")]
         if handle.is_none() {
@@ -12379,6 +12383,7 @@ impl State {
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, Option<(u32, u32)>, u64, u64)>,
+        hoisted_moved: Option<u64>,
         made: &mut Vec<(u8, u32)>,
         scratch: &mut TableScratch,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
@@ -12392,18 +12397,27 @@ impl State {
             return None;
         };
         // The counts the lists stand under, before any record's slot is
-        // loaded. Earlier stages can move staged slots or write texture UAVs.
-        let now = {
+        // loaded. Earlier stages can move staged slots or write texture UAVs;
+        // stage 0 reuses the epochs hoisted at the top of `bind`.
+        let now = if let Some(moved) = hoisted_moved {
+            Counts {
+                moved,
+                buffers: self.seen.buffers_emptied,
+                textures: self.seen.textures_emptied,
+                objects: self.seen.objects_emptied,
+            }
+        } else {
             self.seen.refreshes_now(list);
             self.seen.textures_now(list);
+            let moved = crate::descriptor::stage::moved();
+            self.staged_memo.observe_move(moved);
             Counts {
-                moved: crate::descriptor::stage::moved(),
+                moved,
                 buffers: self.seen.buffers_emptied,
                 textures: self.seen.textures_emptied,
                 objects: self.seen.objects_emptied,
             }
         };
-        self.staged_memo.observe_move(now.moved);
         if !t.host.half_views.is_empty() {
             crate::halves::add(crate::halves::N::Binds, 1);
         }

@@ -12456,6 +12456,9 @@ impl Host {
         // The ranges this submission's shaders may write, per copy in card memory.
         let declared: smallvec::SmallVec<[Declared; 4]> =
             back.iter().filter(|(s, _)| s.carded()).map(|(s, r)| (s.clone(), r.clone())).collect();
+        if declared.is_empty() && copies.is_empty() && !crate::shadow::card_dirty_possible() {
+            return None;
+        }
         // The compute flights in the air the sends below go behind
         // ([`Host::graphics_send`]): the newest, and the host copies they
         // name (`None`: one of them is not known). Taken before the order of
