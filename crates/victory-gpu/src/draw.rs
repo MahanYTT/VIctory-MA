@@ -2886,6 +2886,7 @@ impl State {
                 self.built_pool.recycle(built);
             }
         }
+        self.persistent_fast.clear();
         for (_, built) in self.persistent.drain() {
             self.built_pool.recycle(built);
         }
@@ -5867,6 +5868,15 @@ impl State {
         self.pipeline = pipeline as usize;
     }
 
+    /// Moves this state's dynamic descriptor slot runs into `out` so a landed
+    /// submission can release every list's dynamic slots under one batch pass
+    /// before dropping per-list holds.
+    pub(crate) fn take_dynamic_into(&mut self, out: &mut Vec<(usize, u32, u32)>) {
+        if !self.dynamic.is_empty() {
+            out.extend(self.dynamic.drain(..));
+        }
+    }
+
     /// What dropping it and taking `State::default()` did, keeping the
     /// containers' capacity (`crate::host::Reuse`): the dynamic slots given
     /// back first, as [`Drop`] does, then each field in the order of its
@@ -6038,6 +6048,7 @@ impl State {
                 built_pool.recycle(built);
             }
         }
+        persistent_fast.clear();
         for (_, built) in persistent.drain() {
             built_pool.recycle(built);
         }

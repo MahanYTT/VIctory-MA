@@ -719,12 +719,23 @@ fn return_idle_batch(batch: smallvec::SmallVec<[PendingIdle; 4]>) {
 /// what they held is let go, as before, and the host lists are given back
 /// (their allocators with them) and kept for [`fresh_list`] and
 /// [`spare_list`].
-pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+pub(crate) fn recycle(mut lists: Vec<Detached>, ran: &[usize]) {
     let mut ran_bits: smallvec::SmallVec<[u64; 4]> = smallvec::smallvec![0u64; lists.len().div_ceil(64).max(1)];
     for &idx in ran {
         if let Some(word) = ran_bits.get_mut(idx >> 6) {
             *word |= 1u64 << (idx & 63);
         }
+    }
+    // Release every list's dynamic descriptor slots in one submission-wide
+    // batch before clearing per-list holds (preserving exact drop order).
+    let mut pending_dynamic: Vec<(usize, u32, u32)> = Vec::new();
+    for item in &mut lists {
+        if let Some(state) = item._state.as_mut() {
+            state.take_dynamic_into(&mut pending_dynamic);
+        }
+    }
+    if !pending_dynamic.is_empty() {
+        crate::descriptor::release_dynamic_batch(&mut pending_dynamic);
     }
     let mut cleared: Vec<crate::draw::State> = Vec::new();
     let mut returning_idle: smallvec::SmallVec<[PendingIdle; 4]> = smallvec::SmallVec::new();
@@ -1126,13 +1137,17 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
     let mut parts: Parts = Vec::with_capacity(lists.len().max(1));
     let mut spares = take_spare_states(lists.len());
     // The lists taken: where its host lists are (entry, places), or none
-    // for a list with a wait. Only allocated when `lists.len() > 1`.
+    // for a list with a wait. Reuses thread-local storage when `lists.len() > 1`.
+    thread_local! {
+        static DETACH_PARTS_SEEN: std::cell::Cell<
+            crate::host::FastMap<usize, Option<(usize, smallvec::SmallVec<[usize; 4]>)>>,
+        > = const {
+            std::cell::Cell::new(crate::host::FastMap::with_hasher(std::hash::BuildHasherDefault::new()))
+        };
+    }
     let track_dups = lists.len() > 1;
     let mut seen = if track_dups {
-        crate::host::FastMap::<This, Option<(usize, smallvec::SmallVec<[usize; 4]>)>>::with_capacity_and_hasher(
-            lists.len(),
-            Default::default(),
-        )
+        DETACH_PARTS_SEEN.take()
     } else {
         crate::host::FastMap::default()
     };
@@ -1157,7 +1172,8 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         if this.is_null() {
             continue;
         }
-        if track_dups && let Some(at) = seen.get(&this) {
+        let key = this as usize;
+        if track_dups && let Some(at) = seen.get(&key) {
             match at {
                 Some((entry, places)) if entry + 1 == parts.len() => parts[*entry].2.extend_from_slice(places),
                 _ => {
@@ -1208,8 +1224,12 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             },
         );
         if track_dups {
-            seen.insert(this, single.then(|| (parts.len() - 1, places)));
+            seen.insert(key, single.then(|| (parts.len() - 1, places)));
         }
+    }
+    if track_dups {
+        crate::host::Reuse::reuse(&mut seen);
+        DETACH_PARTS_SEEN.set(seen);
     }
     return_spare_states(spares);
     parts
@@ -1296,16 +1316,19 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
     let mut spares = take_spare_states(lists.len());
     let mut taken: Vec<Detached> = Vec::with_capacity(lists.len());
     // The lists taken, with the places of their host lists in `taken`.
-    let mut seen = crate::host::FastMap::<This, std::ops::Range<usize>>::with_capacity_and_hasher(
-        lists.len(),
-        Default::default(),
-    );
+    thread_local! {
+        static DETACH_SEEN: std::cell::Cell<crate::host::FastMap<usize, std::ops::Range<usize>>> = const {
+            std::cell::Cell::new(crate::host::FastMap::with_hasher(std::hash::BuildHasherDefault::new()))
+        };
+    }
+    let mut seen = DETACH_SEEN.take();
     let mut order = Vec::with_capacity(lists.len());
     for &this in lists {
         if this.is_null() {
             continue;
         }
-        if let Some(places) = seen.get(&this) {
+        let key = this as usize;
+        if let Some(places) = seen.get(&key) {
             order.extend(places.clone());
             continue;
         }
@@ -1332,8 +1355,10 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         });
         let places = start..taken.len();
         order.extend(places.clone());
-        seen.insert(this, places);
+        seen.insert(key, places);
     }
+    crate::host::Reuse::reuse(&mut seen);
+    DETACH_SEEN.set(seen);
     return_spare_states(spares);
     (taken, order)
 }

@@ -2457,7 +2457,7 @@ pub(crate) fn record_batches(list: &ID3D12GraphicsCommandList7, batches: &[Batch
 /// [`Read::widen`]) and its texture entries as texture barriers (nothing
 /// when no entry is left), with the copies of depth textures' twins ahead
 /// of and behind it ([`Read::twins`]). The list is told what the entries
-/// say of each texture (`HostList::stated`). Whether an entry orders
+/// say of each texture (`HostList::stated_batch`). Whether an entry orders
 /// execute-indirect after it.
 pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bool {
     thread_local! {
@@ -2485,17 +2485,21 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         stated(list, read);
         let mut invalidates_twin = false;
         let mut so_idx = 0usize;
+        let mut stmts: smallvec::SmallVec<[(usize, [u32; 6], u32, bool); 16]> = smallvec::SmallVec::new();
         for (tex_idx, (at, texture, says)) in read.statements().enumerate() {
             while so_idx < read.stated_only.len() && read.stated_only[so_idx].0 == tex_idx {
                 let (_, so_at, sub, layout, so_says) = read.stated_only[so_idx];
-                list.stated(&read.copies[so_at], sub, layout, so_says);
+                stmts.push((so_at, sub, layout, so_says));
                 so_idx += 1;
             }
-            list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
+            stmts.push((at, texture.sub, texture.layout[1], says));
             invalidates_twin |= texture.discards_contents();
         }
         for &(_, so_at, sub, layout, so_says) in &read.stated_only[so_idx..] {
-            list.stated(&read.copies[so_at], sub, layout, so_says);
+            stmts.push((so_at, sub, layout, so_says));
+        }
+        if !stmts.is_empty() {
+            list.stated_batch(&read.copies, &stmts);
         }
         if invalidates_twin {
             list.invalidate_twin_contents();
