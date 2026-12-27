@@ -455,9 +455,9 @@ fn release_idle_slot(bytes: u64) {
 /// larger allocations and 7 lists a frame were made).
 const IDLE_MOST: (usize, u64) = (1024, 256 << 20);
 
-/// Keep enough cleared draw states for the observed ~100-list gameplay load,
-/// without inheriting the much larger host-list retention ceiling.
-const SPARE_STATES_MOST: usize = 128;
+/// Keep enough cleared draw states for 200+ list gameplay frames across the
+/// 2-stage async submit pipeline without reallocating warm `draw::State` maps.
+const SPARE_STATES_MOST: usize = 256;
 
 /// Draw states of lists that have run, cleared (`State::clear`), for the
 /// title's lists whose state goes with their submission ([`detach`]): a

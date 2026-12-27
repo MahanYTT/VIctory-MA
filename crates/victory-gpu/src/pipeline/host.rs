@@ -1527,6 +1527,13 @@ pub(crate) struct BuiltPipeline {
 /// Runtime metadata belongs to the finished pipeline. The same translation
 /// (and its Plan) can occur at different root offsets and with a different
 /// data volatility depending on the other stage.
+/// Precomputed per-pipeline stage summary bits derived once in [`HostPipeline::new`]
+/// so [`crate::draw::State::bind`] avoids scanning `p.stages` on every draw.
+pub(crate) const BIND_LISTS: u8 = 1 << 0;
+pub(crate) const BIND_PROMOTED_SRVS: u8 = 1 << 1;
+pub(crate) const BIND_PROMOTED_VIEWS: u8 = 1 << 2;
+pub(crate) const BIND_PROMOTED_CBVS: u8 = 1 << 3;
+
 pub(crate) struct HostPipeline {
     built: BuiltPipeline,
     /// Record-time classification for the final selected stages and translations.
@@ -1535,6 +1542,8 @@ pub(crate) struct HostPipeline {
     pub(crate) first_bind: FirstBind,
     pub(crate) static_data_params: u64,
     pub(crate) rtas_params: u64,
+    /// Bitmask of `BIND_*` flags aggregated across `built.stages`.
+    pub(crate) bind_flags: u8,
 }
 
 impl std::ops::Deref for HostPipeline {
@@ -1723,9 +1732,35 @@ impl HostPipeline {
                 )
             });
         }
+        let mut bind_flags = 0u8;
+        for stage in &built.stages {
+            if stage.plan.lists {
+                bind_flags |= BIND_LISTS;
+            }
+            if !stage.promoted_srvs.is_empty() {
+                bind_flags |= BIND_PROMOTED_SRVS;
+            }
+            if !stage.promoted_table_srvs.is_empty()
+                || stage.promoted_bundle.is_some()
+                || !stage.promoted_table_uavs.is_empty()
+                || stage.promoted_uav_bundle.is_some()
+            {
+                bind_flags |= BIND_PROMOTED_VIEWS;
+            }
+            if !stage.promoted_cbvs.is_empty() {
+                bind_flags |= BIND_PROMOTED_CBVS;
+            }
+        }
         let (static_data_params, rtas_params) = derive_static_param_masks(&built.stages);
         let indirect = crate::indirect::PipelineFlags::new(&built.stages);
-        Some(HostPipeline { built, indirect, first_bind: FirstBind::default(), static_data_params, rtas_params })
+        Some(HostPipeline {
+            built,
+            indirect,
+            first_bind: FirstBind::default(),
+            static_data_params,
+            rtas_params,
+            bind_flags,
+        })
     }
 }
 

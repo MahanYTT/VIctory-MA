@@ -416,6 +416,10 @@ impl Front {
     }
 
     fn hand_over(&mut self) {
+        self.hand_over_collecting(None);
+    }
+
+    fn hand_over_collecting(&mut self, newly_ready: Option<&mut Vec<Arc<Recording>>>) {
         let Some(recording) = &self.recording else { return };
         if self.words.is_empty() {
             return;
@@ -455,6 +459,10 @@ impl Front {
             recording.clone().run_guarded();
             return;
         }
+        if let Some(batch) = newly_ready {
+            batch.push(recording.clone());
+            return;
+        }
         let wake = {
             let mut ready = held(&READY);
             if recording.required.load(Acquire) {
@@ -470,6 +478,10 @@ impl Front {
     }
 
     fn close(&mut self) {
+        self.close_collecting(None);
+    }
+
+    fn close_collecting(&mut self, newly_ready: Option<&mut Vec<Arc<Recording>>>) {
         if self.closed {
             return;
         }
@@ -486,7 +498,7 @@ impl Front {
         }
         // Zero arguments. Hand over once, without taking a replacement buffer.
         self.words.push(CLOSE);
-        self.hand_over();
+        self.hand_over_collecting(newly_ready);
         self.clear_refs();
     }
 }
@@ -2025,37 +2037,57 @@ fn promote_pending(
     (first, wake)
 }
 
-/// Promotes all still-queued recordings in `pending` largest-first to the front
-/// of `READY` so worker threads translate them immediately without running one
-/// inline on the calling thread (`VICTORY_SUBMIT_AHEAD_THIN`).
-fn promote_all_pending(
+/// Promotes all still-queued recordings in `pending` AND inserts any
+/// `newly_ready` recordings (closed in this submission batch without prior
+/// scheduling) largest-first to the front of `READY` under a single lock
+/// acquisition (`VICTORY_SUBMIT_AHEAD_THIN`).
+fn promote_and_enqueue_pending(
     pending: &mut [Arc<Recording>],
+    newly_ready: Vec<Arc<Recording>>,
     queue: &Mutex<ReadyQueue>,
     by_size: bool,
 ) -> usize {
     if pending.len() > 1 && (by_size || pending.iter().any(|r| r.kind != 0)) {
         pending.sort_by_cached_key(|r| std::cmp::Reverse(work_key(r, by_size)));
     }
-    if pending.len() >= 16 {
+    let has_new = !newly_ready.is_empty();
+    if pending.len() >= 16 || has_new {
         let mut ranks = crate::host::FastMap::default();
-        ranks.reserve(pending.len());
+        ranks.reserve(pending.len() + newly_ready.len());
         for (rank, rec) in pending.iter().enumerate() {
             ranks.entry(Arc::as_ptr(rec) as usize).or_insert(rank);
         }
-        let mut slots = vec![None; pending.len()];
-        let mut ready = held(queue);
-        for _ in 0..ready.queue.len() {
-            let rec = ready.queue.pop_front().unwrap();
-            if let Some(&rank) = ranks.get(&(Arc::as_ptr(&rec) as usize))
-                && !rec.done()
-                && slots[rank].is_none()
-            {
+        let mut slots: Vec<Option<Arc<Recording>>> = vec![None; pending.len()];
+        let mut extra: smallvec::SmallVec<[Arc<Recording>; 8]> = smallvec::SmallVec::new();
+        for rec in newly_ready {
+            if rec.done() {
+                continue;
+            }
+            if let Some(&rank) = ranks.get(&(Arc::as_ptr(&rec) as usize)) {
                 slots[rank] = Some(rec);
             } else {
-                ready.queue.push_back(rec);
+                extra.push(rec);
+            }
+        }
+        let mut ready = held(queue);
+        if !ready.queue.is_empty() {
+            for _ in 0..ready.queue.len() {
+                let rec = ready.queue.pop_front().unwrap();
+                if let Some(&rank) = ranks.get(&(Arc::as_ptr(&rec) as usize))
+                    && !rec.done()
+                    && slots[rank].is_none()
+                {
+                    slots[rank] = Some(rec);
+                } else {
+                    ready.queue.push_back(rec);
+                }
             }
         }
         let mut count = 0usize;
+        for rec in extra.into_iter().rev() {
+            ready.queue.push_front(rec);
+            count += 1;
+        }
         for rec in slots.into_iter().flatten().rev() {
             ready.queue.push_front(rec);
             count += 1;
@@ -2120,6 +2152,7 @@ pub(crate) fn take_submitted(lists: &[This]) -> Option<ThinBatch> {
     let mut priority = None;
     let mut slots: Vec<Arc<Recording>> = Vec::with_capacity(lists.len());
     let mut pending: Vec<Arc<Recording>> = Vec::new();
+    let mut newly_ready: Vec<Arc<Recording>> = Vec::new();
     if prioritize && lists.len() > 1 {
         for &l in lists {
             if let Some(r) = &locked_front(l).recording
@@ -2136,7 +2169,7 @@ pub(crate) fn take_submitted(lists: &[This]) -> Option<ThinBatch> {
             priority.get_or_insert_with(Submission::begin);
             r.required.store(true, Release);
         }
-        front.close();
+        front.close_collecting(Some(&mut newly_ready));
         front.submitted = true;
         if let Some(recording) = front.recording.clone() {
             if !recording.done() {
@@ -2146,13 +2179,13 @@ pub(crate) fn take_submitted(lists: &[This]) -> Option<ThinBatch> {
         }
     }
     let closed_us = if threshold != 0 { thin_t0.elapsed().as_micros() as u64 } else { 0 };
-    if !pending.is_empty() {
+    if !pending.is_empty() || !newly_ready.is_empty() {
         if demand_boost {
             for rec in &pending {
                 boost_owner(rec, false);
             }
         }
-        let wake = promote_all_pending(&mut pending, &READY, by_size);
+        let wake = promote_and_enqueue_pending(&mut pending, newly_ready, &READY, by_size);
         wake_workers(wake);
     }
     Some(ThinBatch {
@@ -4733,6 +4766,48 @@ mod elision_tests {
         assert!(Arc::strong_count(&first) >= 2);
         drop(keep);
         assert_eq!(Arc::strong_count(&first), 1);
+    }
+
+    #[test]
+    fn promote_and_enqueue_orders_new_and_queued_largest_first_without_duplicates() {
+        let queue = Mutex::new(ReadyQueue { queue: VecDeque::new(), idle: 4 });
+        let small = Arc::new(Recording::new(0));
+        small.handed_words.store(100, Release);
+        let medium = Arc::new(Recording::new(0));
+        medium.handed_words.store(500, Release);
+        let large = Arc::new(Recording::new(0));
+        large.handed_words.store(2_000, Release);
+        let other = Arc::new(Recording::new(0));
+        other.handed_words.store(9_000, Release);
+
+        // `medium` and `other` are already queued; `small` and `large` are newly closed.
+        {
+            let mut ready = held(&queue);
+            ready.queue.push_back(other.clone());
+            ready.queue.push_back(medium.clone());
+        }
+        let mut pending = vec![small.clone(), medium.clone(), large.clone(), small.clone()];
+        let wake = super::promote_and_enqueue_pending(
+            &mut pending,
+            vec![small.clone(), large.clone()],
+            &queue,
+            true,
+        );
+        assert_eq!(wake, 3);
+        let ordered: Vec<usize> = held(&queue)
+            .queue
+            .iter()
+            .map(|r| Arc::as_ptr(r) as usize)
+            .collect();
+        assert_eq!(
+            ordered,
+            vec![
+                Arc::as_ptr(&large) as usize,
+                Arc::as_ptr(&medium) as usize,
+                Arc::as_ptr(&small) as usize,
+                Arc::as_ptr(&other) as usize,
+            ]
+        );
     }
 }
 

@@ -156,12 +156,10 @@ pub(crate) fn thin_on() -> bool {
     })
 }
 
-/// A call queued for `victory-submit-ahead`.
+/// A call queued for Stage 2 (`victory-submit-ahead`: host submission prep & execution).
 enum Work {
-    /// A detached title submission.
+    /// A detached title submission ready for `Ahead::run()`.
     Lists(crate::queue::Ahead),
-    /// A detached batch of thin-list recordings drained and submitted on `victory-submit-ahead`.
-    ThinLists { queue: usize, batch: crate::list::ThinBatch },
     /// A queued `Signal` (inline, zero heap allocation).
     Signal { queue: usize, fence: crate::fence::FenceRef, value: u64 },
     /// A queued `Wait` (inline, zero heap allocation).
@@ -171,16 +169,32 @@ enum Work {
     Call(Box<dyn FnOnce() + Send>),
 }
 
+/// A call queued for Stage 1 (`victory-thin-drain`: drains thin-list translation
+/// and detaches `Ahead` concurrently while Stage 2 runs host submission prep).
+enum ThinWork {
+    /// A detached batch of thin-list recordings to drain and detach into `Work::Lists`.
+    ThinLists { queue: usize, batch: crate::list::ThinBatch },
+    /// Already-detached submission forwarded in FIFO order to Stage 2.
+    Lists(crate::queue::Ahead),
+    /// Queue `Signal` forwarded in FIFO order to Stage 2.
+    Signal { queue: usize, fence: crate::fence::FenceRef, value: u64 },
+    /// Queue `Wait` forwarded in FIFO order to Stage 2.
+    Wait { queue: usize, fence: crate::fence::FenceRef, value: u64 },
+    /// Test hook: runs on Stage 1 and returns the Stage-2 work item to enqueue.
+    #[cfg(test)]
+    Stage1(Box<dyn FnOnce() -> Work + Send>),
+}
+
 /// Pending calls in FIFO order, plus monotonic pushed counter and waiter state.
-struct Line {
-    queue: VecDeque<(Work, Instant)>,
+struct Line<W = Work> {
+    queue: VecDeque<(W, Instant)>,
     pushed: u64,
     space_waiters: usize,
     worker_waiting: bool,
     drain_min: u64,
 }
 
-static LINE: Mutex<Line> = Mutex::new(Line {
+static LINE: Mutex<Line<Work>> = Mutex::new(Line {
     queue: VecDeque::new(),
     pushed: 0,
     space_waiters: 0,
@@ -193,6 +207,20 @@ static GIVEN: Condvar = Condvar::new();
 static SPACE: Condvar = Condvar::new();
 /// Signalled only when [`DONE`] reaches the smallest active `wait_all()` target.
 static RAN: Condvar = Condvar::new();
+
+static THIN_LINE: Mutex<Line<ThinWork>> = Mutex::new(Line {
+    queue: VecDeque::new(),
+    pushed: 0,
+    space_waiters: 0,
+    worker_waiting: false,
+    drain_min: u64::MAX,
+});
+/// Signalled when work is pushed to [`THIN_LINE`] while `victory-thin-drain` is parked.
+static THIN_GIVEN: Condvar = Condvar::new();
+/// Signalled only when `thin_worker()` frees slots below [`MOST_QUEUED`].
+static THIN_SPACE: Condvar = Condvar::new();
+/// Signalled only when [`THIN_DONE`] reaches the smallest active `wait_thin_all()` target.
+static THIN_RAN: Condvar = Condvar::new();
 #[repr(align(64))]
 struct CachePadded<T>(T);
 
@@ -202,19 +230,39 @@ static PUSHED: CachePadded<AtomicU64> = CachePadded(AtomicU64::new(0));
 static DONE: CachePadded<AtomicU64> = CachePadded(AtomicU64::new(0));
 static DRAIN_MIN: CachePadded<AtomicU64> = CachePadded(AtomicU64::new(u64::MAX));
 
+/// Lock-free mirrors for Stage 1 (`victory-thin-drain`).
+static THIN_PUSHED: CachePadded<AtomicU64> = CachePadded(AtomicU64::new(0));
+static THIN_DONE: CachePadded<AtomicU64> = CachePadded(AtomicU64::new(0));
+static THIN_DRAIN_MIN: CachePadded<AtomicU64> = CachePadded(AtomicU64::new(u64::MAX));
+
 thread_local! {
-    /// True on the `victory-submit-ahead` worker thread.
+    /// True on the `victory-submit-ahead` (Stage 2) worker thread.
     static WORKER: Cell<bool> = const { Cell::new(false) };
+    /// True on the `victory-thin-drain` (Stage 1) worker thread.
+    static THIN_WORKER: Cell<bool> = const { Cell::new(false) };
 }
 
-fn lock() -> std::sync::MutexGuard<'static, Line> {
+fn lock() -> std::sync::MutexGuard<'static, Line<Work>> {
     LINE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Whether any queued calls have not yet finished running. False when off.
+fn thin_lock() -> std::sync::MutexGuard<'static, Line<ThinWork>> {
+    THIN_LINE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether any queued calls have not yet finished running across Stage 1 or Stage 2.
+/// False when off.
+///
+/// Ordering: Stage 1 always increments `PUSHED` (Release) before `THIN_DONE` (SeqCst).
+/// Reading `THIN_DONE` (Acquire) before `PUSHED` (Acquire) guarantees we cannot observe
+/// Stage 1 empty while missing a handoff into Stage 2.
 pub(crate) fn busy() -> bool {
     if !on() {
         return false;
+    }
+    let thin_done = THIN_DONE.0.load(Acquire);
+    if THIN_PUSHED.0.load(Acquire) != thin_done {
+        return true;
     }
     let done = DONE.0.load(Acquire);
     PUSHED.0.load(Acquire) != done
@@ -245,7 +293,9 @@ const RUNS: usize = 10;
 const DRAINS: usize = 11;
 /// Runs begun more than [`LATE_US`] after enqueue.
 const LATE: usize = DRAINS + 8;
-const N: usize = LATE + 1;
+/// Stage-1 (`victory-thin-drain`) execution microseconds (draining thin batches & detaching).
+const THIN_RUN_US: usize = LATE + 1;
+const N: usize = THIN_RUN_US + 1;
 
 /// Threshold (8 ms, half a 60 FPS frame) past which a queued run is counted late ([`LATE`]).
 const LATE_US: u64 = 8_000;
@@ -296,79 +346,241 @@ fn push(work: Work) {
     }
 }
 
+/// Spawns `victory-thin-drain` (Stage 1) once; returns false if spawning failed.
+fn thin_started() -> bool {
+    static STARTED: OnceLock<bool> = OnceLock::new();
+    *STARTED.get_or_init(|| match std::thread::Builder::new().name("victory-thin-drain".into()).spawn(thin_worker) {
+        Ok(_) => true,
+        Err(e) => {
+            tracing::warn!(error = %e, "submit ahead (VICTORY_SUBMIT_AHEAD_THIN): failed to spawn victory-thin-drain; draining inline");
+            false
+        }
+    })
+}
+
+/// Enqueues `work` in FIFO order into Stage 1 (`victory-thin-drain`).
+fn push_thin(work: ThinWork) {
+    if !thin_started() {
+        let next = run_thin_stage(work);
+        push(next);
+        return;
+    }
+    let mut line = thin_lock();
+    if line.queue.len() >= MOST_QUEUED {
+        let began = Instant::now();
+        line.space_waiters += 1;
+        while line.queue.len() >= MOST_QUEUED {
+            line = THIN_SPACE.wait(line).unwrap_or_else(|e| e.into_inner());
+        }
+        line.space_waiters -= 1;
+        add(FULL, 1);
+        add(FULL_US, began.elapsed().as_micros() as u64);
+    }
+    line.queue.push_back((work, Instant::now()));
+    line.pushed += 1;
+    THIN_PUSHED.0.store(line.pushed, std::sync::atomic::Ordering::Release);
+    STATS[QUEUED_MOST].fetch_max(line.queue.len() as u64, Relaxed);
+    let notify_worker = line.worker_waiting;
+    drop(line);
+    if notify_worker {
+        THIN_GIVEN.notify_one();
+    }
+}
+
 /// Enqueues a detached title submission (taken starting at `began`).
 pub(crate) fn push_lists(ahead: crate::queue::Ahead, began: Instant) {
     add(CALLS, 1);
     add(LISTS, ahead.lists() as u64);
-    push(Work::Lists(ahead));
+    if thin_on() {
+        push_thin(ThinWork::Lists(ahead));
+    } else {
+        push(Work::Lists(ahead));
+    }
     add(TAKE_US, began.elapsed().as_micros() as u64);
 }
 
 /// Enqueues a detached thin-list batch (closed and promoted starting at `began`)
-/// so the title submit thread returns immediately without blocking on translation.
+/// into Stage 1 (`victory-thin-drain`) so neither the title submit thread nor
+/// Stage 2 (`victory-submit-ahead`) blocks on thin-list translation.
 pub(crate) fn push_thin_lists(queue: usize, batch: crate::list::ThinBatch, began: Instant) {
     add(CALLS, 1);
     add(LISTS, batch.lists() as u64);
-    push(Work::ThinLists { queue, batch });
+    push_thin(ThinWork::ThinLists { queue, batch });
     add(TAKE_US, began.elapsed().as_micros() as u64);
 }
 
 /// Enqueues a queue `Signal` behind pending calls ([`busy`]) without heap allocation.
 pub(crate) fn push_signal(queue: usize, fence: crate::fence::FenceRef, value: u64) {
     add(OTHER, 1);
-    push(Work::Signal { queue, fence, value });
+    if thin_on() {
+        push_thin(ThinWork::Signal { queue, fence, value });
+    } else {
+        push(Work::Signal { queue, fence, value });
+    }
 }
 
 /// Enqueues a queue `Wait` behind pending calls ([`busy`]) without heap allocation.
 pub(crate) fn push_wait(queue: usize, fence: crate::fence::FenceRef, value: u64) {
     add(OTHER, 1);
-    push(Work::Wait { queue, fence, value });
+    if thin_on() {
+        push_thin(ThinWork::Wait { queue, fence, value });
+    } else {
+        push(Work::Wait { queue, fence, value });
+    }
 }
 
-/// Waits until every call enqueued before this point has run.
-/// No-op on the worker thread itself or when the switch is off.
+/// Waits until every call enqueued before this point has run across Stage 1 and Stage 2.
+/// No-op on the Stage-2 worker thread itself or when the switch is off.
 pub(crate) fn drain(why: Drain) {
     if !busy() || WORKER.get() {
         return;
     }
-    wait_all(why);
-}
-
-fn wait_all(why: Drain) {
-    use std::sync::atomic::Ordering::SeqCst;
-    let began = Instant::now();
-    let target = PUSHED.0.load(Acquire);
-    if DONE.0.load(Acquire) >= target {
+    if THIN_WORKER.get() {
+        wait_all(why);
         return;
     }
-    if !spin_until(spin_budget(), || DONE.0.load(Acquire) >= target) {
-        let mut line = lock();
+    wait_pipeline(why);
+}
+
+fn wait_stage<W>(
+    pushed: &CachePadded<AtomicU64>,
+    done: &CachePadded<AtomicU64>,
+    drain_min: &CachePadded<AtomicU64>,
+    mutex: &Mutex<Line<W>>,
+    ran: &Condvar,
+) -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    let target = pushed.0.load(Acquire);
+    if done.0.load(Acquire) >= target {
+        return false;
+    }
+    if !spin_until(spin_budget(), || done.0.load(Acquire) >= target) {
+        let mut line = mutex.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if DONE.0.load(Acquire) >= target {
+            if done.0.load(Acquire) >= target {
                 break;
             }
             if target < line.drain_min {
                 line.drain_min = target;
-                DRAIN_MIN.0.store(target, SeqCst);
-                if DONE.0.load(SeqCst) >= target {
+                drain_min.0.store(target, SeqCst);
+                if done.0.load(SeqCst) >= target {
                     break;
                 }
             }
-            line = RAN.wait(line).unwrap_or_else(|e| e.into_inner());
+            line = ran.wait(line).unwrap_or_else(|e| e.into_inner());
         }
     }
-    add(DRAINS + 2 * why as usize, 1);
-    add(DRAINS + 2 * why as usize + 1, began.elapsed().as_micros() as u64);
+    true
+}
+
+fn wait_pipeline(why: Drain) {
+    let began = Instant::now();
+    // Drain Stage 1 first: every Stage-1 item enqueues its Stage-2 output
+    // (updating `PUSHED` with Release) before publishing `THIN_DONE` (SeqCst).
+    let waited_thin = wait_stage(&THIN_PUSHED, &THIN_DONE, &THIN_DRAIN_MIN, &THIN_LINE, &THIN_RAN);
+    let waited_submit = wait_stage(&PUSHED, &DONE, &DRAIN_MIN, &LINE, &RAN);
+    if waited_thin || waited_submit {
+        add(DRAINS + 2 * why as usize, 1);
+        add(DRAINS + 2 * why as usize + 1, began.elapsed().as_micros() as u64);
+    }
+}
+
+fn wait_all(why: Drain) {
+    let began = Instant::now();
+    if wait_stage(&PUSHED, &DONE, &DRAIN_MIN, &LINE, &RAN) {
+        add(DRAINS + 2 * why as usize, 1);
+        add(DRAINS + 2 * why as usize + 1, began.elapsed().as_micros() as u64);
+    }
+}
+
+fn run_thin_stage(work: ThinWork) -> Work {
+    match work {
+        ThinWork::ThinLists { queue, batch } => {
+            let began = Instant::now();
+            let ahead = crate::queue::prepare_thin_ahead(queue, batch);
+            add(THIN_RUN_US, began.elapsed().as_micros() as u64);
+            Work::Lists(ahead)
+        }
+        ThinWork::Lists(ahead) => Work::Lists(ahead),
+        ThinWork::Signal { queue, fence, value } => Work::Signal { queue, fence, value },
+        ThinWork::Wait { queue, fence, value } => Work::Wait { queue, fence, value },
+        #[cfg(test)]
+        ThinWork::Stage1(call) => call(),
+    }
 }
 
 fn run(work: Work) {
     match work {
         Work::Lists(ahead) => ahead.run(),
-        Work::ThinLists { queue, batch } => crate::queue::run_thin_ahead(queue, batch),
         Work::Signal { queue, fence, value } => crate::queue::run_signal(queue, fence, value),
         Work::Wait { queue, fence, value } => crate::queue::run_wait(queue, fence, value),
         #[cfg(test)]
         Work::Call(call) => call(),
+    }
+}
+
+/// Stage-1 worker loop (`victory-thin-drain`): drains thin-list translation batches
+/// and hands detached `Ahead` submissions + `Signal`/`Wait` items in strict FIFO
+/// order to Stage 2 (`victory-submit-ahead`) so host submission prep overlaps with
+/// thin-list draining.
+fn thin_worker() {
+    use std::sync::atomic::Ordering::SeqCst;
+    THIN_WORKER.set(true);
+    crate::host::frame_thread();
+    crate::host::disable_thread_power_throttling();
+    // SAFETY: GetCurrentThread returns a valid pseudo-handle for this thread.
+    unsafe {
+        use windows::Win32::System::Threading::*;
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
+    let worker_spin = spin_budget().min(Duration::from_micros(10));
+    let mut batch: Vec<(ThinWork, Instant)> = Vec::with_capacity(16);
+    loop {
+        batch.clear();
+        let notify_space = {
+            let _ = spin_until(worker_spin, || THIN_PUSHED.0.load(Acquire) != THIN_DONE.0.load(Relaxed));
+            let mut line = thin_lock();
+            if line.queue.is_empty() {
+                line.worker_waiting = true;
+                while line.queue.is_empty() {
+                    line = THIN_GIVEN.wait(line).unwrap_or_else(|e| e.into_inner());
+                }
+                line.worker_waiting = false;
+            }
+            let was_full = line.queue.len() >= MOST_QUEUED;
+            while batch.len() < 16 {
+                let Some(item) = line.queue.pop_front() else {
+                    break;
+                };
+                batch.push(item);
+            }
+            was_full && line.queue.len() < MOST_QUEUED && line.space_waiters > 0
+        };
+        if notify_space {
+            THIN_SPACE.notify_all();
+        }
+        for (work, _at) in batch.drain(..) {
+            let next = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_thin_stage(work))) {
+                Ok(next) => next,
+                Err(_) => {
+                    tracing::error!("submit ahead (VICTORY_SUBMIT_AHEAD_THIN): a queued call panicked on victory-thin-drain; aborting");
+                    std::process::abort();
+                }
+            };
+            // Enqueue into Stage 2 BEFORE publishing `THIN_DONE` so any caller
+            // observing `THIN_DONE >= target` is guaranteed to see the item in Stage 2.
+            push(next);
+            let done = THIN_DONE.0.fetch_add(1, SeqCst) + 1;
+            if done >= THIN_DRAIN_MIN.0.load(SeqCst) {
+                let mut line = thin_lock();
+                if done >= line.drain_min {
+                    line.drain_min = u64::MAX;
+                    THIN_DRAIN_MIN.0.store(u64::MAX, SeqCst);
+                    drop(line);
+                    THIN_RAN.notify_all();
+                }
+            }
+        }
     }
 }
 
@@ -377,6 +589,7 @@ fn worker() {
     use std::sync::atomic::Ordering::SeqCst;
     WORKER.set(true);
     crate::host::frame_thread();
+    crate::host::disable_thread_power_throttling();
     // Match the title's submit thread priority so queued submissions are not delayed behind bulk workers.
     // SAFETY: GetCurrentThread returns a valid pseudo-handle for this thread.
     unsafe {
@@ -459,8 +672,8 @@ pub(crate) fn line(frames: f64) {
         "submit ahead (VICTORY_SUBMIT_AHEAD), a frame over {frames:.0} frames: {:.1} title submissions ({:.1} lists) \
          and {:.1} signals and waits behind them; on the title's threads {:.3} ms taking the lists, {:.3} ms waiting \
          at present ({:.1}), {:.3} at a fence ({:.1}), {:.3} at queue release ({:.1}), {:.3} elsewhere ({:.1}), \
-         {:.3} for room in a full line ({:.1}); on victory-submit-ahead {:.3} ms running them, begun {:.3} ms after \
-         enqueue on average and {:.3} at most, {} runs over 8 ms late; at most {} calls waiting",
+         {:.3} for room in a full line ({:.1}); on victory-thin-drain {:.3} ms, on victory-submit-ahead {:.3} ms running \
+         them, begun {:.3} ms after enqueue on average and {:.3} at most, {} runs over 8 ms late; at most {} calls waiting",
         per(s[CALLS]),
         per(s[LISTS]),
         per(s[OTHER]),
@@ -475,6 +688,7 @@ pub(crate) fn line(frames: f64) {
         other.0,
         ms(s[FULL_US]),
         per(s[FULL]),
+        ms(s[THIN_RUN_US]),
         ms(s[RUN_US]),
         s[DELAY_US] as f64 / 1e3 / runs as f64,
         s[DELAY_MOST_US] as f64 / 1e3,
@@ -543,5 +757,41 @@ mod tests {
         }
         wait_all(Drain::Other);
         assert_eq!(*seen.lock().unwrap(), (0..200).collect::<Vec<_>>());
+    }
+
+    /// Stage 1 (`victory-thin-drain`) and Stage 2 (`victory-submit-ahead`) overlap
+    /// concurrently while preserving strict FIFO order across both queues.
+    #[test]
+    fn two_stage_thin_pipeline_preserves_fifo_order_and_overlaps_stages() {
+        use super::{ThinWork, push_thin, wait_pipeline};
+        use std::sync::Barrier;
+
+        // First prove genuine concurrency: item 0 runs on Stage 2 while item 1 runs on Stage 1.
+        let overlap = Arc::new(Barrier::new(2));
+        let b0 = Arc::clone(&overlap);
+        let b1 = Arc::clone(&overlap);
+        push_thin(ThinWork::Stage1(Box::new(move || {
+            Work::Call(Box::new(move || {
+                b0.wait();
+            }))
+        })));
+        push_thin(ThinWork::Stage1(Box::new(move || {
+            b1.wait();
+            Work::Call(Box::new(|| {}))
+        })));
+        wait_pipeline(Drain::Other);
+
+        // Next verify strict FIFO ordering past `MOST_QUEUED` across both stages.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        for i in 0..160u32 {
+            let seen = Arc::clone(&seen);
+            push_thin(ThinWork::Stage1(Box::new(move || {
+                Work::Call(Box::new(move || {
+                    seen.lock().unwrap().push(i);
+                }))
+            })));
+        }
+        wait_pipeline(Drain::Other);
+        assert_eq!(*seen.lock().unwrap(), (0..160).collect::<Vec<_>>());
     }
 }

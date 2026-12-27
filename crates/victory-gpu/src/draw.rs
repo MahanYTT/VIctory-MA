@@ -946,6 +946,10 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    /// True when any entry currently in [`Self::input_copies`] has
+    /// `Shadow::has_uploaded() == true` (immutable per `Shadow`). Lets release
+    /// builds skip walking `input_copies` on standing vertex/index draws.
+    input_any_uploaded: bool,
     /// Cached zero-GS `TOPO(19)` expanded indirect argument buffer for the
     /// current `(host_list_id, host_list_indirect_epoch, kind, stride, max, arguments, count)`.
     /// Inline 8-entry cache of indirect rectangle expansions in the current
@@ -2858,6 +2862,7 @@ impl State {
         self.input_vertex = None;
         self.input_index = None;
         self.input_copies.clear();
+        self.input_any_uploaded = false;
         // The staged slots its lists named may be given back.
         self.live.end();
         if self.tables_gone && self.dynamic.is_empty() {
@@ -5958,6 +5963,7 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
+            input_any_uploaded,
             rect_indirect_cache,
             fed_held,
             kept_list,
@@ -6074,6 +6080,7 @@ impl State {
         *input_vertex = None;
         *input_index = None;
         input_copies.clear();
+        *input_any_uploaded = false;
         rect_indirect_cache.clear();
         *fed_held = (0, 0);
         *kept_list = 0;
@@ -7112,13 +7119,18 @@ impl State {
         let index_key = (at.0, at.1, at.2, 0);
         let vertex_stands = slots == 0 || self.input_vertex == Some(vertex_key);
         let index_stands = !indexed || self.input_index == Some(index_key);
+        if vertex_stands && index_stands && !cfg!(feature = "diagnostics") && !self.input_any_uploaded {
+            return true;
+        }
         // What stands: its copies' use noted. In release builds, non-uploaded
         // copies already had `used_again()` stamped for `at.2` (this frame) on
         // the draw that recorded them and have no open write lock to track.
-        for (index, shadow, address, len) in &self.input_copies {
-            let (stands, who) = if *index { (indexed && index_stands, Who::Index) } else { (slots != 0 && vertex_stands, Who::Vertex) };
-            if stands && (cfg!(feature = "diagnostics") || shadow.has_uploaded()) {
-                shadow.used_by(list, *address, *len, Ask::sized(who, *len));
+        if cfg!(feature = "diagnostics") || self.input_any_uploaded {
+            for (index, shadow, address, len) in &self.input_copies {
+                let (stands, who) = if *index { (indexed && index_stands, Who::Index) } else { (slots != 0 && vertex_stands, Who::Vertex) };
+                if stands && (cfg!(feature = "diagnostics") || shadow.has_uploaded()) {
+                    shadow.used_by(list, *address, *len, Ask::sized(who, *len));
+                }
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -7129,9 +7141,20 @@ impl State {
             // Whether every slot the layout reads got its host copy (one
             // without is asked again by the next draw).
             let mut whole = true;
-            let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
             let first = slots.trailing_zeros() as usize;
             let last = 31 - slots.leading_zeros() as usize;
+            let span = last - first + 1;
+            let mut views_uninit = [std::mem::MaybeUninit::<D3D12_VERTEX_BUFFER_VIEW>::uninit(); 32];
+            for slot in &mut views_uninit[first..=last] {
+                slot.write(D3D12_VERTEX_BUFFER_VIEW::default());
+            }
+            // SAFETY: `views_uninit[first..=last]` was initialized immediately above.
+            let views = unsafe {
+                std::slice::from_raw_parts_mut(
+                    views_uninit.as_mut_ptr().add(first).cast::<D3D12_VERTEX_BUFFER_VIEW>(),
+                    span,
+                )
+            };
             let mut rem = slots;
             while rem != 0 {
                 let slot = rem.trailing_zeros() as usize;
@@ -7141,6 +7164,7 @@ impl State {
                     continue;
                 }
                 let Ok(shadow) = self.memo.find_ref(v.address, u64::from(v.size), Asker::Vertex) else {
+                    self.input_any_uploaded = self.input_copies.iter().any(|c| c.1.has_uploaded());
                     return false;
                 };
                 let Some(shadow) = shadow.cloned() else {
@@ -7148,7 +7172,7 @@ impl State {
                     continue;
                 };
                 shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Vertex, u64::from(v.size)));
-                views[slot] = D3D12_VERTEX_BUFFER_VIEW {
+                views[slot - first] = D3D12_VERTEX_BUFFER_VIEW {
                     BufferLocation: shadow.gpu(v.address),
                     SizeInBytes: v.size,
                     StrideInBytes: v.stride,
@@ -7157,8 +7181,9 @@ impl State {
             }
             // SAFETY: an open list; the views name live host buffers.
             unsafe {
-                l.IASetVertexBuffers(first as u32, Some(&views[first..=last]));
+                l.IASetVertexBuffers(first as u32, Some(views));
             }
+            self.input_any_uploaded = self.input_copies.iter().any(|c| c.1.has_uploaded());
             if whole {
                 self.input_vertex = Some(vertex_key);
             }
@@ -7168,6 +7193,7 @@ impl State {
             self.input_copies.retain(|c| !c.0);
             let v = self.index;
             let Some(shadow) = self.memo.find(v.address, u64::from(v.size), Asker::Index) else {
+                self.input_any_uploaded = self.input_copies.iter().any(|c| c.1.has_uploaded());
                 return false;
             };
             shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Index, u64::from(v.size)));
@@ -7179,6 +7205,7 @@ impl State {
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
             self.input_copies.push((true, shadow, v.address, u64::from(v.size)));
+            self.input_any_uploaded = self.input_copies.iter().any(|c| c.1.has_uploaded());
             self.input_index = Some(index_key);
         }
         true
@@ -7269,10 +7296,12 @@ impl State {
         let epochs = || (list_id, list.indirect_epoch(), list.texture_writes(), list.rt_write_epoch());
         let sent_epochs = epochs();
         self.sent.visited = 0;
-        if compute || crate::cardzones::draws_by_pipeline() {
-            crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
-        } else {
-            crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
+        if crate::cardzones::on() {
+            if compute || crate::cardzones::draws_by_pipeline() {
+                crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
+            } else {
+                crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
+            }
         }
         let l = &list.list;
         if CAST_USE_DIRTY.get() {
@@ -7324,8 +7353,8 @@ impl State {
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != p.pso.as_raw() as usize {
-            let list_id = list.id();
+        let pso_raw = p.pso.as_raw() as usize;
+        if self.host_pipeline != pso_raw {
             if self.kept_list != list_id {
                 self.kept_list = list_id;
                 self.kept_ptrs.clear();
@@ -7335,7 +7364,7 @@ impl State {
             // SAFETY: an open list and a live pipeline. A PSO's first bind is
             // serialized across deferred list threads (`FirstBind`).
             let set_pipeline = || {
-                p.first_bind.run(p.pso.as_raw() as usize, || unsafe { l.SetPipelineState(&p.pso) })
+                p.first_bind.run(pso_raw, || unsafe { l.SetPipelineState(&p.pso) })
             };
             if let Some(trace) = &p.bind_trace {
                 let (bind, elapsed_us) = if compute {
@@ -7359,26 +7388,19 @@ impl State {
             } else {
                 set_pipeline();
             }
-            self.host_pipeline = p.pso.as_raw() as usize;
+            self.host_pipeline = pso_raw;
             if self.noted_pipelines.insert(self.host_pipeline) {
                 list.used_pipeline(&p.name);
             }
             // The title may release the pipeline before it submits the list.
             self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref());
         }
-        // Hoist per-draw invariant view-heap, live-serial, and epoch setup once
-        // across all stages (VS/MS + PS) instead of repeating it 2–3× per draw.
-        let (mut any_lists, mut any_promoted_srvs, mut any_promoted_views, mut any_promoted_cbvs) =
-            (false, false, false, false);
-        for s in &p.stages {
-            any_lists |= s.plan.lists;
-            any_promoted_srvs |= !s.promoted_srvs.is_empty();
-            any_promoted_views |= !s.promoted_table_srvs.is_empty()
-                || s.promoted_bundle.is_some()
-                || !s.promoted_table_uavs.is_empty()
-                || s.promoted_uav_bundle.is_some();
-            any_promoted_cbvs |= !s.promoted_cbvs.is_empty();
-        }
+        // Precomputed per-pipeline stage summary bits (`HostPipeline::bind_flags`)
+        // replace scanning `p.stages` on every draw.
+        let any_lists = p.bind_flags & crate::pipeline::host::BIND_LISTS != 0;
+        let any_promoted_srvs = p.bind_flags & crate::pipeline::host::BIND_PROMOTED_SRVS != 0;
+        let any_promoted_views = p.bind_flags & crate::pipeline::host::BIND_PROMOTED_VIEWS != 0;
+        let any_promoted_cbvs = p.bind_flags & crate::pipeline::host::BIND_PROMOTED_CBVS != 0;
         let list_ctx = if any_lists || any_promoted_views {
             match self.heaps[0] {
                 0 => None,
@@ -7395,14 +7417,14 @@ impl State {
                         };
                         let live = self.live.begin();
                         self.seen.begin(list, live);
-                        (heap, host, heap_key, staged_here, list.id(), self.live.serial())
+                        (heap, host, heap_key, staged_here, list_id, self.live.serial())
                     })
                 }
             }
         } else {
             None
         };
-        let hoisted_epochs = if any_lists || any_promoted_srvs || any_promoted_views || any_promoted_cbvs {
+        let hoisted_epochs = if p.bind_flags != 0 {
             let refresh_key = list.refresh_key();
             let indirect_epoch = sent_epochs.1;
             let stage_seq = crate::descriptor::stage::seq();
@@ -7412,15 +7434,23 @@ impl State {
             if any_promoted_srvs {
                 self.prepare_srv_cache(refresh_key, indirect_epoch, stage_seq);
             }
-            if let Some((_, _, heap_key, Some(_), list_id, live_serial)) = list_ctx {
-                self.staged_memo.sync(StagedScope {
-                    heap_key,
-                    list_id,
-                    live_serial,
-                    moved: crate::descriptor::stage::moved(),
-                    seq: stage_seq,
-                    published: crate::descriptor::stage::published(),
-                });
+            let need_stage_epochs = any_promoted_views || matches!(list_ctx, Some((_, _, _, Some(_), _, _)));
+            if need_stage_epochs {
+                let moved = crate::descriptor::stage::moved();
+                let published = crate::descriptor::stage::published();
+                if let Some((_, _, heap_key, Some(_), list_id, live_serial)) = list_ctx {
+                    self.staged_memo.sync(StagedScope {
+                        heap_key,
+                        list_id,
+                        live_serial,
+                        moved,
+                        seq: stage_seq,
+                        published,
+                    });
+                }
+                if any_promoted_views {
+                    self.prepare_table_srv_cache_with(refresh_key, stage_seq, moved, published);
+                }
             }
             if any_promoted_cbvs {
                 self.prepare_cbv_cache(refresh_key, indirect_epoch, stage_seq);
@@ -7433,9 +7463,8 @@ impl State {
         let promoted_cache_on = promoted_stage_cache_enabled() && !crate::shows::stale_any();
         #[cfg(not(feature = "diagnostics"))]
         let promoted_cache_on = promoted_stage_cache_enabled();
-        let pso_raw = p.pso.as_raw() as usize;
         let mut writes_buffers = false;
-        for stage in &p.stages {
+        for (stage_idx, stage) in p.stages.iter().enumerate() {
             let t = stage.translated();
             let plan = &stage.plan;
             // Diagnostics, with the fed heap's check: what the stage's roots
@@ -7529,7 +7558,11 @@ impl State {
             if stage_cache_eligible
                 && let Some((refresh_key, indirect_epoch, stage_seq)) = hoisted_epochs
             {
-                let texture_writes = list.texture_writes();
+                let texture_writes = if stage_idx == 0 && !plan.lists && !plan.memory {
+                    sent_epochs.2
+                } else {
+                    list.texture_writes()
+                };
                 let epoch = self.promoted_stage_cache.begin_stage(PromotedStageEpoch {
                     list_id: refresh_key.0,
                     refresh_epoch: refresh_key.1,
@@ -7588,11 +7621,13 @@ impl State {
                         once!("draw: dropped, a stage binds promoted table SRVs without a bound view heap");
                         return false;
                     };
-                    self.seen.textures_now(list);
-                    if let Some((refresh_key, _, stage_seq)) = hoisted_epochs {
-                        let moved = crate::descriptor::stage::moved();
-                        self.staged_memo.observe_move(moved);
-                        self.prepare_table_srv_cache(refresh_key, stage_seq, moved);
+                    if stage_idx > 0 || plan.lists {
+                        self.seen.textures_now(list);
+                        if let Some((refresh_key, _, stage_seq)) = hoisted_epochs {
+                            let moved = crate::descriptor::stage::moved();
+                            self.staged_memo.observe_move(moved);
+                            self.prepare_table_srv_cache(refresh_key, stage_seq, moved);
+                        }
                     }
                     for &(shift_idx, table_slot, entry, encoded_shape, param) in &stage.promoted_table_srvs {
                         let mut steady = true;
@@ -10736,8 +10771,12 @@ impl State {
     }
 
     fn prepare_table_srv_cache(&mut self, refresh: (u64, u64), seq: u64, moved: u64) {
+        self.prepare_table_srv_cache_with(refresh, seq, moved, crate::descriptor::stage::published());
+    }
+
+    #[inline]
+    fn prepare_table_srv_cache_with(&mut self, refresh: (u64, u64), seq: u64, moved: u64, published: u64) {
         let key = (refresh.0, refresh.1, seq, self.seen.objects_emptied, moved);
-        let published = crate::descriptor::stage::published();
         let changed = self.table_srv_cache_key != key;
         if changed || self.placeholder_epoch != published {
             // Earlier draws and bundles still name the old slots. Only drop

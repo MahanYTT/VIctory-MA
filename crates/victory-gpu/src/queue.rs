@@ -563,10 +563,12 @@ impl Ahead {
     }
 }
 
-/// Drains a [`crate::list::ThinBatch`] on `victory-submit-ahead`, detaches its
-/// translated back-lists, hands DLSS-FG inputs over, drops the recordings so
-/// their empty back shells return to the pool, and executes the submission.
-pub(crate) fn run_thin_ahead(queue_addr: usize, batch: crate::list::ThinBatch) {
+/// Drains a [`crate::list::ThinBatch`] on `victory-thin-drain`, detaches its
+/// translated back-lists, hands DLSS-FG inputs over, and drops the recordings
+/// so their empty back shells return to the pool — returning the ready
+/// [`Ahead`] for `victory-submit-ahead` to execute concurrently with the next
+/// batch's thin drain.
+pub(crate) fn prepare_thin_ahead(queue_addr: usize, batch: crate::list::ThinBatch) -> Ahead {
     let this = queue_addr as This;
     let (made, keep) = crate::list::thin_finish_submitted(batch);
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
@@ -579,7 +581,7 @@ pub(crate) fn run_thin_ahead(queue_addr: usize, batch: crate::list::ThinBatch) {
     let ahead = Ahead::take(this, &made);
     crate::dlssfg::submitted(&made);
     drop(keep);
-    ahead.run();
+    ahead
 }
 
 /// Keep the fast path in `release_held` in sync with every source of waits,

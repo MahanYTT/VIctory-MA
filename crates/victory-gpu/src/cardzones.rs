@@ -121,7 +121,7 @@ fn times_init(on: &OnceLock<bool>) -> bool {
 
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
-fn on() -> bool {
+pub(crate) fn on() -> bool {
     victory_tracy::ON || times()
 }
 
