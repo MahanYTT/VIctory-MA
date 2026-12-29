@@ -998,6 +998,7 @@ fn sweep() {
     crate::poolheap::trim_layouts();
     crate::heaps::trim_idle_card_spare();
     crate::ownedslab::sweep();
+    crate::copyslab::warm();
     trim_idle_bind_spares();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
@@ -2377,6 +2378,20 @@ fn hitch_threshold_us() -> u64 {
 /// workers, the texture thread, the frame pacer. The layer's other
 /// threads (pipeline compiles, writers, watchers, the window) do not call
 /// it.
+static ON_WINDOW_ACTIVATE: OnceLock<fn(bool)> = OnceLock::new();
+static ON_HOST_ABORT: OnceLock<fn()> = OnceLock::new();
+
+/// Registers a callback fired whenever the presentation window gains (`true`)
+/// or loses (`false`) foreground activation.
+pub fn on_window_activate(handler: fn(bool)) {
+    let _ = ON_WINDOW_ACTIVATE.set(handler);
+}
+
+/// Registers a callback fired right before a fatal GPU abort.
+pub fn on_host_abort(handler: fn()) {
+    let _ = ON_HOST_ABORT.set(handler);
+}
+
 pub(crate) fn frame_thread() {
     if let Some(start) = ON_FRAME_THREAD.get() {
         start();
@@ -2513,6 +2528,9 @@ fn finish_failure(host: Option<&Host>, (mut text, removed): (String, bool)) -> !
     if removed && let Some(config) = vkd3d_reports_faults() {
         tracing::error!("device removal: the process ends in 6 s, after vkd3d-proton's fault report (VKD3D_CONFIG={config})");
         std::thread::sleep(std::time::Duration::from_secs(6));
+    }
+    if let Some(cleanup) = ON_HOST_ABORT.get() {
+        cleanup();
     }
     match ON_FAILURE.get() {
         Some(report) => report(&text),
@@ -3147,8 +3165,13 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             tracing::info!(min = o1.WaveLaneCountMin, max, "host device: wave lanes");
         }
         if policy.vendor == crate::vendor::Vendor::Nvidia {
-            if usage.needs_streamline(crate::xefg::on()) {
+            if usage.needs_streamline(crate::xefg::on()) && crate::dlssfg::asked_dlss_streamline() {
                 crate::streamline::init(&device);
+            } else if usage.needs_streamline(crate::xefg::on()) {
+                tracing::info!(
+                    "Streamline: skipped at startup because DLSS Frame Generation is off \
+                     (set VICTORY_STREAMLINE=1 to pre-load Streamline for live FG toggling)"
+                );
             }
             #[cfg(feature = "aftermath")]
             crate::aftermath::initialize(&device);
@@ -3188,6 +3211,7 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             Type: D3D12_COMMAND_LIST_TYPE_COPY,
             ..Default::default()
         })?;
+        let _ = crate::nvapi::notify_out_of_band_queue(&copy_queue, crate::nvapi::OutOfBandQueue::Ignore);
         let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
@@ -3431,6 +3455,7 @@ const DIRTY_READBACKS: u32 = 1 << 23;
 const DIRTY_LAND_BACKS: u32 = 1 << 24;
 const DIRTY_BUDGET_ZEROED: u32 = 1 << 25;
 const DIRTY_DEFERRED: u32 = 1 << 26;
+const DIRTY_PLANES: u32 = 1 << 27;
 
 /// A mask can add a second field to one already marked by this recording.
 /// Only skip the atomic update when *all* the requested fields are dirty.
@@ -3505,11 +3530,14 @@ pub(crate) struct HostList {
     /// The twins of depth textures the list's commands name
     /// ([`HostList::holds_twin`]), by twin.
     twins: Mutex<FastMap<usize, std::sync::Arc<crate::resource::Twin>>>,
-    /// The pass that draws a depth plane's twin into the plane was
-    /// recorded and left the list with its own heap, graphics root
-    /// signature, pipeline, target, viewport, scissor and topology
-    /// ([`HostList::pass_state_left`]).
-    pass_state: std::sync::atomic::AtomicBool,
+    /// The pass that draws a depth plane's twin into the plane (or an
+    /// occlusion-box flush) left the list with its own state
+    /// (`PASS_NONE` / `PASS_OWN_HEAP` / `PASS_HEAPS_KEPT`).
+    pass_state: std::sync::atomic::AtomicU8,
+    /// `PlaneRing` of the title view heap currently bound on this host list,
+    /// cleared whenever a foreign pass binds another descriptor heap or the
+    /// list is reset (`VICTORY_PLANE_MAIN_HEAP`).
+    views_bound: Mutex<Option<std::sync::Arc<PlaneRing>>>,
     /// How often the last use of a texture the list names changed
     /// ([`HostList::uses_key`]), and how often to one that writes it
     /// ([`HostList::texture_writes`]).
@@ -4240,13 +4268,196 @@ float plane(float4 p : SV_Position) : SV_Depth {
 }
 "#;
 
-/// Views of twins the pass reads, in a heap of ours used as a ring.
-/// One SRV covers the full mip/slice range of a `record_plane_pass` call (instead of
-/// one per slice*mip), and 2048 slots provide deep headroom across in-flight lists (`late_most()`).
-const PLANE_VIEWS: u32 = 2048;
+/// Views of twins the pass reads, in a ring carved from the title's bound
+/// view heap (`VICTORY_PLANE_MAIN_HEAP`) or the fallback pass heap.
+/// One SRV covers the full mip/slice range of a `record_plane_pass` call, so
+/// 256 slots hold up to 256 concurrent depth-twin passes per heap without
+/// switching descriptor heaps.
+pub(crate) const PLANE_VIEWS: u32 = 256;
 
-/// What the pass draws with: the heap of its views of twins, and per kind
-/// of twin (16-bit steps or floats) and depth format the root signature
+const SLOT_FREE: u64 = 0;
+const SLOT_HELD: u64 = u64::MAX;
+
+#[inline]
+fn slot_free(until: u64, finished: u64) -> bool {
+    until == SLOT_FREE || (until != SLOT_HELD && until <= finished)
+}
+
+struct PlaneSlots {
+    until: [u64; PLANE_VIEWS as usize],
+    next: usize,
+}
+
+impl Default for PlaneSlots {
+    fn default() -> Self {
+        Self {
+            until: [SLOT_FREE; PLANE_VIEWS as usize],
+            next: 0,
+        }
+    }
+}
+
+impl PlaneSlots {
+    fn take_one(&mut self, finished: u64) -> Option<u16> {
+        let ring = self.until.len();
+        for k in 0..ring {
+            let at = (self.next + k) % ring;
+            if slot_free(self.until[at], finished) {
+                self.until[at] = SLOT_HELD;
+                self.next = (at + 1) % ring;
+                return Some(at as u16);
+            }
+        }
+        None
+    }
+
+    fn let_go(&mut self, slot: u16, until: u64) {
+        self.until[usize::from(slot)] = until;
+    }
+}
+
+/// Fence-tracked 256-slot descriptor ring for depth-plane passes.
+pub(crate) struct PlaneRing {
+    heap: ID3D12DescriptorHeap,
+    cpu: usize,
+    gpu: u64,
+    slots: Mutex<PlaneSlots>,
+}
+
+// SAFETY: D3D12 descriptor heaps and handles are free-threaded; slot state is
+// guarded by `slots`.
+unsafe impl Send for PlaneRing {}
+// SAFETY: as above.
+unsafe impl Sync for PlaneRing {}
+
+impl PlaneRing {
+    pub(crate) fn new(heap: ID3D12DescriptorHeap, cpu: usize, gpu: u64) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            heap,
+            cpu,
+            gpu,
+            slots: Mutex::new(PlaneSlots::default()),
+        })
+    }
+
+    fn take_one(&self, finished: u64) -> Option<u16> {
+        self.slots.lock().unwrap_or_else(|e| e.into_inner()).take_one(finished)
+    }
+
+    fn let_go(&self, slot: u16, until: u64) {
+        self.slots.lock().unwrap_or_else(|e| e.into_inner()).let_go(slot, until);
+    }
+}
+
+struct RingLease {
+    ring: std::sync::Arc<PlaneRing>,
+    slot: u16,
+}
+
+struct OverflowLease {
+    heap: ID3D12DescriptorHeap,
+    cpu: usize,
+    gpu: u64,
+}
+
+enum PlaneLease {
+    Main(RingLease),
+    PassRing(RingLease),
+    Overflow(OverflowLease),
+}
+
+impl PlaneLease {
+    fn take_one(
+        main_ring: Option<&std::sync::Arc<PlaneRing>>,
+        pass_ring: &std::sync::Arc<PlaneRing>,
+        finished: u64,
+        device: &ID3D12Device,
+    ) -> windows::core::Result<Self> {
+        if let Some(ring) = main_ring
+            && let Some(slot) = ring.take_one(finished)
+        {
+            return Ok(Self::Main(RingLease {
+                ring: ring.clone(),
+                slot,
+            }));
+        }
+        if let Some(slot) = pass_ring.take_one(finished) {
+            return Ok(Self::PassRing(RingLease {
+                ring: pass_ring.clone(),
+                slot,
+            }));
+        }
+        // SAFETY: plain shader-visible descriptor heap creation.
+        let heap: ID3D12DescriptorHeap = unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })?
+        };
+        // SAFETY: live descriptor heap.
+        let (cpu, gpu) = unsafe {
+            (
+                heap.GetCPUDescriptorHandleForHeapStart().ptr,
+                heap.GetGPUDescriptorHandleForHeapStart().ptr,
+            )
+        };
+        Ok(Self::Overflow(OverflowLease { heap, cpu, gpu }))
+    }
+
+    #[inline]
+    fn keeps_title_heap(&self) -> bool {
+        matches!(self, Self::Main(_))
+    }
+
+    #[inline]
+    fn heap(&self) -> &ID3D12DescriptorHeap {
+        match self {
+            Self::Main(r) | Self::PassRing(r) => &r.ring.heap,
+            Self::Overflow(o) => &o.heap,
+        }
+    }
+
+    #[inline]
+    fn handles(&self, step: u32) -> (usize, u64) {
+        match self {
+            Self::Main(r) | Self::PassRing(r) => (
+                r.ring.cpu + (u32::from(r.slot) * step) as usize,
+                r.ring.gpu + u64::from(u32::from(r.slot) * step),
+            ),
+            Self::Overflow(o) => (o.cpu, o.gpu),
+        }
+    }
+}
+
+struct PlaneViews {
+    lease: PlaneLease,
+    sent: u64,
+    _resources: [ID3D12Resource; 2],
+}
+
+impl Drop for PlaneViews {
+    fn drop(&mut self) {
+        if let PlaneLease::Main(lease) | PlaneLease::PassRing(lease) = &self.lease {
+            lease.ring.let_go(lease.slot, self.sent);
+        }
+    }
+}
+
+const PASS_NONE: u8 = 0;
+const PASS_OWN_HEAP: u8 = 1;
+const PASS_HEAPS_KEPT: u8 = 2;
+
+/// State left on a host list by an internal pass (`HostList::twin_out` or
+/// batched occlusion-box flush).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PassLeft {
+    Nothing,
+    OwnHeap,
+    HeapsKept,
+}
+
 /// Format-independent compiled shaders and root signature shared by all
 /// [`PlanePass`] depth pipelines so FXC `D3DCompile` runs only once.
 struct PlaneShared {
@@ -4256,13 +4467,12 @@ struct PlaneShared {
     ps_floats: Vec<u8>,
 }
 
-/// and pipeline, made when first needed (`None`: the host refused).
+/// What the pass draws with: its fallback descriptor ring, and per kind of
+/// twin (16-bit steps or floats) and depth format the root signature and
+/// pipeline, made when first needed (`None`: the host refused).
 struct PlanePass {
-    views: ID3D12DescriptorHeap,
-    cpu: usize,
-    gpu: u64,
+    ring: std::sync::Arc<PlaneRing>,
     step: u32,
-    next: AtomicU32,
     shared: OnceLock<Option<PlaneShared>>,
     made: Mutex<Vec<(bool, i32, Option<PlanePipeline>)>>,
 }
@@ -4292,12 +4502,11 @@ fn plane_pass() -> Option<&'static PlanePass> {
                     NodeMask: 0,
                 })
                 .ok()?;
+            let cpu = views.GetCPUDescriptorHandleForHeapStart().ptr;
+            let gpu = views.GetGPUDescriptorHandleForHeapStart().ptr;
             Some(PlanePass {
-                cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
-                gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
+                ring: PlaneRing::new(views, cpu, gpu),
                 step: host.device.GetDescriptorHandleIncrementSize(kind),
-                views,
-                next: AtomicU32::new(0),
                 shared: OnceLock::new(),
                 made: Mutex::default(),
             })
@@ -4476,9 +4685,11 @@ fn record_plane_pass(
     list: &ID3D12GraphicsCommandList,
     depth: &ID3D12Resource,
     plane: &ID3D12Resource,
-) {
+    ring: Option<&std::sync::Arc<PlaneRing>>,
+    finished: u64,
+) -> Option<PlaneViews> {
     let (Some(host), Some(pass)) = (host(), plane_pass()) else {
-        return;
+        return None;
     };
     // SAFETY: live resources.
     let (of, twin) = unsafe { (depth.GetDesc(), plane.GetDesc()) };
@@ -4492,18 +4703,25 @@ fn record_plane_pass(
         typed => typed,
     });
     let Some((root, pipeline)) = pass.pipeline(steps, format) else {
-        return;
+        return None;
     };
     let slice_count = u32::from(of.DepthOrArraySize);
     let mip_count = u32::from(of.MipLevels);
     let twin_slices = u32::from(twin.DepthOrArraySize);
     let twin_mips = u32::from(twin.MipLevels);
     if slice_count == 0 || mip_count == 0 || twin_slices == 0 || twin_mips == 0 {
-        return;
+        return None;
     }
     // Create ONE full-range Texture2DArray SRV for this pass and select (mip, slice)
     // via 32-bit root constants, eliminating per-subresource SRV writes and table binds.
-    let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
+    // Prefer a slot in the title's bound view heap (`PlaneLease::Main`) so the GPU
+    // never pays a `SetDescriptorHeaps` pipeline flush.
+    let lease = match PlaneLease::take_one(ring, &pass.ring, finished, &host.device) {
+        Ok(lease) => lease,
+        Err(e) => {
+            fail(format_args!("depth planes: no heap for overflow view ({e})"));
+        }
+    };
     let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT(if steps { 57 } else { 41 }),
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
@@ -4518,19 +4736,18 @@ fn record_plane_pass(
             },
         },
     };
-    let cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
-        ptr: pass.cpu + (slot * pass.step) as usize,
-    };
-    let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
-        ptr: pass.gpu + u64::from(slot * pass.step),
-    };
+    let (view_cpu, view_gpu) = lease.handles(pass.step);
+    let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: view_cpu };
+    let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: view_gpu };
     // Hoist invariant heap/root/pipeline/SRV/topology setup outside the slice*mip loop.
-    // SAFETY: an open list, a slot of our heap, and live pass/resource objects.
+    // SAFETY: an open list, a leased slot of our heap/ring, and live pass/resource objects.
     unsafe {
         host.device
             .CreateShaderResourceView(plane, Some(&view), cpu);
         crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
-        list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        if !lease.keeps_title_heap() {
+            list.SetDescriptorHeaps(&[Some(lease.heap().clone())]);
+        }
         list.SetGraphicsRootSignature(&root);
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
@@ -4582,6 +4799,11 @@ fn record_plane_pass(
             crate::resource::PLANES[0].fetch_add(1, Ordering::Relaxed);
         }
     }
+    Some(PlaneViews {
+        lease,
+        sent: SLOT_FREE,
+        _resources: [depth.clone(), plane.clone()],
+    })
 }
 
 /// Records into `list` the copy of the subresources `sub` (a barrier's
@@ -7084,7 +7306,8 @@ struct Deferred {
     /// bindings can check these without scanning every refresh and fill.
     gpu_writes: Vec<(usize, usize)>,
     uploads: Vec<ID3D12Resource>,
-    /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
+    pooled_uploads: Vec<PooledUpload>,
+    /// The bytes of `uploads` and `pooled_uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
     /// descriptor heaps): the title may release its objects before it
@@ -7149,6 +7372,15 @@ struct Deferred {
     /// for (`crate::list`'s cut at such a write): its submission signals
     /// the host queue's fence right behind it ([`Host::submit`]).
     ends_at_write: bool,
+    /// Leased descriptor-ring views held for depth-plane passes recorded on
+    /// this list (`VICTORY_PLANE_MAIN_HEAP`).
+    planes: Vec<PlaneViews>,
+}
+
+fn planes_sent(deferred: &mut Deferred, number: u64) {
+    for held in &mut deferred.planes {
+        held.sent = held.sent.max(number);
+    }
 }
 
 /// Batched handle for deduplicating COM `keep` and boxed `hold` items under
@@ -7222,6 +7454,92 @@ impl DeferredRefreshBatch<'_> {
     }
 }
 
+const UPLOAD_POOL_MIN: u64 = 64 * 1024;
+const UPLOAD_POOL_MAX: u64 = 32 * 1024 * 1024;
+const UPLOAD_POOL_BUCKETS: usize = 10; // 64 KiB .. 32 MiB
+const UPLOAD_POOL_MAX_PER_BUCKET: usize = 8;
+const UPLOAD_POOL_CAP_BYTES: u64 = 128 * 1024 * 1024;
+
+struct UploadPoolEntry {
+    buffer: ID3D12Resource,
+    mapped: usize,
+    cap: u64,
+}
+
+static UPLOAD_POOL_BUCKETS_LOCK: [Mutex<Vec<UploadPoolEntry>>; UPLOAD_POOL_BUCKETS] =
+    [const { Mutex::new(Vec::new()) }; UPLOAD_POOL_BUCKETS];
+static UPLOAD_POOL_BYTES: AtomicU64 = AtomicU64::new(0);
+
+struct PooledUpload {
+    buffer: Option<ID3D12Resource>,
+    mapped: usize,
+    cap: u64,
+}
+
+impl PooledUpload {
+    fn resource(&self) -> &ID3D12Resource {
+        self.buffer.as_ref().expect("live pooled upload")
+    }
+
+    fn mapped(&self) -> *mut u8 {
+        self.mapped as *mut u8
+    }
+}
+
+impl Drop for PooledUpload {
+    fn drop(&mut self) {
+        if let Some(buffer) = self.buffer.take() {
+            return_pooled_upload(buffer, self.mapped, self.cap);
+        }
+    }
+}
+
+#[inline]
+fn upload_bucket(size: u64) -> Option<(usize, u64)> {
+    if size == 0 || size > UPLOAD_POOL_MAX {
+        return None;
+    }
+    let cap = size.max(UPLOAD_POOL_MIN).next_power_of_two();
+    let idx = (cap.trailing_zeros() - UPLOAD_POOL_MIN.trailing_zeros()) as usize;
+    (idx < UPLOAD_POOL_BUCKETS).then_some((idx, cap))
+}
+
+fn take_pooled_upload(host: &Host, pool: Pool, size: u64) -> Option<PooledUpload> {
+    let (idx, cap) = upload_bucket(size)?;
+    if let Some(entry) = UPLOAD_POOL_BUCKETS_LOCK[idx]
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop()
+    {
+        UPLOAD_POOL_BYTES.fetch_sub(entry.cap, Ordering::Relaxed);
+        return Some(PooledUpload { buffer: Some(entry.buffer), mapped: entry.mapped, cap: entry.cap });
+    }
+    let (buffer, data) = host.upload_buffer(pool, cap)?;
+    name(&buffer, || format!("pooled upload {cap:#x}"));
+    Some(PooledUpload { buffer: Some(buffer), mapped: data as usize, cap })
+}
+
+fn return_pooled_upload(buffer: ID3D12Resource, mapped: usize, cap: u64) {
+    let Some((idx, bucket_cap)) = upload_bucket(cap) else {
+        return;
+    };
+    if bucket_cap != cap || mapped == 0 || !crate::perf_flags::upload_pool() {
+        return;
+    }
+    if UPLOAD_POOL_BYTES.load(Ordering::Relaxed).saturating_add(cap) > UPLOAD_POOL_CAP_BYTES {
+        return;
+    }
+    let mut bucket = UPLOAD_POOL_BUCKETS_LOCK[idx].lock().unwrap_or_else(|e| e.into_inner());
+    if bucket.len() < UPLOAD_POOL_MAX_PER_BUCKET {
+        let prev = UPLOAD_POOL_BYTES.fetch_add(cap, Ordering::Relaxed);
+        if prev.saturating_add(cap) <= UPLOAD_POOL_CAP_BYTES {
+            bucket.push(UploadPoolEntry { buffer, mapped, cap });
+            return;
+        }
+        UPLOAD_POOL_BYTES.fetch_sub(cap, Ordering::Relaxed);
+    }
+}
+
 impl Deferred {
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
@@ -7230,6 +7548,15 @@ impl Deferred {
         ALIVE[7].fetch_add(size, Ordering::Relaxed);
         self.upload_bytes += size;
         self.uploads.push(buffer);
+    }
+
+    /// Holds a pooled mapped upload buffer until the list finishes and resets,
+    /// returning it to [`UPLOAD_POOL_BUCKETS_LOCK`] on drop.
+    fn hold_pooled_upload(&mut self, pooled: PooledUpload, cap: u64) {
+        ALIVE[6].fetch_add(1, Ordering::Relaxed);
+        ALIVE[7].fetch_add(cap, Ordering::Relaxed);
+        self.upload_bytes += cap;
+        self.pooled_uploads.push(pooled);
     }
 }
 
@@ -7274,6 +7601,7 @@ impl Deferred {
             copies,
             gpu_writes,
             uploads,
+            pooled_uploads,
             upload_bytes,
             kept,
             kept_ids,
@@ -7296,11 +7624,14 @@ impl Deferred {
             #[cfg(feature = "diagnostics")]
             fed_reads,
             ends_at_write,
+            planes,
         } = self;
-        if !uploads.is_empty() {
-            ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
+        let total_uploads = uploads.len() + pooled_uploads.len();
+        if total_uploads != 0 {
+            ALIVE[6].fetch_sub(total_uploads as u64, Ordering::Relaxed);
             ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
             uploads.reuse();
+            pooled_uploads.reuse();
             *upload_bytes = 0;
         } else if *upload_bytes != 0 {
             ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
@@ -7329,6 +7660,7 @@ impl Deferred {
         #[cfg(feature = "diagnostics")]
         fed_reads.reuse();
         *ends_at_write = false;
+        planes.clear();
     }
 }
 
@@ -7390,7 +7722,7 @@ impl<K, S: Default> Reuse for std::collections::HashSet<K, S> {
 
 impl Drop for Deferred {
     fn drop(&mut self) {
-        ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
+        ALIVE[6].fetch_sub((self.uploads.len() + self.pooled_uploads.len()) as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
     }
 }
@@ -10981,7 +11313,8 @@ impl Host {
                 entries: Mutex::default(),
                 away: Mutex::default(),
                 twins: Mutex::default(),
-                pass_state: std::sync::atomic::AtomicBool::new(false),
+                pass_state: std::sync::atomic::AtomicU8::new(PASS_NONE),
+                views_bound: Mutex::new(None),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
                 behind: OnceLock::new(),
@@ -11244,7 +11577,7 @@ impl Host {
                     to: &send.copy.buffer,
                     from: &send.upload,
                     offset: send.offset,
-                    at: 0,
+                    at: send.dst_at,
                     len: send.len,
                 })
                 .collect();
@@ -11292,7 +11625,7 @@ impl Host {
                 order_uav_inputs(&list, owned.iter().map(|send| &send.copy.buffer));
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
-                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
+                    list.CopyBufferRegion(&send.copy.buffer, send.dst_at, &send.upload, send.offset, send.len);
                 }
                 if !ahead {
                     // Coalesced into the submission's `ExecuteCommandLists` batch:
@@ -15082,8 +15415,11 @@ impl Host {
                         }
                     }
                 }
-                if list.has_dirty(DIRTY_BACKS | DIRTY_WRITES | DIRTY_ENDS_AT_WRITE) {
-                    let deferred = list.deferred();
+                if list.has_dirty(DIRTY_BACKS | DIRTY_WRITES | DIRTY_ENDS_AT_WRITE | DIRTY_PLANES) {
+                    let mut deferred = list.deferred();
+                    if !deferred.planes.is_empty() {
+                        planes_sent(&mut deferred, this_submission);
+                    }
                     backs.extend(deferred.backs.iter().filter_map(|&(_, at, [row, rows, pitch])| {
                         if row == 0 || rows == 0 {
                             return None;
@@ -15983,7 +16319,8 @@ impl HostList {
         if dirty & DIRTY_TWINS != 0 {
             self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
-        self.pass_state.store(false, Ordering::Relaxed);
+        self.pass_state.store(PASS_NONE, Ordering::Relaxed);
+        self.views_unbound();
         if dirty & DIRTY_PIPELINES != 0 {
             self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
@@ -16073,7 +16410,7 @@ impl HostList {
             self.has_occlusion_boxes.store(true, Ordering::Relaxed);
         }
         if flushed {
-            self.pass_state.store(true, Ordering::Relaxed);
+            self.pass_left(true);
         }
         flushed
     }
@@ -16112,7 +16449,7 @@ impl HostList {
             self.has_occlusion_boxes.store(true, Ordering::Relaxed);
         }
         if flushed {
-            self.pass_state.store(true, Ordering::Relaxed);
+            self.pass_left(true);
         }
         (absorbed, flushed)
     }
@@ -16667,6 +17004,10 @@ impl HostList {
             });
             return;
         }
+        let ring = crate::perf_flags::plane_main_heap()
+            .then(|| self.bound_ring())
+            .flatten();
+        let mut heaps_kept = false;
         crate::query::outside(self, || {
             let [mut write, mut back] = crate::barriers::depth_written(depth);
             if sub != crate::barriers::WHOLE {
@@ -16676,19 +17017,76 @@ impl HostList {
             crate::barriers::record_textures(&self.list, &[write]);
             self.own_use(plane, PIXEL_SHADER_RESOURCE);
             crate::draw::reset_vrs_1x1(&self.list7);
-            record_plane_pass(range, &self.list, &depth.texture, &plane.texture);
+            if let Some(held) = record_plane_pass(
+                range,
+                &self.list,
+                &depth.texture,
+                &plane.texture,
+                ring.as_ref(),
+                FINISHED.load(Ordering::Acquire),
+            ) {
+                heaps_kept = held.lease.keeps_title_heap();
+                let mut deferred = self.deferred();
+                let heap = held.lease.heap();
+                if deferred.kept_ids.insert(heap.as_raw() as usize)
+                    && let Ok(object) = heap.cast::<windows::core::IUnknown>()
+                {
+                    deferred.kept.push(object);
+                }
+                deferred.planes.push(held);
+                drop(deferred);
+                self.mark_dirty(DIRTY_PLANES | DIRTY_DEFERRED);
+            }
             self.own_use(plane, UNORDERED_ACCESS);
             crate::barriers::record_textures(&self.list, &[back]);
         });
-        self.pass_state.store(true, Ordering::Relaxed);
+        self.pass_left(heaps_kept);
     }
 
-    /// Before a draw or dispatch sets anything on the list: whether the
-    /// list holds the state of the pass that draws a depth plane's twin
-    /// into the plane ([`HostList::twin_out`]), which the caller replaces
-    /// with the title's.
-    pub(crate) fn pass_state_left(&self) -> bool {
-        self.pass_state.load(Ordering::Relaxed) && self.pass_state.swap(false, Ordering::Relaxed)
+    fn pass_left(&self, heaps_kept: bool) {
+        if heaps_kept {
+            // Only upgrade from PASS_NONE -> PASS_HEAPS_KEPT; never overwrite
+            // PASS_OWN_HEAP if an earlier pass already switched descriptor heaps.
+            let _ = self.pass_state.compare_exchange(
+                PASS_NONE,
+                PASS_HEAPS_KEPT,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        } else {
+            self.views_unbound();
+            self.pass_state.store(PASS_OWN_HEAP, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn note_views_bound(&self, ring: Option<std::sync::Arc<PlaneRing>>) {
+        *self.views_bound.lock().unwrap_or_else(|e| e.into_inner()) = ring;
+    }
+
+    pub(crate) fn views_unbound(&self) {
+        let mut g = self.views_bound.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_some() {
+            *g = None;
+        }
+    }
+
+    pub(crate) fn bound_ring(&self) -> Option<std::sync::Arc<PlaneRing>> {
+        self.views_bound.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Before a draw or dispatch sets anything on the list: what state an
+    /// internal pass (`HostList::twin_out` or occlusion-box flush) left on the
+    /// list, which the caller replaces with the title's.
+    pub(crate) fn pass_state_left(&self) -> PassLeft {
+        let state = self.pass_state.load(Ordering::Relaxed);
+        if state == PASS_NONE {
+            return PassLeft::Nothing;
+        }
+        match self.pass_state.swap(PASS_NONE, Ordering::Relaxed) {
+            PASS_HEAPS_KEPT => PassLeft::HeapsKept,
+            PASS_OWN_HEAP => PassLeft::OwnHeap,
+            _ => PassLeft::Nothing,
+        }
     }
 
     /// At submission, take this list's card fills and note what they read.
@@ -16795,13 +17193,15 @@ impl HostList {
             let deferred = self.deferred();
             if !(deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
+                && deferred.pooled_uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.copies_held.is_empty()
                 && deferred.held.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()
-                && deferred.at_close.is_empty())
+                && deferred.at_close.is_empty()
+                && deferred.planes.is_empty())
             {
                 return false;
             }
@@ -17281,10 +17681,18 @@ impl HostList {
     }
 
     /// A mapped upload buffer of `size` bytes, alive until the list is
-    /// reset.
-    ///
-    /// shortcut: one buffer per copy; pool them once uploads are frequent.
+    /// reset. Reuses GPU-idle bucketed buffers via `VICTORY_UPLOAD_POOL`
+    /// (default on) when `size` fits in a pool bucket (<= 32 MiB).
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        if crate::perf_flags::upload_pool()
+            && let Some(pooled) = take_pooled_upload(host, Pool::Upload, size)
+        {
+            let buffer = pooled.resource().clone();
+            let data = pooled.mapped();
+            let cap = pooled.cap;
+            self.deferred_mut().hold_pooled_upload(pooled, cap);
+            return Some((buffer, data));
+        }
         let (buffer, data) = host.upload_buffer(Pool::Upload, size)?;
         name(&buffer, || format!("list upload {size:#x}"));
         self.deferred_mut().hold_upload(buffer.clone(), size);
@@ -18308,8 +18716,10 @@ impl Batch {
                 let times = std::sync::Arc::new([const { std::sync::atomic::AtomicU64::new(0) }; 3]);
                 let n = self.refreshes.len() as u64;
                 let items = std::mem::take(&mut self.refreshes);
+                let total_bytes: usize = items.iter().map(|r| r.to.saturating_sub(r.from)).sum();
+                let work = crate::shadow::Work::refreshes(items.len(), total_bytes);
                 let times_work = times.clone();
-                crate::shadow::wide_for_each(items, move |gathered| {
+                crate::shadow::wide_for_each_priced(work, items, move |gathered| {
                     let at = std::time::Instant::now();
                     copy(gathered);
                     let us = at.elapsed().as_micros() as u64;
@@ -18330,7 +18740,9 @@ impl Batch {
             #[cfg(not(feature = "diagnostics"))]
             {
                 let items = std::mem::take(&mut self.refreshes);
-                crate::shadow::wide_for_each(items, copy);
+                let total_bytes: usize = items.iter().map(|r| r.to.saturating_sub(r.from)).sum();
+                let work = crate::shadow::Work::refreshes(items.len(), total_bytes);
+                crate::shadow::wide_for_each_priced(work, items, copy);
             }
             let copied = bytes.swap(0, Ordering::Relaxed);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -21773,6 +22185,11 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
     #[cfg(windows)]
     if shown != 0 && hwnd as usize == shown && matches!(message, WM_ACTIVATE | WM_SIZE) {
         CHECK_FULLSCREEN.store(true, Ordering::Relaxed);
+        if message == WM_ACTIVATE {
+            if let Some(handler) = ON_WINDOW_ACTIVATE.get() {
+                handler((wparam & 0xFFFF) != WA_INACTIVE as usize);
+            }
+        }
     }
     if message == WM_APP_BORDERLESS && hwnd as usize == shown {
         if wparam == REFIT {

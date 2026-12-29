@@ -265,10 +265,12 @@ mod title_mem {
         imp::read_bytes(addr, &mut buf).then_some(buf)
     }
 
+    #[cfg(test)]
     pub(super) fn read_u8(addr: usize) -> Option<u8> {
         read_array::<1>(addr).map(|[b]| b)
     }
 
+    #[cfg(test)]
     pub(super) fn read_u32(addr: usize) -> Option<u32> {
         read_array::<4>(addr).map(u32::from_le_bytes)
     }
@@ -277,8 +279,43 @@ mod title_mem {
         read_array::<8>(addr).map(u64::from_le_bytes)
     }
 
-    pub(super) fn read_usize(addr: usize) -> Option<usize> {
-        read_array::<{ size_of::<usize>() }>(addr).map(usize::from_le_bytes)
+    /// Direct unaligned read for pointers known to be live title objects passed
+    /// to a hooked call (avoids kernel `VirtualQuery` + `ReadProcessMemory` VAD
+    /// lock contention on hot `SysDependency` worker paths).
+    ///
+    /// # Safety
+    /// Caller must ensure `addr..addr + N` belongs to a live, readable title object
+    /// whenever `addr` is a canonical non-null user-space address.
+    #[inline]
+    pub(super) unsafe fn read_live<T: Copy>(addr: usize) -> Option<T> {
+        let len = size_of::<T>();
+        if len == 0 || addr < MIN_VALID_ADDR {
+            return None;
+        }
+        let end = addr.checked_add(len)?;
+        if ((addr as u64) >> 47) != 0 || (((end - 1) as u64) >> 47) != 0 {
+            return None;
+        }
+        // SAFETY: caller guarantees live readable title object; canonical bounds checked.
+        Some(unsafe { (addr as *const T).read_unaligned() })
+    }
+
+    /// Reads a `u64` at `live_base - neg_offset`. When `live_base - neg_offset`
+    /// stays on the same 4 KiB page as the live `live_base` object, performs a
+    /// direct read (zero syscalls); only crosses into `read_u64` (`VirtualQuery`)
+    /// when `neg_offset` crosses a page boundary.
+    ///
+    /// # Safety
+    /// `live_base` must point to a currently mapped, readable title object.
+    #[inline]
+    pub(super) unsafe fn read_neg_u64_from_live(live_base: usize, neg_offset: usize) -> Option<u64> {
+        let addr = live_base.checked_sub(neg_offset)?;
+        if (live_base & 0xFFF) >= neg_offset && (addr & 0xFFF) <= 0xFF8 {
+            // SAFETY: `addr..addr+8` lies strictly within the same committed 4 KiB page as `live_base`.
+            unsafe { read_live::<u64>(addr) }
+        } else {
+            read_u64(addr)
+        }
     }
 
     pub(super) fn write_bytes(addr: usize, data: &[u8]) -> bool {
@@ -562,7 +599,8 @@ unsafe fn flag_at(context: usize) -> bool {
         unsafe { std::ptr::read_unaligned((context + at) as *const usize) }
     };
     let (set, behind) = (read_ptr(HOLD_SET), read_ptr(HOLD_BEHIND));
-    set != 0 && behind != 0 && title_mem::read_u8(behind).is_some_and(|b| b != 0)
+    // SAFETY: `behind` is a live boolean flag pointer owned by the view context when non-null.
+    set != 0 && behind != 0 && unsafe { title_mem::read_live::<u8>(behind) }.is_some_and(|b| b != 0)
 }
 
 unsafe extern "system" fn toggle_pressed(
@@ -949,15 +987,18 @@ mod camera_fade {
     }
 
     fn switch_effect(manager: usize) -> Option<u32> {
-        let mgr = title_mem::read_usize(manager)?;
+        // SAFETY: `MANAGER_AT` is the verified global pointer slot for the live camera manager.
+        let mgr = unsafe { title_mem::read_live::<usize>(manager) }?;
         if mgr == 0 {
             return None;
         }
-        let settings = title_mem::read_usize(mgr.checked_add(SETTINGS)?)?;
+        // SAFETY: `SETTINGS` (+0x30) is an inline pointer field of the live camera manager.
+        let settings = unsafe { title_mem::read_live::<usize>(mgr.checked_add(SETTINGS)?) }?;
         if settings == 0 {
             return None;
         }
-        title_mem::read_u32(settings.checked_add(SWITCH_EFFECT)?)
+        // SAFETY: `SWITCH_EFFECT` (+0x2b8) is an inline field of the live camera settings object.
+        unsafe { title_mem::read_live::<u32>(settings.checked_add(SWITCH_EFFECT)?) }
     }
 
     /// Emits the 31-byte Win64 stub replacing `mov byte [rsp+0x20], 0; call +0xb2cb00`:
@@ -994,7 +1035,10 @@ mod camera_fade {
         }
         let since = SINCE.load(Relaxed);
         let since = (since != NONE).then_some(since as u32);
-        let start = object.checked_add(START).and_then(title_mem::read_u32);
+        // SAFETY: `object` is the live camera object in `rsi` passed from the hooked fade site.
+        let start = object
+            .checked_add(START)
+            .and_then(|a| unsafe { title_mem::read_live::<u32>(a) });
         let switch = switch_effect(MANAGER_AT.load(Acquire));
         if let Some(start) = start
             && left_out(effect, switch, since, start)
@@ -1131,11 +1175,13 @@ mod pool {
         }
 
         fn aiming(&self) -> Option<bool> {
-            let manager = title_mem::read_usize(self.manager_at)?;
-            if manager == 0 || title_mem::read_u32(manager.checked_add(GROUP)?)? != POOL {
+            // SAFETY: `manager_at` is the verified global pointer slot for the camera manager.
+            let manager = unsafe { title_mem::read_live::<usize>(self.manager_at) }?;
+            // SAFETY: `GROUP` and `AIMING` are inline fields of the live camera manager.
+            if manager == 0 || unsafe { title_mem::read_live::<u32>(manager.checked_add(GROUP)?) }? != POOL {
                 return None;
             }
-            let aim = title_mem::read_u8(manager.checked_add(AIMING)?)?;
+            let aim = unsafe { title_mem::read_live::<u8>(manager.checked_add(AIMING)?) }?;
             Some(aim != 0)
         }
 
@@ -1374,26 +1420,51 @@ mod eye {
         if base == 0 {
             return;
         }
-        look_lift::note(binding, descriptor, entry, base, title_mem::read_u64);
-        match eye_push(binding, descriptor, base, title_mem::read_u64) {
-            EyePush::NoOffset(rule) => {
-                if LEFT_OUT.fetch_add(1, Relaxed) < LOGGED {
-                    tracing::info!(
-                        binding = format_args!("{binding:#x}"),
-                        "first person suite: skipped zero eye offset for dance context"
-                    );
+        // SAFETY: `entry` and `descriptor` are live objects passed directly into `PUSH`.
+        unsafe { look_lift::note_live(binding, descriptor, entry, base) };
+        // Hot-path filter: when not in an active dance zero-offset context (the
+        // 99.99% case), only a zero-valued `DESCRIPTOR` embedded inside a
+        // `RULE_CLASS` dance rule (`descriptor - 0x90/0xb0/0xd0`) can trigger
+        // `NoOffset`. Checking `descriptor` + same-page `RULE_CLASS` first avoids
+        // calling `VirtualQuery` + `ReadProcessMemory` on `binding - 0xf20/0xb68`
+        // across all `SysDependency` worker threads.
+        let need_eye_check = NO_OFFSET_RULE.load(Relaxed) != 0
+            || {
+                // SAFETY: `descriptor` is a live title descriptor object passed to `PUSH`.
+                let vtable = unsafe { title_mem::read_live::<u64>(descriptor) };
+                vtable == Some((base + DESCRIPTOR) as u64)
+                    && descriptor
+                        .checked_add(VALUE)
+                        // SAFETY: `VALUE` (+0x18) is an inline field of the verified `DESCRIPTOR` class.
+                        .and_then(|a| unsafe { title_mem::read_live::<u32>(a) })
+                        .is_some_and(|v| f32::from_bits(v) == 0.0)
+                    && RULE_VALUES.iter().any(|&at| {
+                        // SAFETY: `descriptor` is a live mapped object; same-page reads avoid syscalls.
+                        let vtable = unsafe { title_mem::read_neg_u64_from_live(descriptor, at) };
+                        vtable == Some((base + RULE_CLASS) as u64)
+                    })
+            };
+        if need_eye_check {
+            match eye_push(binding, descriptor, base, title_mem::read_u64) {
+                EyePush::NoOffset(rule) => {
+                    if LEFT_OUT.fetch_add(1, Relaxed) < LOGGED {
+                        tracing::info!(
+                            binding = format_args!("{binding:#x}"),
+                            "first person suite: skipped zero eye offset for dance context"
+                        );
+                    }
+                    if NO_OFFSET_RULE.swap(rule, Relaxed) == 0 {
+                        tracing::info!("first person suite: zero-offset dance context began");
+                    }
+                    return;
                 }
-                if NO_OFFSET_RULE.swap(rule, Relaxed) == 0 {
-                    tracing::info!("first person suite: zero-offset dance context began");
+                EyePush::Offset => {
+                    if NO_OFFSET_RULE.swap(0, Relaxed) != 0 {
+                        tracing::info!("first person suite: eye-offset context resumed");
+                    }
                 }
-                return;
+                EyePush::Other => {}
             }
-            EyePush::Offset => {
-                if NO_OFFSET_RULE.swap(0, Relaxed) != 0 {
-                    tracing::info!("first person suite: eye-offset context resumed");
-                }
-            }
-            EyePush::Other => {}
         }
         // SAFETY: verified title `PUSH` function called with its exact arguments.
         unsafe { std::mem::transmute::<usize, Push>(base + PUSH)(binding, descriptor, entry) };
@@ -1647,6 +1718,7 @@ mod look_lift {
         read(at.checked_add(MODEL_KEY)?).filter(|&key| key != 0)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn note(
         binding: usize,
         descriptor: usize,
@@ -1654,12 +1726,36 @@ mod look_lift {
         base: usize,
         read: impl Fn(usize) -> Option<u64>,
     ) {
-        let camera = binding.checked_sub(OFFSET).and_then(&read) == Some((base + CAMERA) as u64);
         let two_wheeler = entry
             .checked_add(ENTRY_NAME)
             .and_then(&read)
             .is_some_and(|name| name as u32 == TWO_WHEELER);
-        if camera && two_wheeler {
+        if !two_wheeler {
+            return;
+        }
+        let camera = binding.checked_sub(OFFSET).and_then(&read) == Some((base + CAMERA) as u64);
+        if camera {
+            DESCRIPTOR.store(descriptor, Relaxed);
+        }
+    }
+
+    /// Hot-path variant for `eye::push`: filters on the live `entry` name first
+    /// via a direct read and only performs the guarded negative-offset probe on
+    /// `binding - OFFSET` when `entry` actually names `TWO_WHEELER`.
+    ///
+    /// # Safety
+    /// `entry` must be a live title entry pointer (or null/unmapped sentinel < 0x10000).
+    pub(super) unsafe fn note_live(binding: usize, descriptor: usize, entry: usize, base: usize) {
+        let two_wheeler = entry
+            .checked_add(ENTRY_NAME)
+            // SAFETY: `entry` is a live title entry object passed into `PUSH`.
+            .and_then(|a| unsafe { title_mem::read_live::<u32>(a) })
+            .is_some_and(|name| name == TWO_WHEELER);
+        if !two_wheeler {
+            return;
+        }
+        if binding.checked_sub(OFFSET).and_then(title_mem::read_u64) == Some((base + CAMERA) as u64)
+        {
             DESCRIPTOR.store(descriptor, Relaxed);
         }
     }
@@ -1998,7 +2094,11 @@ mod gas_can {
             // SAFETY: verified title flag helper with original `info` argument.
             unsafe { std::mem::transmute::<usize, Flag>(base + FLAGS[index].0)(info) != 0 }
         };
-        let Some(raw_ped) = info.checked_add(8).and_then(title_mem::read_usize) else {
+        // SAFETY: `info` is a live title struct pointer passed straight into `FLAGS[index].0(info)`.
+        let Some(raw_ped) = info
+            .checked_add(8)
+            .and_then(|a| unsafe { title_mem::read_live::<usize>(a) })
+        else {
             return u8::from(call_orig());
         };
         let ped = raw_ped & !0xf;
@@ -2147,8 +2247,8 @@ mod gas_can {
 // ---------------------------------------------------------------------------
 
 mod phone_blend {
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::atomic::Ordering::{Acquire, Release};
+    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     use super::{Patched, call_rel32_target, title_mem};
     use crate::patch_util::{holds, matches_fnv64, within};
@@ -2172,6 +2272,7 @@ mod phone_blend {
 
     static TITLE_BUILD: AtomicUsize = AtomicUsize::new(0);
     static BASE: AtomicUsize = AtomicUsize::new(0);
+    static PATCHED: AtomicBool = AtomicBool::new(false);
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(super) struct Timed {
@@ -2198,26 +2299,33 @@ mod phone_blend {
             .then_some([way_in.on, way_in.curve])
     }
 
-    fn ease(base: usize, node: usize) -> Option<u32> {
-        if title_mem::read_usize(node)? != base + PAIR {
+    /// Inspects a freshly constructed `PAIR` node using direct live reads (zero
+    /// kernel syscalls on the 99.99% of non-phone `PAIR` nodes), only writing to
+    /// `way_out + OFF` once when the phone pair definition is matched.
+    ///
+    /// # Safety
+    /// `node` must be the live `PAIR` node just constructed by `TITLE_BUILD`.
+    unsafe fn ease(base: usize, node: usize) -> Option<u32> {
+        // SAFETY: `node` is the live constructed `PAIR` node; subsequent pointers are its fields.
+        if unsafe { title_mem::read_live::<usize>(node) }? != base + PAIR {
             return None;
         }
-        let def = title_mem::read_usize(node.checked_add(DEF)?)?;
-        if title_mem::read_usize(def)? != base + PAIR_DEF
-            || title_mem::read_u32(def.checked_add(NAME)?)? != PHONE
+        let def = unsafe { title_mem::read_live::<usize>(node.checked_add(DEF)?) }?;
+        if unsafe { title_mem::read_live::<usize>(def) }? != base + PAIR_DEF
+            || unsafe { title_mem::read_live::<u32>(def.checked_add(NAME)?) }? != PHONE
         {
             return None;
         }
-        let way_in = title_mem::read_usize(def.checked_add(WAY_IN)?)?;
-        let way_out = title_mem::read_usize(def.checked_add(WAY_OUT)?)?;
-        if title_mem::read_usize(way_in)? != base + TIMED_DEF
-            || title_mem::read_usize(way_out)? != base + TIMED_DEF
+        let way_in = unsafe { title_mem::read_live::<usize>(def.checked_add(WAY_IN)?) }?;
+        let way_out = unsafe { title_mem::read_live::<usize>(def.checked_add(WAY_OUT)?) }?;
+        if unsafe { title_mem::read_live::<usize>(way_in) }? != base + TIMED_DEF
+            || unsafe { title_mem::read_live::<usize>(way_out) }? != base + TIMED_DEF
         {
             return None;
         }
         let [time, curve] = way_back(
-            Timed::from_bytes(title_mem::read_array::<12>(way_in.checked_add(ON)?)?),
-            Timed::from_bytes(title_mem::read_array::<12>(way_out.checked_add(ON)?)?),
+            Timed::from_bytes(unsafe { title_mem::read_live::<[u8; 12]>(way_in.checked_add(ON)?) }?),
+            Timed::from_bytes(unsafe { title_mem::read_live::<[u8; 12]>(way_out.checked_add(ON)?) }?),
         )?;
         let mut bytes = [0u8; 8];
         bytes[..4].copy_from_slice(&time.to_le_bytes());
@@ -2232,10 +2340,15 @@ mod phone_blend {
         }
         // SAFETY: verified title pair-node constructor with original arguments.
         let made = unsafe { std::mem::transmute::<usize, Build>(build)(node, from) };
+        if PATCHED.load(Relaxed) {
+            return made;
+        }
         let base = BASE.load(Acquire);
+        // SAFETY: `node` is the live object constructed by `TITLE_BUILD` above.
         if base != 0
-            && let Some(time) = ease(base, node)
+            && let Some(time) = unsafe { ease(base, node) }
         {
+            PATCHED.store(true, Release);
             tracing::info!(
                 ms = time,
                 "first person suite: phone put-away eases back over {time} ms"
@@ -2868,5 +2981,27 @@ mod tests {
             toggle_pressed_with(calls, None, true, 0, std::ptr::null(), TOGGLE, ctx_addr)
         };
         assert_eq!(pinned, 0);
+    }
+
+    #[test]
+    fn look_lift_note_short_circuits_before_probing_binding() {
+        let binding = 0x2000_0000usize;
+        let entry = 0x3000_0000usize;
+        let base = 0x1_4000_0000usize;
+        let probed_binding = std::cell::Cell::new(false);
+        let probed_entry = std::cell::Cell::new(false);
+        look_lift::note(binding, 0x4000_0000, entry, base, |addr| {
+            if addr < binding {
+                probed_binding.set(true);
+            } else if addr >= entry {
+                probed_entry.set(true);
+            }
+            Some(0x1234_5678)
+        });
+        assert!(probed_entry.get(), "look_lift::note must inspect entry name");
+        assert!(
+            !probed_binding.get(),
+            "look_lift::note must reject non-two-wheeler entries before probing binding - OFFSET"
+        );
     }
 }

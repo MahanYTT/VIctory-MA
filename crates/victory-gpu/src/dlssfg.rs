@@ -286,6 +286,27 @@ pub(crate) fn asked_xess_multiplier() -> u32 {
     if (1..=3).contains(&generated) { generated + 1 } else { 0 }
 }
 
+/// Whether Streamline should be initialized at device creation.
+///
+/// Loading `sl.interposer.dll` wraps the DXGI factory and swap chain in
+/// Streamline's proxy even when Frame Generation is off, adding measurable
+/// present latency, periodic >50 ms hitches, and ~330 MiB VRAM overhead.
+/// Skip Streamline unless DLSS Frame Generation was requested at startup
+/// (`VICTORY_FRAME_GENERATION` / `settings.ini`), or `VICTORY_STREAMLINE=1`
+/// explicitly opts in (for hot-enabling DLSS FG mid-session).
+pub(crate) fn asked_dlss_streamline() -> bool {
+    if let Ok(raw) = std::env::var("VICTORY_STREAMLINE") {
+        let v = raw.trim();
+        if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") {
+            return false;
+        }
+        if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") {
+            return true;
+        }
+    }
+    ASKED.load(Relaxed) > 0 && matches!(ASKED_GENERATOR.load(Relaxed), 0 | 1)
+}
+
 fn unavailable_status(why: &str) -> String {
     if let Some(reason) = why
         .strip_prefix("DLSS: ")

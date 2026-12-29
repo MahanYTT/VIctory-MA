@@ -43,6 +43,7 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     0xBF8E_FFFF, // +0x84 s_sleep 0xffff
     0x8100_0481, // +0x88 s_add_i32 s0, 1, s4 (src_pops_exiting_wave_id for the 1)
 ];
+const SUN_CULL: (&[u32], &[u32]) = include!("sun_cull.rs");
 &[
     // CS_TemporalResolve2_Water (9a33a94e28209a2f). Nerr/victory-nerr
     // f73e22b, via aqu1nex (VIctory-MA #533). Full resolution dispatches
@@ -1761,6 +1762,25 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         words: &[
             0x9304_0D0C, // 798 s_mul_i32 s4, s12, s13 (the list stride)
         ],
+    },
+    // Sun soft shadows (9991e29feaa26e3e): evaluate per-lane cascade early cull
+    // instead of abandoning early cull screen-wide when one cascade exceeds budget.
+    // Verified by `crates/victory-shader/tests/sun_cull.rs`.
+    Code {
+        len: 11072,
+        fnv: 0xc76d_ec7e_ee91_9276,
+        from: 0x1864,
+        to: 0x1874,
+        every_host: true,
+        words: SUN_CULL.0,
+    },
+    Code {
+        len: 11072,
+        fnv: 0xc76d_ec7e_ee91_9276,
+        from: 0x2ab8,
+        to: 0x2b3c,
+        every_host: true,
+        words: SUN_CULL.1,
     },
 ]
 }

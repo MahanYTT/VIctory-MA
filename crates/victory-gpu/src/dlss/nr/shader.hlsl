@@ -33,7 +33,7 @@ cbuffer Params : register(b0) {
     float g_white;     // HDR10: the nits that are 1.0 (paper white)
     float g_max_ratio; // HDR10: the most a pixel's light is raised
     uint g_hdr_delta;  // HDR10: 1 = quantized-8-bit additive delta restore (VICTORY_NR_HDR_DELTA)
-    float g_pad1;
+    float g_lights;    // least share of each channel of a bright light kept when model darkens it (0 = off)
 };
 
 Texture2D<float4> g_src : register(t0);   // the title's picture
@@ -47,6 +47,8 @@ static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 // Where the resolve goes from a change (below) to a ratio (above), in
 // linear light with white (SDR) or the paper white (HDR10) at 1.
 static const float K = 0.05;
+// Display-encoded threshold band where a bright pixel starts/finishes being treated as a light.
+static const float2 LIT = float2(0.6, 0.9);
 
 float3 finite_or_zero(float3 v) {
     return float3(isfinite(v.x) ? v.x : 0.0, isfinite(v.y) ? v.y : 0.0, isfinite(v.z) ? v.z : 0.0);
@@ -60,6 +62,22 @@ float3 srgb_to_linear(float3 v) {
 float3 linear_to_srgb(float3 v) {
     v = saturate(v);
     return lerp(v * 12.92, 1.055 * pow(max(v, 1e-8), 1.0 / 2.4) - 0.055, step(0.0031308, v));
+}
+
+float highest3(float3 v) {
+    return max(v.x, max(v.y, v.z));
+}
+
+// Keep bright night lamps, signs, and beacons from being dulled to grey when the
+// neural model darkens a light: pull back toward `before` by the smallest uniform
+// blend that preserves `g_lights` of each channel, keeping hue intact.
+float3 keep_lights(float3 before, float3 result) {
+    float m = highest3(before);
+    float3 compressed = (g_hdr != 0) ? (before * rsqrt(m * m + 1.0)) : before;
+    float level = highest3(linear_to_srgb(compressed));
+    float3 least = before * (g_lights * smoothstep(LIT.x, LIT.y, level));
+    float3 part = (result < least) ? ((least - result) / max(before - result, 1e-6)) : 0.0;
+    return lerp(result, before, highest3(part));
 }
 
 // SMPTE ST 2084.
@@ -207,7 +225,11 @@ void resolve_pass(uint2 tid) {
         float scale = 1.0 + max(before.r, max(before.g, before.b));
         float3 delta = srgb_to_linear(float3(output8) * (1.0 / 255.0))
                      - srgb_to_linear(float3(input8) * (1.0 / 255.0));
-        float3 corrected = original + delta * scale;
+        float3 corrected = max(finite_or_zero(before + delta * scale), 0.0);
+        if (g_lights > 0.0) {
+            corrected = keep_lights(before, corrected);
+        }
+        corrected += min(original, 0.0);
         g_dst[tid] = float4(encode(finite_or_zero(corrected)), source.a);
         return;
     }
@@ -222,6 +244,10 @@ void resolve_pass(uint2 tid) {
         if (now > most) {
             result *= most / now;
         }
+    }
+    result = max(finite_or_zero(result), 0.0);
+    if (g_lights > 0.0) {
+        result = keep_lights(before, result);
     }
     // Colour outside BT.709, which the proxy cannot hold, is kept as it was.
     result += min(original, 0.0);

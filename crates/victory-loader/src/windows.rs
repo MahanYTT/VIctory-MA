@@ -435,6 +435,24 @@ impl LoadedImage {
         unsafe { self.tls_callbacks(reason, std::ptr::null_mut()) }
     }
 
+    /// Invokes a single TLS callback matching `target_rva` iff it is listed in
+    /// the image's TLS directory (`VICTORY_TLS_ELIDE=1` CRT `__dyn_tls_init` only).
+    ///
+    /// # Safety
+    /// See [`Self::run_tls_callbacks`].
+    unsafe fn run_single_tls_callback(&self, target_rva: u32, reason: u32) -> bool {
+        let Some(tls) = &self.info.tls else { return false };
+        if !tls.callback_rvas.contains(&target_rva) {
+            return false;
+        }
+        type TlsCallback = unsafe extern "system" fn(*mut c_void, u32, *mut c_void);
+        // SAFETY: `target_rva` is verified present in `tls.callback_rvas`.
+        let callback: TlsCallback = unsafe { std::mem::transmute(self.base() + target_rva as usize) };
+        // SAFETY: caller guarantees imports are bound.
+        unsafe { callback(self.module, reason, std::ptr::null_mut()) };
+        true
+    }
+
     /// # Safety
     /// See [`Self::run_tls_callbacks`].
     unsafe fn tls_callbacks(&self, reason: u32, reserved: *mut c_void) {
@@ -533,6 +551,19 @@ impl LoadedImage {
                 }
                 // SAFETY: forwarded from the caller of `spawn_main`.
                 unsafe { self.run_tls_callbacks(DLL_PROCESS_ATTACH) };
+                // Only when `VICTORY_TLS_ELIDE=1` actually elided guards: eagerly run
+                // ONLY the single verified CRT `__dyn_tls_init` callback (DLL_THREAD_ATTACH = 2)
+                // on `title-main` before `threads::attached`. Every guest worker thread spawned
+                // after `threads::attached(self.base())` automatically receives `DLL_THREAD_ATTACH`
+                // on all TLS callbacks (including `__dyn_tls_init`) via `.CRT$XLAV` `threads::on_thread`
+                // before entering its thread start routine, with zero double-attach on non-CRT callbacks.
+                if !self.info.is_dll()
+                    && crate::tls::elide_enabled()
+                    && let Some(target_rva) = crate::tls::dyn_tls_init_target_rva()
+                {
+                    // SAFETY: verified CRT `__dyn_tls_init` callback from TLS directory.
+                    unsafe { self.run_single_tls_callback(target_rva, 2) };
+                }
                 crate::threads::attached(self.base());
                 type Entry = unsafe extern "system" fn(*mut c_void) -> u32;
                 // SAFETY: the entry RVA came from the original image header.

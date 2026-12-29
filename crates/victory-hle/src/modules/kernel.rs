@@ -319,6 +319,7 @@ pub extern "C" fn exit(code: i32) -> ! {
     tracing::info!(code, from = %host::callers(), "title: exits");
     super::lifecycle::drain_saves();
     super::gameinput::shutdown();
+    victory_core::shortcuts::put_back_for_good();
     victory_gpu::pipeline::save_pipeline_cache();
     victory_gpu::dlss::nr::clean_exit(code as u32);
     host::exit(code)
@@ -334,6 +335,7 @@ pub fn save_pipelines_on_console_close() {
     extern "system" fn on_console_event(event: u32) -> i32 {
         // CTRL_C_EVENT, CTRL_BREAK_EVENT, or CTRL_CLOSE_EVENT.
         if event <= 2 {
+            victory_core::shortcuts::put_back_for_good();
             super::xgamesave::flush_on_console_event();
             victory_gpu::pipeline::save_pipeline_cache();
         }
@@ -346,6 +348,7 @@ pub fn save_pipelines_on_console_close() {
 
 /// The CRT's `abort` (also reached from `terminate`): logged like [`exit`].
 pub extern "C" fn abort() -> ! {
+    victory_core::shortcuts::put_back_for_good();
     tracing::error!(from = %host::callers(), "title: aborts");
     host::abort()
 }
@@ -353,12 +356,14 @@ pub extern "C" fn abort() -> ! {
 /// The CRT's `terminate` and the STL's invalid-argument exit: logged, then
 /// the host's `abort`.
 pub extern "C" fn terminate() -> ! {
+    victory_core::shortcuts::put_back_for_good();
     tracing::error!(from = %host::callers(), "title: calls terminate");
     host::abort()
 }
 
 /// See [`terminate`].
 pub extern "C" fn _invalid_parameter_noinfo_noreturn() -> ! {
+    victory_core::shortcuts::put_back_for_good();
     tracing::error!(from = %host::callers(), "title: passed an invalid parameter");
     host::abort()
 }
@@ -375,6 +380,7 @@ pub fn report_host_aborts() {
         fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
     }
     extern "C" fn on_abort(_: i32) {
+        victory_core::shortcuts::put_back_for_good();
         let mut frames = [std::ptr::null_mut(); 40];
         // SAFETY: fills at most `frames.len()` return addresses.
         let n = unsafe {

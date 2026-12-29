@@ -142,6 +142,7 @@ struct Heaps {
     // after GPU retirement. Rejected trial placements never become pieces.
     UINT64 revision[5] = {};
     std::atomic<UINT64> sparse_scan{0};
+    std::mutex empty_trim;
 };
 
 static const UINT64 MEDIUM_MOST = 1ULL << 20;   // 1 MiB
@@ -652,4 +653,56 @@ extern "C" void victory_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* byte
         *count += s.BlockCount;
         *bytes += s.BlockBytes;
     }
+}
+
+// Total bytes of retained completely empty blocks across all pools.
+extern "C" UINT64 victory_d3d12ma_empty_bytes(Heaps* heaps) {
+    UINT64 empty = 0;
+    for (int i = 0; i < 5; ++i) {
+        if (heaps->pools[i]) empty += heaps->pools[i]->GetEmptyBlockCount() * heaps->sizes[i];
+    }
+    return empty;
+}
+
+static int oldest_empty_pool(Heaps* heaps, UINT64* since) {
+    int oldest = -1;
+    *since = UINT64_MAX;
+    for (int i = 0; i < 5; ++i) {
+        if (!heaps->pools[i]) continue;
+        UINT64 at = 0;
+        if (heaps->pools[i]->GetOldestEmptySince(&at) && at < *since) {
+            oldest = i;
+            *since = at;
+        }
+    }
+    return oldest;
+}
+
+extern "C" UINT64 victory_d3d12ma_oldest_empty_ms(Heaps* heaps) {
+    UINT64 since = 0;
+    if (oldest_empty_pool(heaps, &since) < 0) return 0;
+    const UINT64 now = GetTickCount64();
+    return now >= since ? (now - since) : 0;
+}
+
+// Releases completely empty blocks longest-empty first until total retained empty bytes are at
+// most `max_bytes` and no empty block has been idle for `idle_ms` or longer (`UINT64_MAX` disables
+// the idle check). Returns total bytes released.
+extern "C" UINT64 victory_d3d12ma_keep_empty(Heaps* heaps, UINT64 max_bytes, UINT64 idle_ms) {
+    std::lock_guard<std::mutex> g(heaps->empty_trim);
+    UINT64 empty = victory_d3d12ma_empty_bytes(heaps);
+    UINT64 released = 0;
+    for (;;) {
+        UINT64 since = 0;
+        const int idx = oldest_empty_pool(heaps, &since);
+        if (idx < 0) break;
+        const UINT64 now = GetTickCount64();
+        const bool idle = idle_ms != UINT64_MAX && now >= since && (now - since) >= idle_ms;
+        if (empty <= max_bytes && !idle) break;
+        if (!heaps->pools[idx]->ReleaseOldestEmptyBlock()) break;
+        const UINT64 bytes = heaps->sizes[idx];
+        empty -= (std::min)(empty, bytes);
+        released += bytes;
+    }
+    return released;
 }

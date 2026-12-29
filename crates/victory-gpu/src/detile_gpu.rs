@@ -1568,6 +1568,7 @@ fn required_source_bytes(layout: &Layout, mip: u32) -> Option<u64> {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn prepare(
     layout: &Layout,
     mip: u32,
@@ -1575,7 +1576,18 @@ pub(crate) fn prepare(
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     output_bytes: u64,
 ) -> Option<Prepared> {
-    prepare_with_xor(layout, mip, 0, 0, source, footprint, output_bytes)
+    prepare_slice(layout, mip, 0, source, footprint, output_bytes)
+}
+
+pub(crate) fn prepare_slice(
+    layout: &Layout,
+    mip: u32,
+    slice: u32,
+    source: &[u8],
+    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    output_bytes: u64,
+) -> Option<Prepared> {
+    prepare_with_xor(layout, mip, slice, 0, source, footprint, output_bytes)
 }
 
 fn prepare_with_xor(
@@ -3759,5 +3771,18 @@ mod tests {
             );
             messages.ClearStoredMessages();
         }
+    }
+
+    #[test]
+    fn xor_parameters_vary_across_array_slices() {
+        let layout = layout_desc(Swizzle::SW_64KB_S_X, Dimension::Tex2d, 256, 256, 1, 16, 4, 1);
+        let pitch = 256 / 4 * 16;
+        let p0 = parameters_for(&layout, 0, pitch, 0, Pipes::SeriesX, 0, true).expect("slice 0 params");
+        let p1 = parameters_for(&layout, 0, pitch, 1, Pipes::SeriesX, 0, true).expect("slice 1 params");
+        assert_ne!(
+            p0.xor_base(),
+            p1.xor_base(),
+            "GFX10.3 XOR swizzle Z-fold must differ between slice 0 and slice 1"
+        );
     }
 }

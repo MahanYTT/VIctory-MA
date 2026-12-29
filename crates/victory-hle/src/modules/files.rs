@@ -24,6 +24,8 @@ use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 
 use crate::{HleExport, HleModule, hle_export};
 
+mod opens;
+
 /// The host's own function: what the import would have been bound to.
 macro_rules! host {
     ($dll:literal, $name:literal: $ty:ty) => {{
@@ -410,7 +412,9 @@ type File = *mut c_void;
 
 // kernel32 and its file API sets.
 
-pub extern "system" fn CreateFileW(
+/// Opens a virtual-drive-translated wide path with `flags` passed through
+/// untouched (used by DirectStorage for its random-access archive handles).
+pub(super) fn open_w_as_given(
     path: *const u16,
     access: u32,
     share: u32,
@@ -431,6 +435,29 @@ pub extern "system" fn CreateFileW(
     )
 }
 
+pub extern "system" fn CreateFileW(
+    path: *const u16,
+    access: u32,
+    share: u32,
+    security: *const c_void,
+    disposition: u32,
+    flags: u32,
+    template: Handle,
+) -> Handle {
+    let given = opens::flags_for(access, flags, opens::buffered());
+    opens::note(access, flags, given);
+    let p = wide(path);
+    host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
+        p.ptr(),
+        access,
+        share,
+        security,
+        disposition,
+        given,
+        template,
+    )
+}
+
 pub extern "system" fn CreateFileA(
     path: *const c_char,
     access: u32,
@@ -440,6 +467,8 @@ pub extern "system" fn CreateFileA(
     flags: u32,
     template: Handle,
 ) -> Handle {
+    let given = opens::flags_for(access, flags, opens::buffered());
+    opens::note(access, flags, given);
     match narrow(path) {
         Some(p) => {
             host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
@@ -448,7 +477,7 @@ pub extern "system" fn CreateFileA(
                 share,
                 security,
                 disposition,
-                flags,
+                given,
                 template,
             )
         }
@@ -459,7 +488,7 @@ pub extern "system" fn CreateFileA(
                 share,
                 security,
                 disposition,
-                flags,
+                given,
                 template,
             )
         }
@@ -474,6 +503,30 @@ pub extern "system" fn CreateFile2(
     disposition: u32,
     params: *const c_void,
 ) -> Handle {
+    use windows_sys::Win32::Storage::FileSystem::CREATEFILE2_EXTENDED_PARAMETERS;
+    const SIZE: usize = size_of::<CREATEFILE2_EXTENDED_PARAMETERS>();
+    // SAFETY: the title's params begin with their size; only copy structs whose size matches.
+    let whole =
+        !params.is_null() && unsafe { params.cast::<u32>().read_unaligned() } as usize == SIZE;
+    let mut own = None;
+    if whole {
+        // SAFETY: `params` is a valid `CREATEFILE2_EXTENDED_PARAMETERS` of matching size.
+        let mut copy = unsafe {
+            params
+                .cast::<CREATEFILE2_EXTENDED_PARAMETERS>()
+                .read_unaligned()
+        };
+        let flags = copy.dwFileFlags;
+        let given = opens::flags_for(access, flags, opens::buffered());
+        opens::note(access, flags, given);
+        if given != flags {
+            copy.dwFileFlags = given;
+            own = Some(copy);
+        }
+    }
+    let params = own
+        .as_ref()
+        .map_or(params, |c| std::ptr::from_ref(c).cast());
     let p = wide(path);
     host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
         p.ptr(),

@@ -110,6 +110,8 @@ use crate::askwhy::{Ask, Who};
 use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
 
+mod opt;
+
 /// The pool's size, `VICTORY_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
 /// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
 /// says the pool's most used.
@@ -314,6 +316,7 @@ fn made() -> Option<&'static Ready> {
 
 fn make_ready() -> Option<Ready> {
     let _zone = victory_tracy::zone!("ray tracing: set-up");
+    crate::nvapi::qualify_rt_positions();
     let host = host()?;
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
     // SAFETY: a plain query into a struct of its size.
@@ -4850,6 +4853,55 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Whether bottom-level triangle position copies into `rt_positions` can be
+/// elided because NVAPI `op98` is qualified and no active shader replacement
+/// reads the positions pool (`VICTORY_RT_NVAPI_ELIDE_COPIES`, default on).
+fn elide_native_position_copies() -> bool {
+    victory_shader::emit::sites::nvapi_op98()
+        && crate::perf_flags::rt_nvapi_elide_copies()
+        && !crate::shader_replace::replacements_read_positions()
+}
+
+#[inline]
+fn nvapi_triangles(geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC]) -> bool {
+    victory_shader::emit::sites::nvapi_op98()
+        && geometries
+            .iter()
+            .any(|g| g.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES)
+}
+
+fn host_prebuild(
+    ready: &Ready,
+    mut inputs: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+    geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+) -> Option<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO> {
+    let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+    let native = nvapi_triangles(geometries);
+    let flags = inputs.Flags.0 as u32;
+    if native {
+        inputs.Flags.0 |= crate::nvapi::NVAPI_BUILD_FLAG_ALLOW_DATA_ACCESS_EX as i32;
+    }
+    if !opt::prebuild_known(&inputs, geometries, &mut info) {
+        if native {
+            if !crate::nvapi::prebuild_blas_ex(&ready.device, flags, geometries, &mut info)
+                || info.ResultDataMaxSizeInBytes == 0
+            {
+                tracing::warn!("NVAPI triangle BLAS prebuild refused");
+                return None;
+            }
+        } else {
+            // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
+            unsafe {
+                ready
+                    .device
+                    .GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info)
+            };
+        }
+        opt::prebuild_asked(&info);
+    }
+    Some(info)
+}
+
 /// The host's sizes of `job` built in full (an update's scratch beside them), into
 /// [`Job::info`]: the prebuild of the inputs the build will take, with the addresses the
 /// build sets later (transforms, decoded indices and positions, the instances) present.
@@ -4873,8 +4925,7 @@ fn size_job(ready: &Ready, job: &mut Job) {
         // transform. Only presence, never the stand-in address, enters the hash.
         job.geom_sig = geom_signature(job.top, job.count, &geometries);
         let inputs = host_inputs(job.top, job.flags & !PERFORM_UPDATE, job.count, &geometries, instances);
-        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
+        job.info = host_prebuild(ready, inputs, &geometries).unwrap_or_default();
         if geometries.capacity() > 4096 {
             *geometries = Vec::new();
         }
@@ -5368,9 +5419,7 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
         }
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
         let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
-        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+        let info = host_prebuild(ready, inputs, &geometries).unwrap_or_default();
         Ok((h.top, h.top.then_some(h.count), info))
     });
     match sized {
@@ -6654,6 +6703,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // build: positions of before, bounded by that copy's own counts.
             let range = if job.top {
                 job.array.clone()
+            } else if elide_native_position_copies() {
+                None
             } else {
                 let (len, triangles) = copy_len(&job.geometries);
                 let own = previous.as_ref()
@@ -6974,7 +7025,14 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 DestBuffer: post_gpu + 8 * u64::from(s.index),
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
             });
-            l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
+            if nvapi_triangles(&jobs[*k].geometries) {
+                if !crate::nvapi::build_blas_ex(&l4, desc, info.as_ref()) {
+                    tracing::warn!(dest = format_args!("{:#x}", jobs[*k].dest), "NVAPI triangle BLAS build refused");
+                    l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
+                }
+            } else {
+                l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
+            }
         }
         // Also order the shared position/instance pool, counters, title scratch
         // and later title writes to inputs read here, including on rehydrate.

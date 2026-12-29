@@ -385,8 +385,11 @@ fn build() -> &'static [u8; 32] {
         hash.update(&victory_shader::emit::host_float_bits().to_le_bytes());
         hash_amd_settings(&mut hash);
         // And whether the host is NVIDIA's, whose graphics stages read user
-        // data at rows the driver cannot know (`victory_shader::emit::USER_ZERO`).
+        // data at rows the driver cannot know (`victory_shader::emit::USER_ZERO`),
+        // plus native NVAPI op98 RT triangle-vertex fetch qualification.
+        crate::nvapi::qualify_rt_positions();
         hash.update(&[u8::from(victory_shader::emit::host_nvidia())]);
+        hash.update(&[u8::from(victory_shader::emit::sites::nvapi_op98())]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.

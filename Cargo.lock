@@ -4439,6 +4439,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "clap",
+ "iced-x86",
  "memchr",
  "mimalloc",
  "tracing",
@@ -4453,6 +4454,7 @@ dependencies = [
  "victory-tracy",
  "victory-ultrawide",
  "walkdir",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

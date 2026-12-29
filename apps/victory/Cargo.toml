@@ -23,12 +23,14 @@ victory-gpu.workspace = true
 mimalloc.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
+iced-x86.workspace = true
 memchr.workspace = true
 clap.workspace = true
 walkdir.workspace = true
 victory-tracy.workspace = true
 victory-ultrawide.workspace = true
 tracing.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Diagnostics_Debug", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 victory-deck = { path = "../../launcher/apps/victory-deck", optional = true }
 
 [features]

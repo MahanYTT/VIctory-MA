@@ -2,27 +2,25 @@
 //! aim-ahead detail prefetching for retail `1.0.2.1`.
 //!
 //! Three independent subsystems layer onto the replaced mip-streaming hooks in
-//! `crate::mips`, each default-ON and individually toggleable via environment
-//! switches (fail-closed if any target byte anchor differs):
+//! `crate::mips`, each individually toggleable via environment switches
+//! (fail-closed if any target byte anchor differs):
 //!
-//! 1. **Frame-time pacer (`VICTORY_MIP_PACE`, default ON unless `"0"`)**:
+//! 1. **Frame-time pacer (`VICTORY_MIP_PACE`, opt-in, default OFF)**:
 //!    observes the render thread's active recording spans (`gfxFrameTrace_Mark`
 //!    at `+0xA1_C290`) to estimate per-frame idle headroom, learns the rolling
 //!    nanosecond cost per mip change across `residency_update`,
 //!    `release_levels`, and `swap_in`, caps entries appended into each mip job
 //!    (`+0x4F9_A598` -> `tex_mip_job_add_entry_q`) to fit the frame's room,
 //!    and defers the next pending job in `g_tex_mip_jobs_pending` to the next
-//!    tick when the current tick's budget is exhausted. During loading screens
-//!    or stalls (`>= 100 ms`), pacing yields completely so loads stay full
-//!    speed.
-//! 2. **Pressure-aware mip holder (`VICTORY_MIP_HOLD`, default ON unless `"0"`)**:
+//!    tick when the current tick's budget is exhausted. Disabled by default
+//!    because at high uncapped frame rates render-thread idle headroom nears
+//!    zero, starving street mip upgrades and causing streaming pauses.
+//! 2. **Pressure-aware mip holder (`VICTORY_MIP_HOLD`, opt-in, default OFF)**:
 //!    intercepts the texture-group tier query (`+0x4DA_B6BD`) and retains the
 //!    currently applied detail tier when the title asks to downgrade a group
-//!    under low memory pressure. Tracks pool usage surges across a sliding 2 s
-//!    window (20 samples x 100 ms, 60 s half-life) combined with host card
-//!    pressure (`victory_hle::cardmem::pressure_level`), gradually evicting the
-//!    oldest least-returning held groups as pressure rises and releasing all
-//!    held groups immediately at full pressure.
+//!    under low memory pressure. Disabled by default because retaining stale
+//!    behind-camera textures during fast movement crowds the stream pool and
+//!    delays approaching street textures.
 //! 3. **Aim-ahead detail prefetcher (`VICTORY_MIP_AHEAD`, default ON unless `"0"`)**:
 //!    runs after the viewer settle call (`+0x509_91A9`), learning the player's
 //!    typical aim zoom factor and gently pre-raising the viewer's reach/detail
@@ -41,7 +39,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::patch_util::{env_enabled_by_default, is_retail_1021};
+use crate::patch_util::{env_asked, env_enabled_by_default, is_retail_1021};
 
 // Retail 1.0.2.1 call sites (all 5-7 B anchors, verified before patching).
 
@@ -980,16 +978,16 @@ pub(super) fn install(blake3_hex: &str, base: usize) {
     }
     BASE.store(base, Ordering::Release);
 
-    if env_enabled_by_default("VICTORY_MIP_PACE") {
+    if env_asked("VICTORY_MIP_PACE") {
         install_pace(base);
     } else {
-        tracing::info!("mips_pace: disabled by VICTORY_MIP_PACE=0");
+        tracing::info!("mips_pace: off by default (set VICTORY_MIP_PACE=1 to opt in)");
     }
 
-    if env_enabled_by_default("VICTORY_MIP_HOLD") {
+    if env_asked("VICTORY_MIP_HOLD") {
         install_hold(base);
     } else {
-        tracing::info!("mips_hold: disabled by VICTORY_MIP_HOLD=0");
+        tracing::info!("mips_hold: off by default (set VICTORY_MIP_HOLD=1 to opt in)");
     }
 
     if env_enabled_by_default("VICTORY_MIP_AHEAD") {

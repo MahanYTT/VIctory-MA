@@ -283,22 +283,6 @@ pub(crate) fn shed_dxil() {
     if !shed_dxil_enabled() {
         return;
     }
-    // Mirror `blobs::trim_pack_working_set_async`: when the system has ample
-    // free RAM & commit (>= 3 GiB each), keep translated DXIL resident so late
-    // gameplay / emote VFX pipelines never incur disk reload or re-translation.
-    const SHED_PRESSURE_BYTES: u64 = 3 << 30;
-    const SHED_RECOVER_BYTES: u64 = 4 << 30;
-    if let Some((avail_commit, avail_phys)) = make::avail_memory_headroom()
-        && avail_phys >= SHED_PRESSURE_BYTES
-        && avail_commit >= SHED_PRESSURE_BYTES
-    {
-        tracing::debug!(
-            avail_phys_mb = avail_phys >> 20,
-            avail_commit_mb = avail_commit >> 20,
-            "shader translations: keeping DXIL blobs resident after warmup (ample RAM)"
-        );
-        return;
-    }
     static SHED_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if SHED_BUSY.swap(true, std::sync::atomic::Ordering::AcqRel) {
         return;
@@ -332,15 +316,7 @@ pub(crate) fn shed_dxil() {
             }
             let mut count = 0u64;
             let mut freed = 0u64;
-            for (idx, s) in snapshot.into_iter().enumerate() {
-                if idx != 0
-                    && idx % 64 == 0
-                    && let Some((avail_commit, avail_phys)) = make::avail_memory_headroom()
-                    && avail_phys >= SHED_RECOVER_BYTES
-                    && avail_commit >= SHED_RECOVER_BYTES
-                {
-                    break;
-                }
+            for s in snapshot {
                 let need_false =
                     slot_has_sheddable(&s.translated) || slot_has_sheddable(&s.unreplaced);
                 if need_false {

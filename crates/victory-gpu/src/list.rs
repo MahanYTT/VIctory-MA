@@ -1538,6 +1538,7 @@ extern "system" fn close(this: This) -> HRESULT {
             host.close_title();
             list.closed = true;
         }
+        crate::heapfeed::flush_current_thread();
     }
     S_OK
 }

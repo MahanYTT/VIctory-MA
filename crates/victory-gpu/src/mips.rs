@@ -483,9 +483,9 @@ const MEMORY_ALIGN: usize = 64;
 const POOL_MIN_SHIFT: u32 = 12;
 /// The classes, 4 KiB to 2 GiB; a larger buffer is not pooled.
 const POOL_CLASSES: usize = 20;
-/// The most bytes the pool keeps for later buffers (256 MiB with cross-class
+/// The most bytes the pool keeps for later buffers (128 MiB with cross-class
 /// eviction so a few 32 MiB mip chains never lock out smaller classes).
-const POOL_BYTES: usize = 256 << 20;
+const POOL_BYTES: usize = 128 << 20;
 
 /// The class of a buffer of `len` bytes and its block's size; None past
 /// the largest.
@@ -2355,7 +2355,7 @@ fn detile(
             let start = usize::try_from(start.checked_sub(offset)?).ok()?;
             let end = usize::try_from(end.checked_sub(offset)?).ok()?;
             let source = bytes.get(start..end)?;
-            crate::detile_gpu::prepare(layout, level - shift, source, f, n)
+            crate::detile_gpu::prepare_slice(layout, level - shift, slice, source, f, n)
         })();
         if let Some(prepared) = source {
             d.done.push((level, slice));
@@ -3123,13 +3123,18 @@ impl Store {
     /// is kept. The card is queried once a frame. The ceiling is enforced
     /// at every keep because a frame can release tens of textures.
     fn trim(&mut self) {
+        let _ = self.trim_collect();
+    }
+
+    fn trim_collect(&mut self) -> Vec<Arc<Hosted>> {
+        let mut evicted = Vec::new();
         if self.kept.is_empty() {
-            return;
+            return evicted;
         }
         let frame = crate::frame::current();
         if self.looked == Some(frame) {
-            self.trim_to_limit(frame);
-            return;
+            self.trim_to_limit(frame, &mut evicted);
+            return evicted;
         }
         self.looked = Some(frame);
         let finished = crate::host::finished();
@@ -3137,8 +3142,8 @@ impl Store {
         let Some(f) = crate::cardmem::figures() else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             self.limit = 0;
-            self.trim_to_limit(frame);
-            return;
+            self.trim_to_limit(frame, &mut evicted);
+            return evicted;
         };
         self.limit = adaptive_kept_limit(
             f.target(),
@@ -3148,40 +3153,44 @@ impl Store {
             crate::cardmem::kept_growth_room(self.kept_bytes),
             adaptive_kept_enabled(),
         );
-        self.trim_to_limit(frame);
+        self.trim_to_limit(frame, &mut evicted);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if going >= asked || self.kept.is_empty() {
-            return;
+            return evicted;
         }
         static CREDIT: OnceLock<Option<String>> = OnceLock::new();
         let setting = CREDIT.get_or_init(|| std::env::var("VICTORY_KEPT_HOLES_CREDIT").ok());
         let dedicated = crate::host::host().map_or(0, |h| h.adapter_memory());
         let holes = if credits_holes(dedicated, setting.as_deref()) {
-            let Some([heaps, taken]) = crate::texheap::bytes() else { return };
+            let Some([heaps, taken]) = crate::texheap::bytes() else { return evicted };
             heaps.saturating_sub(taken)
         } else {
             0
         };
         let mut short = kept_deficit(asked, going, holes);
         while short > 0 {
-            let Some(bytes) = self.drop_oldest(frame, crate::cardmem::KeptDrop::Target) else { break };
+            let Some((bytes, hosted)) = self.take_oldest(frame, crate::cardmem::KeptDrop::Target) else { break };
+            evicted.push(hosted);
             short = short.saturating_sub(bytes);
         }
+        evicted
     }
 
-    fn trim_to_limit(&mut self, frame: u64) {
+    fn trim_to_limit(&mut self, frame: u64, evicted: &mut Vec<Arc<Hosted>>) {
         while self.limit == 0 || self.kept_bytes > self.limit {
-            if self.drop_oldest(frame, crate::cardmem::KeptDrop::Ceiling).is_none() {
+            let Some((_, hosted)) = self.take_oldest(frame, crate::cardmem::KeptDrop::Ceiling) else {
                 break;
-            }
+            };
+            evicted.push(hosted);
         }
     }
 
     /// The kept textures `which` picks leave the store (counted, as
-    /// [`Store::drop_oldest`]'s): how many.
+    /// [`Store::drop_oldest`]'s): how many, plus the removed `Hosted` handles
+    /// so the caller can drop them after releasing `MIPS.write()`.
     /// (upstream PR #5691: heap compaction.)
-    fn drop_where(&mut self, frame: u64, which: impl Fn(&Stored) -> bool) -> u64 {
+    fn drop_where_collect(&mut self, frame: u64, which: impl Fn(&Stored) -> bool) -> (u64, Vec<Arc<Hosted>>) {
         let picked: Vec<KeptKey> = self
             .kept
             .iter()
@@ -3189,25 +3198,34 @@ impl Store {
             .map(|(&key, _)| key)
             .collect();
         let mut dropped = 0;
+        let mut evicted = Vec::with_capacity(picked.len());
         for key in picked {
-            if let Some(name) = self.kept.remove(&key) {
-                self.drop_named(frame, name, crate::cardmem::KeptDrop::Target);
+            if let Some(name) = self.kept.remove(&key)
+                && let Some((_, hosted)) = self.take_named(frame, name, crate::cardmem::KeptDrop::Target)
+            {
+                evicted.push(hosted);
                 dropped += 1;
             }
         }
-        dropped
+        (dropped, evicted)
     }
 
+    #[cfg(test)]
     fn drop_oldest(&mut self, frame: u64, why: crate::cardmem::KeptDrop) -> Option<u64> {
+        self.take_oldest(frame, why).map(|(bytes, _)| bytes)
+    }
+
+    fn take_oldest(&mut self, frame: u64, why: crate::cardmem::KeptDrop) -> Option<(u64, Arc<Hosted>)> {
         let ((tier, score, _), name) = self.kept.pop_first()?;
         self.floors[usize::from(tier)] = self.floors[usize::from(tier)].max(score);
-        self.drop_named(frame, name, why)
+        self.take_named(frame, name, why)
     }
 
     /// Kept texture `name`, out of [`Store::kept`] already, leaves the store
-    /// (counted): its bytes.
+    /// (counted): its bytes and `Hosted` handle (returned so callers can drop
+    /// outside `MIPS.write()`).
     /// (upstream PR #5691: heap compaction.)
-    fn drop_named(&mut self, frame: u64, name: Name, why: crate::cardmem::KeptDrop) -> Option<u64> {
+    fn take_named(&mut self, frame: u64, name: Name, why: crate::cardmem::KeptDrop) -> Option<(u64, Arc<Hosted>)> {
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.reuse.dropped(
@@ -3223,7 +3241,7 @@ impl Store {
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::kept_dropped(why, s.bytes);
-        Some(s.bytes)
+        Some((s.bytes, s.hosted))
     }
 }
 
@@ -3321,10 +3339,10 @@ fn adaptive_kept_limit(
     if !adaptive {
         return baseline;
     }
-    // Allow larger cards with genuine reuse to hold up to 2 GiB (1/8 of target),
-    // but clamp down to the learned reuse-distance working set (`worth`) and never
-    // grow faster than the hysteresis-smoothed VRAM headroom permits.
-    let adaptive_max = (target / 8).clamp(baseline, 2048 << 20);
+    // Allow larger cards with genuine reuse to hold up to 1 GiB (1/16 of target),
+    // clamped down to the learned reuse-distance working set (`worth`) and never
+    // growing faster than the hysteresis-smoothed VRAM headroom permits.
+    let adaptive_max = (target / 16).clamp(baseline, 1024 << 20);
     let useful = adaptive_max.min(worth);
     match growth_room {
         Some(room) => {
@@ -3416,13 +3434,35 @@ fn try_trim(mips: &RwLock<Option<Mips>>, last: &AtomicU64, frame: u64) -> bool {
     if last.swap(frame, Relaxed) == frame {
         return false;
     }
+    let mut evicted = Vec::new();
     if let Some(m) = guard.as_mut() {
-        m.store.trim();
+        evicted = m.store.trim_collect();
         if std::ptr::eq(mips, &MIPS) {
             sync_kept_bytes(m);
         }
     }
+    drop(guard);
+    drop(evicted);
+    if std::ptr::eq(mips, &MIPS) {
+        trim_empty_heaps();
+    }
     true
+}
+
+/// Releases retained completely empty texture heaps only when empty bytes
+/// exceed the card's spare budget or VRAM is over budget. On roomy cards under
+/// target this is a zero-cost read that avoids WDDM heap-destruction stalls.
+fn trim_empty_heaps() {
+    let empty = crate::texheap::empty_bytes();
+    if empty == 0 {
+        return;
+    }
+    let figures = crate::cardmem::figures();
+    let over_budget = figures.is_some_and(|f| f.over_budget());
+    let spare = crate::cardmem::spare_bytes(figures, KEPT_BYTES.load(Relaxed));
+    if empty > spare || over_budget {
+        let _ = crate::texheap::keep_empty(spare, over_budget);
+    }
 }
 
 // ---------------------------------------------------------------------------

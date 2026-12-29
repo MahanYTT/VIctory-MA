@@ -26,6 +26,7 @@ mod texheap;
 mod barriers;
 mod byteviews;
 mod cullfirst;
+pub mod nvapi;
 pub mod nvprofile;
 mod pix;
 mod made;
@@ -36,6 +37,8 @@ pub mod cardmem;
 mod hostmem;
 mod poolheap;
 mod ownedslab;
+mod copyslab;
+mod bufahead;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
@@ -204,7 +207,8 @@ pub fn pacer_is_active() -> bool {
 }
 pub use host::{
     alt_enter, ask_display_mode, closes_game_window, display_mode_status, mesh_shader_support, on_background_thread,
-    on_every_report, on_failure, on_frame_thread, on_report, on_window_gone, on_window_input,
+    on_every_report, on_failure, on_frame_thread, on_host_abort, on_report, on_window_activate, on_window_gone,
+    on_window_input,
     require_gameplay_device, set_frame_threads, window_input,
 };
 pub use hostmem::title_wc_heap;

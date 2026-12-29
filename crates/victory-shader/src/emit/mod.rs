@@ -108,6 +108,7 @@ mod partial_wave_tests;
 mod buffer_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{RR_RAW, RrRaw, classifier_uint, code_key, rr_raw, rules_for};
+pub use lower::rayquery::op98_probe_dxil;
 pub mod sites;
 mod container;
 mod counted;
@@ -226,6 +227,56 @@ pub(crate) const FAST_FP: u32 = 512;
 pub(crate) const CLASS_CONE_MUL: u32 = 16384;
 
 static RX_9000: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_BLACKWELL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Records whether the selected host adapter is an NVIDIA Blackwell (`sm_120`) GPU.
+pub fn set_host_blackwell(on: bool) {
+    HOST_BLACKWELL.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns whether the selected host adapter is an NVIDIA Blackwell (`sm_120`) GPU.
+pub fn host_blackwell() -> bool {
+    HOST_BLACKWELL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Resolves the Blackwell `sm_120` register-pressure relief config (`VICTORY_BLACKWELL_REG_OPT`).
+/// Defaults to `AUTO` (hardware-verified per-shader cliff table) on Blackwell GPUs and `OFF`
+/// on non-Blackwell GPUs unless explicitly overridden.
+pub(crate) fn blackwell_reg_config() -> bitcode::opt::BlackwellRegConfig {
+    static CFG: std::sync::OnceLock<Option<bitcode::opt::BlackwellRegConfig>> =
+        std::sync::OnceLock::new();
+    if let Some(explicit) = *CFG.get_or_init(|| {
+        std::env::var("VICTORY_BLACKWELL_REG_OPT")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| bitcode::opt::BlackwellRegConfig::parse(Some(&v)))
+    }) {
+        return explicit;
+    }
+    if host_blackwell() {
+        bitcode::opt::BlackwellRegConfig::AUTO
+    } else {
+        bitcode::opt::BlackwellRegConfig::OFF
+    }
+}
+
+/// Whether exception-source non-finiteness taint analysis (`VICTORY_FLM3`, default on) is active.
+pub(crate) fn flm3_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("VICTORY_FLM3")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+/// Whether aggressive non-strict FLM3 fast-math mode (`VICTORY_FLM3_FAST`, default off) is active.
+pub(crate) fn flm3_fast_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_FLM3_FAST")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
 
 // RDNA, radeon-port #76. Keep v0.7.0's default pass mask on the
 // reported RX 9070 and 9060 families. Don't infer it for unknown PCI IDs.
@@ -518,6 +569,34 @@ pub struct HostShader {
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
 /// its table.
 pub const EVERY_ENTRY: u32 = u32::MAX;
+
+/// Whether `dxil` declares the NVIDIA NVAPI extension UAV (`u127, space99`,
+/// `UAVStructuredWithCounter`, `dxil_kind = 12`) used by `op98` triangle-vertex
+/// fetch.
+pub fn uses_nvapi_op98(dxil: &[u8]) -> bool {
+    fn marker(dxil: &[u8]) -> Option<bool> {
+        let container = crate::Container::parse(dxil).ok()?;
+        let psv = container.part(crate::FourCC::PSV0)?.data;
+        let word = |s: &[u8]| Some(u32::from_le_bytes(s.get(..4)?.try_into().ok()?));
+        let table = psv.get(4usize.checked_add(word(psv)? as usize)?..)?;
+        let count = word(table)? as usize;
+        if count == 0 {
+            return Some(false);
+        }
+        let stride = word(table.get(4..)?)? as usize;
+        if stride < 24 {
+            return None;
+        }
+        let records = table.get(8..)?.get(..count.checked_mul(stride)?)?;
+        Some(records.chunks_exact(stride).any(|r| {
+            [9, sites::NVAPI_SPACE, sites::NVAPI_REGISTER, sites::NVAPI_REGISTER, 12]
+                .into_iter()
+                .zip(r.chunks_exact(4))
+                .all(|(n, bytes)| word(bytes) == Some(n))
+        }))
+    }
+    marker(dxil).unwrap_or(false)
+}
 
 /// The most DWORDs a D3D12 root signature holds.
 pub const ROOT_SIGNATURE_DWORDS: u32 = 64;

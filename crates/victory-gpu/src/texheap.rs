@@ -57,6 +57,9 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn victory_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn victory_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn victory_d3d12ma_empty_bytes(heaps: *mut c_void) -> u64;
+    fn victory_d3d12ma_oldest_empty_ms(heaps: *mut c_void) -> u64;
+    fn victory_d3d12ma_keep_empty(heaps: *mut c_void, max_bytes: u64, idle_ms: u64) -> u64;
     // upstream PR #5691: heap compaction.
     fn victory_d3d12ma_where(heaps: *mut c_void, texture: *mut c_void, heap: *mut u64, taken: *mut u64, size: *mut u64);
     fn victory_d3d12ma_sparse(heaps: *mut c_void, most: u64, sparse: *mut u64, cap: u64, count: *mut u64, free: *mut u64);
@@ -340,6 +343,40 @@ fn compaction_wanted_with(
 /// [`compaction_wanted`]'s free space, in heaps. (upstream PR #5691.)
 const COMPACT_SLACK_BLOCKS: u64 = 3;
 
+/// Total bytes currently held in completely empty pooled texture heaps.
+pub(crate) fn empty_bytes() -> u64 {
+    let Some(allocator) = ALLOCATOR.get().and_then(|a| a.as_ref()) else {
+        return 0;
+    };
+    // SAFETY: the allocator is live for the run.
+    unsafe { victory_d3d12ma_empty_bytes(allocator.raw) }
+}
+
+/// Releases retained completely empty texture heaps longest-empty first when
+/// empty bytes exceed `most` (or when over budget and empty for at least
+/// `OVER_BUDGET_IDLE_MS`). While usage stays at or below target on roomy cards
+/// (`used <= target`), empty heaps are kept up to `most` and recycled for new
+/// streamed textures without triggering synchronous WDDM heap destruction.
+pub(crate) fn keep_empty(most: u64, over_budget: bool) -> u64 {
+    const OVER_BUDGET_IDLE_MS: u64 = 1_000;
+    let Some(allocator) = ALLOCATOR.get().and_then(|a| a.as_ref()) else {
+        return 0;
+    };
+    let idle_ms = if over_budget { OVER_BUDGET_IDLE_MS } else { u64::MAX };
+    // SAFETY: the allocator is live for the run.
+    unsafe { victory_d3d12ma_keep_empty(allocator.raw, most, idle_ms) }
+}
+
+/// How long in milliseconds the longest-empty retained heap has been idle, or 0.
+#[allow(dead_code)]
+pub(crate) fn oldest_empty_ms() -> u64 {
+    let Some(allocator) = ALLOCATOR.get().and_then(|a| a.as_ref()) else {
+        return 0;
+    };
+    // SAFETY: the allocator is live for the run.
+    unsafe { victory_d3d12ma_oldest_empty_ms(allocator.raw) }
+}
+
 /// The pools' heaps, their count and bytes, and the bytes of all the
 /// allocator's heaps (the rest are heaps of one texture); `None` before
 /// the first texture. A pass over the heaps: for a line, not a frame.
@@ -521,6 +558,10 @@ mod tests {
 
             drop(texture);
             assert_eq!(taken(), 0);
+            assert!(victory_d3d12ma_empty_bytes(heaps) > 0, "empty block is retained until keep_empty");
+            assert!(victory_d3d12ma_keep_empty(heaps, u64::MAX, u64::MAX) == 0);
+            assert!(victory_d3d12ma_keep_empty(heaps, 0, u64::MAX) > 0, "keep_empty(0) releases retained empty blocks");
+            assert_eq!(victory_d3d12ma_empty_bytes(heaps), 0);
         }
     }
 

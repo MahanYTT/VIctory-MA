@@ -62,12 +62,12 @@ pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 /// of the program in [`CODE`]: see the comment of the first.
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
-// Adapted from @frizzynero (nerofrizzy/optimizer v0.1.1), sun tiles in 2f03a2df10503cef.
-// s20 holds the OR reduction read at 0xbe8. Keep its low nibble before the load at
-// 0x1334 replaces s20. Nothing else uses s9 before the pack. s8 comes from s21 & 15
-// or 2 via readfirstlane, so shifting and adding cannot carry between fields.
-// Neither SCC result is read before the next shift at 0x1390. s46 feeds v23..v26
-// for image_store at 0x13e4. Whether that view saturates to a byte is unverified.
+// Sun tile packing in 2f03a2df10503cef (CS_DepthProcessingHBO) and 6298cb5bfeb38e94
+// (CS_DepthProcessing). Both pack two 4-bit numbers into a tile byte; the upper nibble
+// comes from a wave OR reduction that can set a fifth bit, overflowing a saturating byte
+// view and corrupting the lower nibble (visible as dark 16x16 squares in sunlight).
+// Mask the upper value to 4 bits before shifting and combining with the lower nibble.
+// Neither SCC result is read before the next shift.
 const SUN_TILE_PACK: &[Code] = &[
     Code {
         len: 7424,
@@ -83,6 +83,22 @@ const SUN_TILE_PACK: &[Code] = &[
         from: 0x1354,
         to: 0x1358,
         words: &[0x98AE_0809], // s_lshl4_add_u32 s46, s9, s8
+        every_host: true,
+    },
+    Code {
+        len: 5376,
+        fnv: 0xef59_5edc_73bc_edba,
+        from: 0xc6c,
+        to: 0xc70,
+        words: &[0x870B_8F10], // s_and_b32 s11, s16, 15
+        every_host: true,
+    },
+    Code {
+        len: 5376,
+        fnv: 0xef59_5edc_73bc_edba,
+        from: 0xca4,
+        to: 0xca8,
+        words: &[0x98AC_0A0B], // s_lshl4_add_u32 s44, s11, s10
         every_host: true,
     },
 ];
@@ -1287,6 +1303,9 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         if super::sites::committed_guard() {
             f.u64(21);
         }
+        if super::sites::nvapi_op98() && super::sites::has_vertex_consumers(h) {
+            f.u64(0x4e56_4f50_3938);
+        }
     }
     any |= sited;
     // (tag 19) RT fast-path switches affecting listed ray-query programs
@@ -1763,6 +1782,26 @@ mod rt_shadow_denoise_tests {
         assert_eq!(insts[0].text(true), "s_mov_b32 s8, lit(0x41000000)");
         assert_eq!(insts[1].text(true), "s_mov_b32 s9, lit(0x41000000)");
         assert_eq!(insts[2].text(true), "s_mov_b32 s10, lit(0x41000000)");
+    }
+
+    #[test]
+    fn sun_tile_pack_decodes_both_depth_processing_patches() {
+        let expected = [
+            (7424usize, 0x7c6d_ae8c_1b0c_607bu64, 0x1330usize, "s_and_b32 s9, s20, 15"),
+            (7424usize, 0x7c6d_ae8c_1b0c_607bu64, 0x1354usize, "s_lshl4_add_u32 s46, s9, s8"),
+            (5376usize, 0xef59_5edc_73bc_edbau64, 0xc6cusize, "s_and_b32 s11, s16, 15"),
+            (5376usize, 0xef59_5edc_73bc_edbau64, 0xca4usize, "s_lshl4_add_u32 s44, s11, s10"),
+        ];
+        assert_eq!(SUN_TILE_PACK.len(), expected.len());
+        for (entry, (len, fnv, from, asm)) in SUN_TILE_PACK.iter().zip(expected) {
+            assert_eq!((entry.len, entry.fnv, entry.from, entry.to), (len, fnv, from, from + 4));
+            assert!(entry.every_host);
+            let mut code = Vec::with_capacity(8);
+            code.extend_from_slice(&entry.words[0].to_le_bytes());
+            code.extend_from_slice(&0xBF81_0000u32.to_le_bytes());
+            let insts = crate::gfx10::decode(&code).unwrap();
+            assert_eq!(insts[0].text(true), asm);
+        }
     }
 }
 

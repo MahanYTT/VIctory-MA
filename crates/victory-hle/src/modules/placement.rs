@@ -275,13 +275,13 @@ fn mode() -> Mode {
 }
 
 /// Reads the mode and, in fast or primary mode, which processors threads are
-/// bound to, and has the layer's frame threads bound as they start. Called
-/// once, before any title code runs.
+/// bound to, and registers placement and priority policy for the layer's frame
+/// threads as they start. Called once, before any title code runs.
 pub fn start() {
+    victory_gpu::on_frame_thread(frame_thread);
     if let Some(mask) = bound_to() {
         victory_gpu::set_frame_threads(mask.count_ones() as usize);
         victory_gpu::driver_threads::set_frame_processors(mask as u64);
-        victory_gpu::on_frame_thread(frame_thread);
         if background_ecores_mask().is_some() {
             victory_gpu::on_background_thread(bind_background_ecores);
         }
@@ -684,9 +684,45 @@ extern "system" fn title_start(start: *mut c_void) -> u32 {
     result
 }
 
-/// Binds a thread of the layer's that does a frame's work (`victory_gpu::on_frame_thread`).
+const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
+const THREAD_PRIORITY_ERROR_RETURN: i32 = i32::MAX;
+const RAISED_FRAME_THREADS: [&str; 4] = [
+    "victory-relay",
+    "victory-land",
+    "victory-submit-ahead",
+    "victory-thin-drain",
+];
+
+fn raised_frame_thread_priority(name: Option<&str>, current: i32) -> Option<i32> {
+    let named = name.is_some_and(|name| RAISED_FRAME_THREADS.contains(&name));
+    (named && current != THREAD_PRIORITY_ERROR_RETURN && current < THREAD_PRIORITY_ABOVE_NORMAL)
+        .then_some(THREAD_PRIORITY_ABOVE_NORMAL)
+}
+
+fn raise_frame_submission_thread(thread: *mut c_void) {
+    let get = host!("kernel32.dll", "GetThreadPriority": extern "system" fn(*mut c_void) -> i32);
+    let Some(priority) = raised_frame_thread_priority(std::thread::current().name(), get(thread)) else {
+        return;
+    };
+    let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
+    if set(thread, priority) == 0 {
+        tracing::warn!(
+            thread = std::thread::current().name(),
+            error = %std::io::Error::last_os_error(),
+            "thread placement: could not raise submission thread to ABOVE_NORMAL"
+        );
+    }
+}
+
+/// Binds a thread of the layer's that does a frame's work (`victory_gpu::on_frame_thread`)
+/// and raises submission-critical layer threads (`victory-relay`, `victory-land`,
+/// `victory-submit-ahead`) to `ABOVE_NORMAL` so job workers cannot starve them.
 fn frame_thread() {
-    bind(current_thread(), Side::Layer);
+    let thread = current_thread();
+    raise_frame_submission_thread(thread);
+    if bound_to().is_some() {
+        bind(thread, Side::Layer);
+    }
 }
 
 /// The report's line, when threads were bound since the last one.
@@ -711,6 +747,91 @@ fn report() {
 /// `CREATE_SUSPENDED`.
 const CREATE_SUSPENDED: u32 = 4;
 
+/// Maps `CreateThread` handle -> real title thread entry RVA (when started via
+/// the title's trampoline at `title+0x2215ea0`) so `SetThreadPriority` can
+/// prevent console-vs-PC priority inversions between Render/Subrender and
+/// SysDependency job workers.
+static THREAD_ENTRY_RVA: Mutex<Option<std::collections::HashMap<usize, usize>>> = Mutex::new(None);
+
+/// Title function RVA a thread will execute if started through its trampoline.
+/// Read before creating the thread because the title may free `parameter` once
+/// the new thread begins running.
+fn title_entry_rva(start: *const c_void, parameter: *mut c_void) -> Option<usize> {
+    if parameter.is_null() {
+        return None;
+    }
+    let base = crate::runtime::main_image()?;
+    if (start as usize).wrapping_sub(base) != 0x221_5ea0 {
+        return None;
+    }
+    // SAFETY: title's thread-start wrapper block `[real_fn, real_arg, handle]`.
+    let real_fn = unsafe { (parameter as *const usize).read_unaligned() };
+    Some(real_fn.wrapping_sub(base))
+}
+
+fn remember_thread_entry(thread: *mut c_void, rva: Option<usize>) {
+    if thread.is_null() {
+        return;
+    }
+    let mut map = THREAD_ENTRY_RVA.lock().unwrap_or_else(|e| e.into_inner());
+    let map = map.get_or_insert_with(std::collections::HashMap::new);
+    match rva {
+        Some(rva) => map.insert(thread as usize, rva),
+        None => map.remove(&(thread as usize)),
+    };
+}
+
+fn remembered_thread_entry(thread: *mut c_void) -> Option<usize> {
+    THREAD_ENTRY_RVA
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&(thread as usize)).copied())
+}
+
+/// Opt-in (`VICTORY_THREAD_PRIORITY_POLICY=1`): raises Render/Subrender title
+/// threads to `HIGHEST` (+2). Default OFF because under `VICTORY_DEFER_LISTS` +
+/// `VICTORY_SUBMIT_AHEAD` the `victory-list-*` and `victory-thin-drain` threads
+/// perform host D3D12 recording at `0/+1`, so elevating 8 Subrender threads to
+/// `+2` preempts thin-list drain on 8-core CPUs.
+fn thread_priority_policy_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("VICTORY_THREAD_PRIORITY_POLICY")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("1" | "on" | "true" | "ON" | "TRUE")
+        )
+    })
+}
+
+fn job_worker_priority() -> Option<i32> {
+    static PRIO: OnceLock<Option<i32>> = OnceLock::new();
+    *PRIO.get_or_init(|| {
+        std::env::var("VICTORY_JOB_PRIO")
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .map(|p| p.clamp(-2, 2))
+    })
+}
+
+/// Adjusts known title entry-RVA priorities to avoid PC priority inversions:
+/// boosts Render (`0x23cefb0`/`0x23cefe0`) and Subrender (`0x43c4140`) to
+/// `HIGHEST (+2)`, leaves `SysDependency` job workers (`0x221c1f0`) untouched
+/// unless `VICTORY_JOB_PRIO` is explicitly set (lowering them under heavy
+/// parallel simulation can starve main-thread task-graph joins), and always
+/// leaves `TIME_CRITICAL (15)` audio mixer untouched.
+fn adjust_title_priority(rva: usize, priority: i32) -> i32 {
+    match rva {
+        0x43c_4140 if priority < 2 => 2,
+        0x23c_efb0 | 0x23c_efe0 if priority < 2 => 2,
+        0x221_c1f0 if priority == 2 => job_worker_priority().unwrap_or(priority),
+        _ => priority,
+    }
+}
+
 /// A title image's new thread, bound where the title's threads run (the
 /// module's text) before it runs: created suspended, bound, then let go
 /// unless the title asked for it suspended.
@@ -723,6 +844,7 @@ pub extern "system" fn CreateThread(
     id: *mut u32,
 ) -> *mut c_void {
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
+    let rva = title_entry_rva(start, parameter);
     let (start, parameter, wrapped) = if !start.is_null() {
         // SAFETY: the title passes a thread start routine with this signature.
         let routine = unsafe { std::mem::transmute::<*const c_void, extern "system" fn(*mut c_void) -> u32>(start) };
@@ -739,10 +861,13 @@ pub extern "system" fn CreateThread(
             // SAFETY: Windows did not create a thread to take ownership.
             drop(unsafe { Box::from_raw(wrapped) });
         }
-    } else if bind_before_start {
-        bind(thread, Side::Title);
-        if flags & CREATE_SUSPENDED == 0 {
-            host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
+    } else {
+        remember_thread_entry(thread, rva);
+        if bind_before_start {
+            bind(thread, Side::Title);
+            if flags & CREATE_SUSPENDED == 0 {
+                host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
+            }
         }
     }
     thread
@@ -989,11 +1114,25 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
 
 fn set_thread_priority(
     thread: *mut c_void,
-    priority: i32,
+    mut priority: i32,
     mmcss: bool,
     register: impl FnOnce() -> Option<ProAudio>,
 ) -> i32 {
     use windows_sys::Win32::System::Threading::{GetCurrentThreadId, GetThreadId};
+    if thread_priority_policy_enabled()
+        && let Some(rva) = remembered_thread_entry(thread)
+    {
+        let adjusted = adjust_title_priority(rva, priority);
+        if adjusted != priority {
+            tracing::info!(
+                entry = format_args!("title+{rva:#x}"),
+                from = priority,
+                to = adjusted,
+                "thread priority adjusted for PC scheduling"
+            );
+            priority = adjusted;
+        }
+    }
     let clamped = if priority >= THREAD_PRIORITY_TIME_CRITICAL {
         priority
     } else {
@@ -1417,5 +1556,29 @@ pub(crate) mod tests {
     #[test]
     fn no_l3_cache_data_returns_an_empty_mask() {
         assert_eq!(largest_cache_mask(&[], u64::MAX), 0);
+    }
+
+    #[test]
+    fn thread_entry_tracking_and_priority_policy_prevent_inversions() {
+        use super::{
+            adjust_title_priority, raised_frame_thread_priority, remember_thread_entry,
+            remembered_thread_entry,
+        };
+        let [render, worker] = [0x7fff_fff1_usize, 0x7fff_fff3].map(|h| h as *mut std::ffi::c_void);
+        remember_thread_entry(render, Some(0x23c_efb0));
+        remember_thread_entry(worker, Some(0x43c_4140));
+        assert_eq!(remembered_thread_entry(render), Some(0x23c_efb0));
+        remember_thread_entry(render, None);
+        assert_eq!(remembered_thread_entry(render), None);
+        assert_eq!(adjust_title_priority(0x23c_efb0, 1), 2);
+        assert_eq!(adjust_title_priority(0x43c_4140, 0), 2);
+        assert_eq!(adjust_title_priority(0x221_c1f0, 2), 2);
+        assert_eq!(adjust_title_priority(0x221_c1f0, 15), 15);
+        assert_eq!(raised_frame_thread_priority(Some("victory-relay"), 0), Some(1));
+        assert_eq!(raised_frame_thread_priority(Some("victory-land"), 0), Some(1));
+        assert_eq!(raised_frame_thread_priority(Some("victory-submit-ahead"), 0), Some(1));
+        assert_eq!(raised_frame_thread_priority(Some("victory-thin-drain"), 0), Some(1));
+        assert_eq!(raised_frame_thread_priority(Some("victory-relay"), 1), None);
+        assert_eq!(raised_frame_thread_priority(Some("other"), 0), None);
     }
 }

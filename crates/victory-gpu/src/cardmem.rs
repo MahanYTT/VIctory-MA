@@ -163,6 +163,15 @@ const MARGIN_LEAST: u64 = 160 << 20;
 const RESERVE_LEAST: u64 = 256 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
 
+/// Maximum bytes of retained empty texture heaps to keep pooled before
+/// releasing the oldest ones (`crate::texheap::keep_empty`).
+pub(crate) fn spare_bytes(figures: Option<Figures>, kept: u64) -> u64 {
+    let least = crate::texheap::block().saturating_mul(2).max(128 << 20);
+    const MOST: u64 = 1 << 30;
+    let room = figures.map_or(0, |f| f.target().saturating_sub(f.used.saturating_sub(kept)));
+    (room / 2).clamp(least, MOST)
+}
+
 /// How long figures are held when no frame begins (a load).
 const HELD: Duration = Duration::from_millis(50);
 

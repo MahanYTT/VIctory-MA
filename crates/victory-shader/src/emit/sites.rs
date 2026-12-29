@@ -90,6 +90,17 @@ pub fn counted() -> bool {
     cfg!(feature = "diagnostics")
 }
 
+/// Committed triangle source for a device-qualified translation profile.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TrianglePositions {
+    Pool,
+    Sm610,
+    NvapiOp98,
+}
+
+pub const NVAPI_REGISTER: u32 = 127;
+pub const NVAPI_SPACE: u32 = 99;
+const HOST_NVAPI_OP98: u8 = 16;
 const HOST_INITIALIZED: u8 = 1;
 const HOST_RAY_QUERIES: u8 = 2;
 const HOST_TRIANGLE_POSITIONS: u8 = 4;
@@ -100,11 +111,49 @@ static HOST_RT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0
 
 /// Records the selected device's capabilities for RT translation.
 pub fn set_host_rt(queries: bool, triangle_positions: bool, committed_guard: bool) {
+    set_host_rt_mode(
+        queries,
+        if triangle_positions {
+            TrianglePositions::Sm610
+        } else {
+            TrianglePositions::Pool
+        },
+        committed_guard,
+    );
+}
+
+/// Selects an explicit committed-triangle vertex source. The runtime must
+/// qualify NVAPI `op98` on the selected device before publishing it.
+pub fn set_host_rt_mode(queries: bool, positions: TrianglePositions, committed_guard: bool) {
     let bits = HOST_INITIALIZED
         | (u8::from(queries) * HOST_RAY_QUERIES)
-        | (u8::from(queries && triangle_positions) * HOST_TRIANGLE_POSITIONS)
+        | (u8::from(queries && positions == TrianglePositions::Sm610) * HOST_TRIANGLE_POSITIONS)
+        | (u8::from(queries && positions == TrianglePositions::NvapiOp98) * HOST_NVAPI_OP98)
         | (u8::from(queries && committed_guard) * HOST_COMMITTED_GUARD);
     HOST_RT.store(bits, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether extended RT translations fetch triangle positions via SM 6.10.
+pub fn triangle_positions_6_10() -> bool {
+    HOST_RT.load(std::sync::atomic::Ordering::Acquire) & HOST_TRIANGLE_POSITIONS != 0
+}
+
+/// Whether extended RT translations fetch committed triangle positions directly
+/// from the BLAS via NVAPI shader extension `op98` (`u127, space99`).
+pub fn nvapi_op98() -> bool {
+    let host = HOST_RT.load(std::sync::atomic::Ordering::Acquire);
+    if host & HOST_INITIALIZED != 0 {
+        return host & HOST_NVAPI_OP98 != 0;
+    }
+    static OFFLINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFFLINE.get_or_init(|| std::env::var("VICTORY_RT_NVAPI_NATIVE").is_ok_and(|v| v == "1"))
+}
+
+/// Whether any listed site of program `hash` consumes committed triangle vertex positions.
+pub fn has_vertex_consumers(hash: u64) -> bool {
+    table()
+        .iter()
+        .any(|e| e.hash == hash && e.sites.iter().any(Site::needs_triangle_vertices))
 }
 
 /// Whether device selection has finished.
@@ -517,6 +566,11 @@ impl Site {
         } else {
             lists(self) || self.group_sites().into_iter().any(lists)
         }
+    }
+
+    pub(crate) fn needs_triangle_vertices(&self) -> bool {
+        let consumes = |s: &Site| s.loads.iter().any(|&(_, f)| matches!(f, Field::TriangleVertex(_)));
+        consumes(self) || self.group_sites().into_iter().any(consumes)
     }
 
     /// The other sites of its group, where the site is one of the table's (found by its

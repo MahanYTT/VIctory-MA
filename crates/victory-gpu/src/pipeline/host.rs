@@ -629,6 +629,9 @@ pub(crate) struct Stage {
     pub(crate) root_srvs: Vec<(u8, u32)>,
     /// Root UAVs: one-view tables.
     pub(crate) root_uavs: Vec<(u8, u32)>,
+    /// Root descriptor table parameter for NVIDIA NVAPI `op98` extension UAV
+    /// (`u127, space99`) when the stage's DXIL declares it.
+    pub(crate) nvapi_extn_param: Option<u32>,
     /// The program walks structures by the sites table
     /// (`victory_shader::emit::sites::listed`) and binds no host structure
     /// view: what `crate::rt::walks_bound` is told of at each bind.
@@ -2092,6 +2095,7 @@ impl HostPipeline {
                 promoted_uav_bundle: None,
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
+                nvapi_extn_param: None,
                 walks_listed: !t.root_srvs.iter().any(|&s| victory_shader::emit::sites::is_rtas_slot(s))
                     && shader.sites_program.is_some(),
                 heap_structures: !stage_fallback
@@ -2457,6 +2461,35 @@ impl HostPipeline {
                     ShaderVisibility: visibility,
                 });
             }
+            if compute.is_some()
+                && dxils
+                    .get(i)
+                    .and_then(|o| o.as_deref())
+                    .is_some_and(victory_shader::emit::uses_nvapi_op98)
+            {
+                let r_idx = ranges.len();
+                ranges.push(D3D12_DESCRIPTOR_RANGE1 {
+                    RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+                    NumDescriptors: 1,
+                    BaseShaderRegister: crate::nvapi::NVAPI_EXTN_REGISTER,
+                    RegisterSpace: crate::nvapi::NVAPI_EXTN_SPACE,
+                    Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                    OffsetInDescriptorsFromTableStart: 0,
+                });
+                let p_idx = params.len();
+                table_patches.push((p_idx, r_idx));
+                stage.nvapi_extn_param = Some(p_idx as u32);
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                            NumDescriptorRanges: 1,
+                            pDescriptorRanges: std::ptr::null(),
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
+            }
             let own_samplers = super::samplers::asked(&t.static_samplers);
             places.extend(super::samplers::places(&host.device, &own_samplers));
             for (n, s) in own_samplers.iter().enumerate() {
@@ -2600,6 +2633,19 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
+            let uses_nvapi = bound.first().is_some_and(|s| s.nvapi_extn_param.is_some());
+            let _nvapi_guard = if uses_nvapi {
+                match crate::nvapi::enter_extn_slot_space(
+                    &host.device,
+                    crate::nvapi::NVAPI_EXTN_REGISTER,
+                    crate::nvapi::NVAPI_EXTN_SPACE,
+                ) {
+                    Ok(guard) => Some(guard),
+                    Err(e) => return rejected("compute", e),
+                }
+            } else {
+                None
+            };
             let made = super::blobs::pipeline(
                 &name,
                 "compute",
@@ -2610,6 +2656,7 @@ impl HostPipeline {
                     attempt.create(PipelineDesc::Compute(&host.device, &desc))
                 },
             );
+            drop(_nvapi_guard);
             let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => return rejected("compute", e),
@@ -3459,6 +3506,7 @@ mod tests {
             promoted_table_srvs: vec![(0, 0, 0, 11, 10)],
             promoted_bundle: Some(BundlePlan { param: 11, count: 2, entries: vec![(0, 0, 0, 0, 10)] }),
             root_uavs: vec![(1, 12)],
+            nvapi_extn_param: None,
             promoted_table_uavs: vec![(0, 0, 0, 11, 13)],
             promoted_uav_bundle: Some(BundlePlan { param: 14, count: 2, entries: vec![] }),
             promoted_samplers: vec![(0, 0, 1, 15)],

@@ -57,28 +57,26 @@ const TIER_PREDICTED: u8 = 4;
 /// resident in RAM during startup to eliminate mid-gameplay draw stalls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PreloadNoDepthMode {
-    /// Default on native Windows: preload previously drawn/bake/cull pipelines
+    /// Opt-in (`auto`/`shadows`): preload previously drawn/bake/cull pipelines
     /// plus all `rts == 0` depth-only shadow-caster `graphics_no_depth` PSOs
-    /// (~18k PSOs, ~15 s startup, ~600 MB RAM), stopping unseen preloads if
-    /// RAM/commit headroom drops below the safety floor.
+    /// (~18k PSOs, ~15 s startup, ~600+ MB extra RAM), stopping unseen preloads
+    /// if RAM/commit headroom drops below the safety floor.
     Auto,
     /// Preload `drawn` + all `graphics_no_depth` (~73k PSOs, ~2 min startup)
     /// guarded by the 4 GiB RAM floor (`force` lowers floor to 1.5 GiB).
     All,
     /// Preload `drawn` + all `graphics_no_depth` down to an emergency 1.5 GiB floor.
     Force,
-    /// Preload only previously drawn, bake, and cull pipelines (default on Wine).
+    /// Default on both Windows and Wine: preload only previously drawn, bake,
+    /// and cull pipelines so unseen shadow-caster PSOs do not pin ~600+ MB of
+    /// idle private RAM and commit during gameplay.
     Drawn,
     /// Legacy behavior: only compute pipelines stay resident at startup.
     Off,
 }
 
-fn parse_preload_no_depth_mode(val: Option<&str>, on_wine: bool) -> PreloadNoDepthMode {
-    let default = if on_wine {
-        PreloadNoDepthMode::Drawn
-    } else {
-        PreloadNoDepthMode::Auto
-    };
+fn parse_preload_no_depth_mode(val: Option<&str>, _on_wine: bool) -> PreloadNoDepthMode {
+    let default = PreloadNoDepthMode::Drawn;
     let Some(raw) = val else {
         return default;
     };
@@ -5850,7 +5848,7 @@ mod tests {
 
     #[test]
     fn preload_no_depth_mode_parsing_and_ram_floors() {
-        assert_eq!(parse_preload_no_depth_mode(None, false), PreloadNoDepthMode::Auto);
+        assert_eq!(parse_preload_no_depth_mode(None, false), PreloadNoDepthMode::Drawn);
         assert_eq!(parse_preload_no_depth_mode(None, true), PreloadNoDepthMode::Drawn);
         assert_eq!(parse_preload_no_depth_mode(Some("all"), true), PreloadNoDepthMode::All);
         assert_eq!(parse_preload_no_depth_mode(Some("force"), false), PreloadNoDepthMode::Force);

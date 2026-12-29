@@ -371,6 +371,16 @@ pub(crate) struct Module {
     wave_size: Option<u32>,
     /// Radeon compute shared-value placement pass (`opt::values`).
     pub(crate) place_shared: bool,
+    /// Loop-iteration-limit comparison instructions recorded during lowering
+    /// for provably bounded loop guard elimination (`opt::bounded_loops`).
+    loop_limit_guards: Vec<u32>,
+    /// Legacy-mul zero-check select instructions recorded during lowering
+    /// for non-finiteness taint analysis (`opt::flm3`).
+    legacy_mul_guards: Vec<u32>,
+    /// Post-guard FMad fusion candidates (`opt::flm3`).
+    fmad_candidates: Vec<u32>,
+    /// Enables byte-index loop bound analysis in `opt::bounded_loops`.
+    allow_byte_loop: bool,
 }
 
 impl Default for Module {
@@ -412,6 +422,10 @@ impl Default for Module {
             threads: None,
             wave_size: None,
             place_shared: false,
+            loop_limit_guards: Vec::new(),
+            legacy_mul_guards: Vec::new(),
+            fmad_candidates: Vec::new(),
+            allow_byte_loop: false,
         }
     }
 }
@@ -628,6 +642,37 @@ impl Module {
         let t = self.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
         self.ty_res_ret_i32 = Some(t);
         t
+    }
+
+    pub(super) fn func_name(&self, f: u32) -> &str {
+        self.funcs[f as usize].name.as_str()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn forget_hints(&mut self, rewritten: impl Fn(u32) -> bool) {
+        self.legacy_mul_guards.retain(|&id| !rewritten(id));
+        self.fmad_candidates.retain(|&id| !rewritten(id));
+        self.loop_limit_guards.retain(|&id| !rewritten(id));
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn mark_legacy_mul_guard(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.legacy_mul_guards.push(i);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn mark_fmad_candidate(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.fmad_candidates.push(i);
+        }
+    }
+
+    pub(crate) fn mark_loop_limit_guard(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.loop_limit_guards.push(i);
+        }
     }
     pub fn func_ty(&mut self, ret: Ty, params: Vec<Ty>) -> Ty {
         self.ty(TypeDef::Func(ret, params))
@@ -1894,9 +1939,10 @@ impl Module {
                     continue;
                 }
                 strict[i as usize] = match &inst.op {
-                    Op::Bin(Bin::SDiv, a, b) => {
-                        non_finite(*a) || non_finite(*b) || non_finite(V::Inst(i))
-                    }
+                    // Keep every f32 division strict: even a positive lower bound on `b`
+                    // (e.g. `max(denom, 1e-20)`) can overflow `a / b` to `+Inf`, and
+                    // `nnan ninf nsz arcp` on `fdiv` breaks reciprocal/radiance guards.
+                    Op::Bin(Bin::SDiv, _, _) => true,
                     Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b) => {
                         non_finite(*a) || non_finite(*b)
                     }
@@ -3715,5 +3761,32 @@ mod tests {
         let Op::Phi(inc) = &m.insts[pid as usize].op else { unreachable!() };
         assert!(inc.iter().any(|&(_, b)| b == entry));
         assert!(inc.iter().any(|&(_, b)| b == edge_f || b == edge_t));
+    }
+
+    #[test]
+    fn sdiv_stays_strict_even_with_positive_divisor_bound() {
+        let mut m = Module::default();
+        let void = m.void();
+        let f32t = m.float();
+        let i32t = m.int(32);
+        let fty = m.func_ty(void, vec![]);
+        m.ptr(fty);
+        let _main = m.function("main", fty, None, true);
+        let entry = m.new_block();
+        let fmax_ty = m.func_ty(f32t, vec![i32t, f32t, f32t]);
+        let fmax_fn = m.function("dx.op.binary.f32", fmax_ty, None, false);
+        let op_fmax = m.i32(35);
+        let num = m.f32(1.0_f32.to_bits());
+        let eps = m.f32(1e-20_f32.to_bits());
+        let denom = m.call(entry, fmax_fn, vec![op_fmax, num, eps]);
+        let div = m.bin(entry, Bin::SDiv, num, denom);
+        m.terminate(entry, Term::Ret);
+
+        let strict = m.strict_fp_insts();
+        let V::Inst(div_idx) = div else { unreachable!() };
+        assert!(
+            strict[div_idx as usize],
+            "f32 division must stay strict even when divisor has a positive lower bound"
+        );
     }
 }

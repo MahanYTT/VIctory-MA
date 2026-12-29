@@ -1174,6 +1174,23 @@ pub fn streamed_final(blake3_hex: &str, base: usize) {
 /// calls.
 static PAGER_GLOBALS: std::sync::OnceLock<PagerGlobals> = std::sync::OnceLock::new();
 
+static MIP_JOB_ALLOC_ORIG: AtomicUsize = AtomicUsize::new(0);
+
+/// Detour around `0x20CF700(free_bytes)` when `VICTORY_STREAM_POOL_12G=1`:
+/// clamps free bytes so `[job + 0x24]` never exceeds `0x7FFF` 64 KiB pages and
+/// `0x43C513D` (`shl eax, 0x10; movsxd rcx, eax`) can never overflow `i32`.
+extern "system" fn mip_job_alloc_clamped(free_bytes: u64, rdx: u64, r8: u64, r9: u64) -> usize {
+    let arg0 = if victory_hle::pager::stream_pool_unlock_applied() {
+        victory_hle::pager::clamp_mip_job_free_bytes(free_bytes as i64)
+    } else {
+        free_bytes
+    };
+    // SAFETY: trampoline installed by `victory_loader::detour` before the title runs; forwards rdx/r8/r9 intact.
+    let orig: extern "system" fn(u64, u64, u64, u64) -> usize =
+        unsafe { std::mem::transmute(MIP_JOB_ALLOC_ORIG.load(Ordering::Acquire)) };
+    orig(arg0, rdx, r8, r9)
+}
+
 struct PagerGlobals {
     window_a: usize,
     window_size: usize,
@@ -1434,6 +1451,44 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
             // go to two allocators.
             Err(e) => panic!("{name} at title+{:#x} not replaced after its entry was compared: {e}; the pager would be \
                               half replaced", f.rva),
+        }
+    }
+    if victory_hle::pager::stream_pool_12g_enabled() {
+        let f = p.mip_job_alloc;
+        // SAFETY: image is mapped at `base`; entry bytes verified against the target title image.
+        let matches = unsafe { std::slice::from_raw_parts((base + f.rva) as *const u8, f.entry.len()) } == f.entry;
+        if !matches {
+            tracing::error!(
+                rva = format_args!("{:#x}", f.rva),
+                "hook: 0x20CF700 entry bytes mismatch; refusing VICTORY_STREAM_POOL_12G unlock"
+            );
+            victory_hle::pager::set_mip_job_clamp_installed(false);
+        } else {
+            // SAFETY: exact image hash and entry bytes verified above, no title code runs yet.
+            match unsafe {
+                victory_loader::detour(
+                    base + f.rva,
+                    f.entry,
+                    f.rip_relative,
+                    mip_job_alloc_clamped as *const () as usize,
+                    &MIP_JOB_ALLOC_ORIG,
+                )
+            } {
+                Ok(()) => {
+                    victory_hle::pager::set_mip_job_clamp_installed(true);
+                    tracing::info!(
+                        "hook: mip_job_alloc at title+{:#x} detoured with mandatory 0x7FFF free-page clamp (VICTORY_STREAM_POOL_12G=1)",
+                        f.rva
+                    );
+                }
+                Err(e) => {
+                    tracing::error!(
+                        "hook: mip_job_alloc at title+{:#x} detour failed ({e}); refusing VICTORY_STREAM_POOL_12G unlock",
+                        f.rva
+                    );
+                    victory_hle::pager::set_mip_job_clamp_installed(false);
+                }
+            }
         }
     }
     Ok(())

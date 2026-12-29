@@ -114,12 +114,218 @@ float3 sanitize_hdr(float3 c)
     return select(isfinite(c), max(c, 0.0f), 0.0f);
 }
 
+float3 unpack_655(uint v)
+{
+    return float3(
+        saturate((float)(v & 63u) * 0.0158730168f),
+        saturate((float)((v >> 6u) & 31u) * 0.0322580636f),
+        saturate((float)((v >> 11u) & 31u) * 0.0322580636f));
+}
+
 float3 decode_oct(float2 e)
 {
     float nz = 1.0f - abs(e.x) - abs(e.y);
     float t  = saturate(-nz);
     float2 xy = e + select(e >= 0.0f, -t, t);
     return safe_normalize(float3(xy, nz), float3(0.0f, 0.0f, 1.0f));
+}
+
+float3 decode_gbuf_normal(float3 rgb)
+{
+    uint3 b = uint3(255.0f * rgb);
+    uint v = b.x | (b.y << 8u) | (b.z << 16u);
+    return decode_oct(mad(0.000488400517f, float2(v & 4095u, (v >> 12u) & 4095u), -1.0f));
+}
+
+uint surface_class(uint matFlags)
+{
+    const uint id = matFlags & 7u;
+    return select((matFlags & 3u) == 1u, 1u,
+        select(id == 2u, 2u,
+        select((id == 3u) | ((matFlags & 64u) != 0u), 3u, 0u)));
+}
+
+// Nearby same-surface neighbourhood gather for disoccluded or young-history pixels:
+// - Stationary occluders borrow converged previous-frame light from same-surface neighbours
+//   (suppressing dark trails and speckles behind camera-revealed surfaces).
+// - Moving occluders use only current-frame nearby surface light so shadows never lag.
+struct Nearby
+{
+    float3 diff;
+    float3 spec;
+    float  specWeight;
+    float3 half655;
+    float  halfWeight;
+    float  weight;
+    float3 fresh;
+    float  freshWeight;
+    bool   still;
+};
+
+Nearby look_nearby(
+    uint2 pix,
+    float4 screenParams,
+    float3 pos,
+    float3 N,
+    float linearZ,
+    uint surfaceClass,
+    float4 cam8,
+    float4 cam24,
+    float3 cam40,
+    float2 mvScale,
+    float exposure,
+    bool history,
+    float4 r0,
+    float4 r1,
+    float4 r2,
+    float4 r3)
+{
+    Nearby o;
+    o.diff = 0.0f;
+    o.spec = 0.0f;
+    o.specWeight = 0.0f;
+    o.half655 = 0.0f;
+    o.halfWeight = 0.0f;
+    o.weight = 0.0f;
+    o.fresh = 0.0f;
+    o.freshWeight = 0.0f;
+    bool stands = false;
+    bool moves = false;
+    const float radius = 0.026f * screenParams.x;
+    const int2 last = int2(screenParams.xy) - 1;
+    const float turn = 6.2831853f * frac(52.9829189f * frac(dot(float2(pix), float2(0.06711056f, 0.00583715f))));
+    const uint taps = history ? 16u : 8u;
+    const float share = history ? 0.0625f : 0.125f;
+    // Check depth and plane distance before fetching material, normal, and diffuse
+    // textures: most neighbourhood taps fail depth or plane rejection and need not
+    // touch those textures, while keeping the loop un-unrolled preserves register
+    // occupancy for the majority of pixels that never enter this path.
+    [loop]
+    for (uint i = 0u; i < taps; ++i)
+    {
+        float r = sqrt(((float)i + 0.5f) * share);
+        float sn, cs;
+        sincos(turn + 2.39996323f * (float)i, sn, cs);
+        int2 q = int2(round(float2(pix) + radius * r * float2(cs, sn)));
+        if (any(q < 0) | any(q > last))
+        {
+            continue;
+        }
+        const int3 q3 = int3(q, 0);
+        float dq = depthTex.Load(q3).x;
+        if (dq == 0.0f)
+        {
+            continue;
+        }
+        float2 uvq = (float2(q) + 0.5f) * screenParams.zw;
+        float2 mvq = 0.0f;
+        if (history)
+        {
+            mvq = mvTex.SampleLevel(s0, uvq, 0.0f).xy;
+        }
+        float zq = cam8.x / ((cam8.y + 1.0f) - dq);
+        float2 ndcq = float2(mad(uvq.x, 2.0f, -1.0f), mad(uvq.y, -2.0f, 1.0f));
+        float3 posq = zq * float3(
+            mad(cam8.z,  ndcq.x, mad(cam8.w,  ndcq.y, cam24.x)),
+            mad(cam24.y, ndcq.x, mad(cam24.z, ndcq.y, cam24.w)),
+            mad(cam40.x, ndcq.x, mad(cam40.y, ndcq.y, cam40.z)));
+        bool same = abs(dot(posq - pos, N)) <= 0.012f * linearZ;
+        if (!same)
+        {
+            if (history & (zq < 0.97f * linearZ))
+            {
+                float2 went = mad(mvScale, mvq, uvq);
+                float3 c = posq.x * r0.xyw + posq.y * r1.xyw + posq.z * r2.xyw + r3.xyw;
+                float2 stood = (abs(c.z) > 1.0e-6f)
+                    ? float2(mad(0.5f, c.x / c.z, 0.5f), mad(-0.5f, c.y / c.z, 0.5f))
+                    : float2(0.0f, 0.0f);
+                if (!(c.z > 0.0f) || length(went - stood) > 0.002f)
+                {
+                    moves = true;
+                }
+                else
+                {
+                    stands = true;
+                }
+            }
+            continue;
+        }
+        uint matq = asuint(gbufMatTex.Load(q3).y);
+        float3 normq = gbufNormTex.Load(q3).xyz;
+        float3 diffq = sanitize_hdr(curDiffTex.Load(q3).xyz * exposure);
+        if (surface_class(matq) != surfaceClass)
+        {
+            continue;
+        }
+        float nd = dot(decode_gbuf_normal(normq), N);
+        if (nd < 0.85f)
+        {
+            continue;
+        }
+        float near = (1.15f - r) * nd * nd;
+        o.fresh += near * diffq;
+        o.freshWeight += near;
+        if (!history)
+        {
+            continue;
+        }
+        float2 prevq = mad(mvScale, mvq, uvq);
+        if (any(prevq <= 0.0f) | any(prevq >= 1.0f))
+        {
+            continue;
+        }
+        int3 pq = int3(min(int2(prevq * screenParams.xy), last), 0);
+        float signedZ = prevDepthTex.Load(pq).x;
+        float pz = abs(signedZ);
+        uint meta = asuint(prevMetaTex.Load(pq).x);
+        float3 pdiff = sanitize_hdr(prevDiffTex.Load(pq).xyz);
+        float3 pspec = sanitize_hdr(prevSpecTex.Load(pq).xyz);
+        // The half-res 6-5-5 texel is written by its even/even pixel (section 9).
+        // Verify that writer's surface class matches before borrowing its packed light.
+        int2 halfCoord = pq.xy >> 1;
+        uint phalf = asuint(prevHalfTex.Load(int3(halfCoord, 0)).x);
+        uint writerMeta = asuint(prevMetaTex.Load(int3(halfCoord << 1, 0)).x);
+        if ((pz == 0.0f) | (abs(pz - zq) > 0.05f * zq))
+        {
+            continue;
+        }
+        uint seen = meta & 15u;
+        if (((meta >> 6u) != surfaceClass) | (seen < 3u))
+        {
+            continue;
+        }
+        float w = (float)seen * near;
+        o.diff += w * pdiff;
+        if (signedZ < 0.0f)
+        {
+            o.spec += w * pspec;
+            o.specWeight += w;
+        }
+        if ((writerMeta >> 6u) == surfaceClass)
+        {
+            o.half655 += w * unpack_655(phalf);
+            o.halfWeight += w;
+        }
+        o.weight += w;
+    }
+    if (o.weight > 0.0f)
+    {
+        o.diff *= 1.0f / o.weight;
+    }
+    if (o.specWeight > 0.0f)
+    {
+        o.spec *= 1.0f / o.specWeight;
+    }
+    if (o.halfWeight > 0.0f)
+    {
+        o.half655 /= o.halfWeight;
+    }
+    if (o.freshWeight > 0.0f)
+    {
+        o.fresh /= o.freshWeight;
+    }
+    o.still = stands & !moves;
+    return o;
 }
 
 float2 encode_oct_unorm(float3 n)
@@ -280,9 +486,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
     bool isMat1 = (matId2 == 1u);
     bool isMat2 = (matId3 == 2u);
     bool isMat1Or2 = isMat1 | isMat2;
-    uint surfaceClass = select(isMat1, 1u,
-        select(isMat2, 2u,
-        select((matId3 == 3u) | ((matFlags & 64u) != 0u), 3u, 0u)));
+    uint surfaceClass = surface_class(matFlags);
 
     // Reconstruct linear depth and view/world-relative position.
     float2 ndc = float2(mad(uv.x, 2.0f, -1.0f), mad(uv.y, -2.0f, 1.0f));
@@ -307,6 +511,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
     int    effHistCount = 1;
     float  negMaxPrevDepth = asfloat(0x80000000u);
     float  prevExp = 0.0f;
+    bool   noHistory = true;
+    bool   young = false;
+    float3 prevComp = 0.0f;
 
     bool reprojInBounds = (enableReproj != 0u) &
         (abs(mad(prevUV.x, 2.0f, -1.0f)) < 1.0f) &
@@ -394,6 +601,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
         float wSum = reprojW.x + reprojW.y + reprojW.z + reprojW.w;
         if (wSum > 0.0f)
         {
+            noHistory = false;
             float invWSum = 1.0f / wSum;
             reprojW *= invWSum;
 
@@ -458,10 +666,70 @@ void main(uint3 dtid : SV_DispatchThreadID)
             blendFactor = 1.0f - (1.0f / (float)clampedHist);
 
             // Perceptually compressed HDR temporal blend for diffuse GI.
-            float3 prevComp = select(prevDiff > 1.0f, sqrt(prevDiff), prevDiff);
+            // Only treat genuinely young pixels as needing neighbourhood fill; skip
+            // surfaces where the title intentionally caps `effHistCount` below `histCount`.
+            young = (histCount <= 5) & (effHistCount >= histCount);
+            prevComp = select(prevDiff > 1.0f, sqrt(prevDiff), prevDiff);
             float3 curComp  = select(curDiff  > 1.0f, sqrt(curDiff),  curDiff);
             float3 blended  = lerp(curComp, prevComp, blendFactor);
             diffOut = select(blended > 1.0f, blended * blended, blended);
+        }
+    }
+
+    // 5b. Disoccluded or young-history pixels: gather nearby same-surface neighbours
+    //     once; stationary occluders borrow converged history while moving occluders
+    //     use fresh current-frame light to avoid trailing shadows.
+    float  fillBlend = 0.0f;
+    float3 fillSpec = 0.0f;
+    bool   haveFillSpec = false;
+    float3 fillHalf = 0.0f;
+    float  halfBlend = 0.0f;
+    const bool fill = (enableReproj != 0u) & noHistory;
+    if (young | fill)
+    {
+        float4 nr0 = 0.0f, nr1 = 0.0f, nr2 = 0.0f, nr3 = 0.0f;
+        if (fill)
+        {
+            nr0 = asfloat(cbPrevVP_d[26]);
+            nr1 = asfloat(cbPrevVP_d[27]);
+            nr2 = asfloat(cbPrevVP_d[28]);
+            nr3 = asfloat(cbPrevVP_d[29]);
+        }
+        Nearby by = look_nearby(
+            pix, screenParams, pos, N, linearZ, surfaceClass,
+            cam8, cam24, cam40, mvScale, expCur.x, fill,
+            nr0, nr1, nr2, nr3);
+        if (young)
+        {
+            if (by.freshWeight > 1.0f)
+            {
+                float3 now = lerp(curDiff, by.fresh, 0.85f);
+                float3 curComp = select(now > 1.0f, sqrt(now), now);
+                float3 blended = lerp(curComp, prevComp, blendFactor);
+                diffOut = select(blended > 1.0f, blended * blended, blended);
+            }
+        }
+        else
+        {
+            if (by.freshWeight > 1.0f)
+            {
+                diffOut = lerp(curDiff, by.fresh, 0.85f);
+            }
+            if (by.still & (by.weight > 4.0f))
+            {
+                prevExp = asfloat(prevExpBuf.Load(srv_bias(2u)));
+                fillBlend = 0.9f;
+                float3 from = sanitize_hdr(by.diff * prevExp);
+                float3 fromComp = select(from > 1.0f, sqrt(from), from);
+                float3 curComp  = select(diffOut > 1.0f, sqrt(diffOut), diffOut);
+                float3 blended  = lerp(curComp, fromComp, fillBlend);
+                diffOut = select(blended > 1.0f, blended * blended, blended);
+                haveFillSpec = by.specWeight > 0.0f;
+                fillSpec = sanitize_hdr(by.spec * prevExp);
+                fillHalf = by.half655;
+                halfBlend = (by.halfWeight > 0.0f) ? fillBlend : 0.0f;
+                effHistCount = 9;
+            }
         }
     }
 
@@ -525,6 +793,10 @@ void main(uint3 dtid : SV_DispatchThreadID)
             tonemapScale = asfloat(cbTonemap_d[9].x) * WaveReadLaneFirst(expLutTex.Load(int3(0, 0, 0)).x);
         }
     }
+    if (hasSpec & (specWeight == 0.0f) & haveFillSpec & (fillBlend > 0.0f))
+    {
+        tonemapScale = asfloat(cbTonemap_d[9].x) * WaveReadLaneFirst(expLutTex.Load(int3(0, 0, 0)).x);
+    }
 
     // 7. Specular GI temporal accumulation (defer tonemap_fwd/inv until a history blend actually occurs).
     float3 specFinal = 0.0f;
@@ -555,6 +827,12 @@ void main(uint3 dtid : SV_DispatchThreadID)
                     specVal = tonemap_inv(lerp(tmSpec, tmPrevSpec, specWeight), tonemapScale);
                 }
             }
+        }
+        else if (haveFillSpec && fillBlend > 0.0f)
+        {
+            float3 tmSpec     = tonemap_fwd(specVal, tonemapScale);
+            float3 tmFillSpec = tonemap_fwd(fillSpec, tonemapScale);
+            specVal = tonemap_inv(lerp(tmSpec, tmFillSpec, fillBlend), tonemapScale);
         }
 
         specFinal = sanitize_hdr(specVal * expCur.y);
@@ -629,12 +907,10 @@ void main(uint3 dtid : SV_DispatchThreadID)
             int2 maxHalf = int2(max(0.0f, floor((screenParams.xy - 1.0f) * 0.5f)));
             int2 prevHalfPix = clamp(int2(round(prevPixF * 0.5f)), int2(0, 0), maxHalf);
             uint prev16 = asuint(prevHalfTex.Load(int3(prevHalfPix, 0)).x);
-            float3 p = float3(
-                saturate((float)(prev16 & 63u) * 0.0158730168f),
-                saturate((float)((prev16 >> 6u) & 31u) * 0.0322580636f),
-                saturate((float)((prev16 >> 11u) & 31u) * 0.0322580636f));
-            c = lerp(c, p, blendFactor);
+            float3 p = unpack_655(prev16);
+            c = mad(blendFactor, p - c, c);
         }
+        c = lerp(c, fillHalf, halfBlend);
 
         uint p0 = (uint)(63.0f * saturate(c.x));
         uint p1 = (uint)(31.0f * saturate(c.y));

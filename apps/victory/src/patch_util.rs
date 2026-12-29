@@ -60,10 +60,13 @@ pub(crate) fn within(size: usize, rva: usize, len: usize) -> bool {
 /// # Safety
 /// `base..base + size` must be mapped and readable.
 pub(crate) unsafe fn holds(base: usize, size: usize, rva: usize, expected: &[u8]) -> bool {
-    within(size, rva, expected.len())
-        // SAFETY: bounds checked above against caller's mapped image.
-        && unsafe { std::slice::from_raw_parts((base + rva) as *const u8, expected.len()) }
-            == expected
+    if !within(size, rva, expected.len()) {
+        return false;
+    }
+    let at = base + rva;
+    // SAFETY: bounds checked above against caller's mapped image.
+    let live = unsafe { std::slice::from_raw_parts(at as *const u8, expected.len()) };
+    live == expected || victory_loader::title_code_before_tls(at, live) == expected
 }
 
 /// Checks the BLAKE3 hex digest of `len` bytes at `base + rva` inside `base..base + size`.
@@ -80,9 +83,14 @@ pub(crate) unsafe fn matches_blake3(
     if !within(size, rva, len) {
         return false;
     }
+    let at = base + rva;
     // SAFETY: bounds checked above against caller's mapped image.
-    let slice = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, len) };
-    blake3::hash(slice).to_hex().as_str().eq_ignore_ascii_case(expected_hex)
+    let live = unsafe { std::slice::from_raw_parts(at as *const u8, len) };
+    blake3::hash(live).to_hex().as_str().eq_ignore_ascii_case(expected_hex)
+        || blake3::hash(&victory_loader::title_code_before_tls(at, live))
+            .to_hex()
+            .as_str()
+            .eq_ignore_ascii_case(expected_hex)
 }
 
 /// FNV-1a 64-bit hash for compact region verification.
@@ -106,9 +114,10 @@ pub(crate) unsafe fn matches_fnv64(
     if !within(size, rva, len) {
         return false;
     }
+    let at = base + rva;
     // SAFETY: bounds checked above against caller's mapped image.
-    let slice = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, len) };
-    fnv64(slice) == expected
+    let live = unsafe { std::slice::from_raw_parts(at as *const u8, len) };
+    fnv64(live) == expected || fnv64(&victory_loader::title_code_before_tls(at, live)) == expected
 }
 
 /// 14-byte position-independent `jmp [rip+0]; dq target`.
@@ -263,11 +272,16 @@ pub(crate) unsafe fn jump_near_stub_blake3(
     }
     // SAFETY: caller guarantees mapped readable code.
     let slice = unsafe { std::slice::from_raw_parts(target as *const u8, len) };
-    if !blake3::hash(slice)
+    let matches_live = blake3::hash(slice)
         .to_hex()
         .as_str()
-        .eq_ignore_ascii_case(expected_blake3)
-    {
+        .eq_ignore_ascii_case(expected_blake3);
+    let matches_pre_tls = !matches_live
+        && blake3::hash(&victory_loader::title_code_before_tls(target, slice))
+            .to_hex()
+            .as_str()
+            .eq_ignore_ascii_case(expected_blake3);
+    if !matches_live && !matches_pre_tls {
         return Err(format!("BLAKE3 mismatch at {target:#x}"));
     }
     let old = slice.to_vec();

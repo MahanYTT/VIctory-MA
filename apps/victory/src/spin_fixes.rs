@@ -29,8 +29,38 @@ use crate::patch_util::{
 };
 
 /// Maximum spin iterations before falling through to the title's slow wait (`+0x4BAB`).
-/// Tuned for modern 65–140 cycle `PAUSE` latency (Intel 12th+ / AMD Zen 4/5).
-pub const CRITICAL_SPIN_CAP: u32 = 128;
+/// Calibrated to `1024` on AMD Zen 4/5 (~65-cycle `PAUSE`) and `512` on Intel
+/// 12th-gen+ hybrid cores (~140-cycle `PAUSE`); `VICTORY_TTAS_SPIN_CAP` overrides
+/// within `0..=16384`.
+pub const CRITICAL_SPIN_CAP: u32 = 1024;
+const CRITICAL_SPIN_CAP_INTEL: u32 = 512;
+
+fn is_intel_cpu() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let r = core::arch::x86_64::__cpuid(0);
+        // "GenuineIntel": ebx="Genu", edx="ineI", ecx="ntel"
+        r.ebx == 0x756e_6547 && r.edx == 0x4965_6e69 && r.ecx == 0x6c65_746e
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+fn critical_spin_cap() -> u32 {
+    if let Ok(raw) = std::env::var("VICTORY_TTAS_SPIN_CAP")
+        && let Ok(v) = raw.trim().parse::<u32>()
+        && v <= 16_384
+    {
+        return v;
+    }
+    if is_intel_cpu() {
+        CRITICAL_SPIN_CAP_INTEL
+    } else {
+        CRITICAL_SPIN_CAP
+    }
+}
 
 /// Owner word representing an unlocked critical section.
 const CS_FREE: u64 = 0xFFFF_FFFF_0000_0000;
@@ -55,7 +85,7 @@ fn critical_spin_stub(base: usize) -> Vec<u8> {
     let mut code = vec![0x85, 0xED, 0x74, 0x00]; // test ebp, ebp; jz exhausted
     let to_exhausted = code.len() - 1;
     code.push(0xB8); // mov eax, CAP
-    code.extend(CRITICAL_SPIN_CAP.to_le_bytes());
+    code.extend(critical_spin_cap().to_le_bytes());
     code.extend([0x39, 0xC5, 0x0F, 0x47, 0xE8]); // cmp ebp, eax; cmova ebp, eax
     code.extend([0x49, 0xBE]); // movabs r14, CS_FREE
     code.extend(CS_FREE.to_le_bytes());

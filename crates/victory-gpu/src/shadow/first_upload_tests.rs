@@ -61,7 +61,7 @@ pub(crate) fn with_object(test: impl FnOnce(&mut [u8])) {
     }
 
     assert!(!bufobj::direct_wanted(), "run without VICTORY_OBJECT_DIRECT");
-    assert!(super::buffers().is_empty() && !super::owned_sends_waiting(), "run in isolation");
+    assert!(super::buffers().map().is_empty() && !super::owned_sends_waiting(), "run in isolation");
     let mut bytes = vec![0x35u8; 5 << 20];
     let object = Object::new(bytes.as_mut_ptr() as usize, bytes.len(), 0, 0, Heap::Coherent, false, false);
     assert!(bufobj::created(&object).is_empty());
@@ -73,7 +73,7 @@ pub(crate) fn with_object(test: impl FnOnce(&mut [u8])) {
 #[cfg(windows)]
 fn assert_idle() {
     assert_eq!(crate::host::submissions(), (0, 0), "run this test alone");
-    assert!(buffers().is_empty());
+    assert!(buffers().map().is_empty());
     assert!(LOOSE.read().unwrap().is_empty());
     assert_eq!(regions::taken_now(), [0, 0]);
     assert_eq!(taken_copies(), [0, 0]);
@@ -93,7 +93,7 @@ impl Drop for Registration {
         REFUSE_CLOSE_ARENA.set(false);
         // Nothing was submitted. Release the test's sends and copy even on panic.
         drop(owned_sends(0));
-        unregister_from(buffers_mut, self.0, self.0 as u64, stage::changed, drop);
+        unregister_from(self.0, self.0 as u64, stage::changed, drop);
         regions::untake(self.0);
     }
 }
@@ -206,8 +206,8 @@ fn refused_first_upload_preserves_pending_bytes_and_honors_a_winner() {
                     "published a copy without its first upload"
                 );
                 {
-                    let map = buffers();
-                    let entry = &map[&(a, start)];
+                    let table = buffers();
+                    let entry = &table.map()[&(a, start)];
                     assert_eq!(entry.end, a + n);
                     assert!(entry.taken && entry.upload && entry.object.is_none());
                     assert!(entry.shadow.is_none());
@@ -226,7 +226,7 @@ fn refused_first_upload_preserves_pending_bytes_and_honors_a_winner() {
         assert_eq!(copy.span(), (a, n));
         assert!(copy.taken && copy.owned());
         assert_eq!(taken_copies(), [1, n]);
-        assert!(!buffers()[&(a, start)].upload);
+        assert!(!buffers().map()[&(a, start)].upload);
         assert!(Arc::ptr_eq(&copy, &find(a, n).expect("published copy")));
         assert!(owned_sends_waiting());
         let sends = owned_sends(0);

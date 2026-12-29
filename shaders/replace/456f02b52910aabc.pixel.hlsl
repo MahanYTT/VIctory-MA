@@ -244,7 +244,7 @@ float4 main(PSInput input) : SV_Target0
 
         float maxCoc = 0.0f;
         [branch]
-        if (haveDofParams || (focalLen < focusDist))
+        if (focalLen < focusDist)
         {
             uint4 cb_dc_mode = haveDcMode ? cachedDcMode : cb1.Load4(min(cb1Base + 220u, RAW_MAX_OFFSET));
             float rawMax;

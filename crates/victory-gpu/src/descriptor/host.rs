@@ -60,12 +60,16 @@ pub(crate) struct HostHeap {
     step: u32,
     /// Slots mirroring the title's.
     count: u32,
-    /// Dynamic slots from `dynamic_base` on: [`SINGLES`] in view heaps,
+    /// Dynamic slots from `dynamic_base` on: [`SINGLES`] (minus
+    /// `PLANE_VIEWS` when `VICTORY_PLANE_MAIN_HEAP` is on) in view heaps,
     /// none in sampler heaps.
     dynamic: u32,
     /// The first dynamic slot: the slot after the null slot that ends the
     /// title's ([`HostHeap::title_null`]).
     dynamic_base: u32,
+    /// Optional 256-slot depth-plane pass descriptor ring carved from the end
+    /// of `SINGLES` in this view heap (`VICTORY_PLANE_MAIN_HEAP`).
+    ring: Option<std::sync::Arc<crate::host::PlaneRing>>,
     sampler: bool,
     /// Fixed at adapter selection, just like the shader translation policy.
     pub(super) radeon_descriptor_holds: bool,
@@ -100,6 +104,10 @@ pub(crate) struct HostHeap {
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset), packed as a bitset (1 = taken, 0 = free).
     next: Mutex<DynamicSlots>,
+    /// Lock-free dynamic slot pool (`VICTORY_V2_DESC_FAST`, default ON).
+    /// When `Some`, replaces `next` and `kept_dynamic` for all dynamic slot
+    /// allocations, keeps, and releases on view heaps.
+    fast_pool: Option<super::v2_fast::AtomicSlotPool>,
     /// Dynamic slots (`index >= dynamic_base`) that currently hold a resource
     /// in `kept`, packed as atomic bitset words so `release()` skips locking
     /// `kept` for single slots held by lists (`make_held`).
@@ -879,13 +887,27 @@ impl HostHeap {
         let shifts = table("raw view shifts by view heap slot")
             .map(|(buffer, gpu, data)| (gpu, std::sync::Arc::new(Shifts::new(buffer, data as *mut u32))));
         // A view heap: [0, count) the title's, `title_null` null, the single
-        // slots, the staged views, null to the end.
-        let (dynamic, dynamic_base) = if sampler {
-            (0, count)
+        // slots (with optional `PlaneRing` carved from the end of `SINGLES`),
+        // the staged views, null to the end.
+        let (dynamic, dynamic_base, planes) = if sampler {
+            (0, count, 0)
         } else {
             let end = if null == 0 { count } else { title_end(size) };
-            (SINGLES, end + 1)
+            let (dynamic, ring_off) = if crate::perf_flags::plane_main_heap() {
+                let handed_out = SINGLES - crate::host::PLANE_VIEWS;
+                (handed_out, Some(handed_out))
+            } else {
+                (SINGLES, None)
+            };
+            (dynamic, end + 1, ring_off.map_or(0, |at| end + 1 + at))
         };
+        let ring = (planes != 0).then(|| {
+            crate::host::PlaneRing::new(
+                heap.clone(),
+                cpu + planes as usize * step as usize,
+                gpu + u64::from(planes) * u64::from(step),
+            )
+        });
         #[cfg(feature = "diagnostics")]
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
         // `kept` covers title slots, `title_null`, and dynamic `SINGLES`; the
@@ -903,6 +925,7 @@ impl HostHeap {
             count,
             dynamic,
             dynamic_base,
+            ring,
             sampler,
             radeon_descriptor_holds: crate::vendor::policy().radeon_descriptor_holds,
             cbv_stride_word: crate::vendor::policy().cbv_stride_word,
@@ -929,6 +952,8 @@ impl HostHeap {
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
             next: Mutex::new(DynamicSlots::new(dynamic, fixed)),
+            fast_pool: (!sampler && dynamic != 0 && super::v2_fast::enabled())
+                .then(|| super::v2_fast::AtomicSlotPool::new(dynamic, fixed)),
             kept_dynamic: (0..(dynamic as usize).div_ceil(64))
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
@@ -1012,6 +1037,11 @@ impl HostHeap {
     /// view.
     fn null_sampler(&self, index: u32) {
         null_sampler(self.cpu(index));
+    }
+
+    /// Depth-plane pass descriptor ring carved from this view heap, if enabled.
+    pub(crate) fn plane_ring(&self) -> Option<std::sync::Arc<crate::host::PlaneRing>> {
+        self.ring.clone()
     }
 }
 
@@ -1914,16 +1944,32 @@ impl HostHeap {
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let taken = guard.take_batch(n, preferred);
-        let free = guard.free;
-        let used = guard.len - free;
-        let new_peak = used > guard.peak;
-        if new_peak {
-            guard.peak = used;
-        }
-        drop(guard);
-        if new_peak {
+        let (taken, free, new_peak_used) = if let Some(pool) = &self.fast_pool {
+            let approx_free = pool.free();
+            let batch = batch_size(n, preferred, approx_free, self.dynamic);
+            let taken = if batch > n && batch <= approx_free {
+                pool.alloc(batch)
+                    .map(|first| (first, batch))
+                    .or_else(|| pool.alloc(n).map(|first| (first, n)))
+            } else {
+                pool.alloc(n).map(|first| (first, n))
+            };
+            let free = pool.free();
+            let peak = taken.and_then(|_| pool.update_peak());
+            (taken, free, peak)
+        } else {
+            let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            let taken = guard.take_batch(n, preferred);
+            let free = guard.free;
+            let used = guard.len - free;
+            let new_peak = used > guard.peak;
+            if new_peak {
+                guard.peak = used;
+            }
+            drop(guard);
+            (taken, free, new_peak.then_some(used))
+        };
+        if let Some(used) = new_peak_used {
             note_singles_peak(used, self.dynamic);
         }
         let Some((first, n)) = taken else {
@@ -2442,7 +2488,26 @@ impl HostHeap {
             return;
         }
         let mut old = Vec::new();
-        {
+        if let Some(pool) = &self.fast_pool {
+            let base = self.dynamic_base as usize;
+            for &(first, n) in runs {
+                let Some(at) = first.checked_sub(self.dynamic_base) else {
+                    continue;
+                };
+                if at >= self.dynamic || n == 0 {
+                    continue;
+                }
+                pool.release_with(at, n, |bit| {
+                    if let Some(resource) = self.kept[base + bit as usize]
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                    {
+                        old.push(resource);
+                    }
+                });
+            }
+        } else {
             let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
             for &(first, n) in runs {
                 let Some(at) = first.checked_sub(self.dynamic_base) else {
@@ -2581,6 +2646,14 @@ impl HostHeap {
         use std::sync::atomic::Ordering::{Relaxed, Release};
         let Some(rel) = index.checked_sub(self.dynamic_base) else { return };
         if rel < self.dynamic {
+            if let Some(pool) = &self.fast_pool {
+                if kept {
+                    pool.mark_kept(rel);
+                } else {
+                    pool.clear_kept(rel);
+                }
+                return;
+            }
             let word = &self.kept_dynamic[(rel as usize) / 64];
             let bit = 1u64 << ((rel as usize) % 64);
             let cur = word.load(Relaxed);
@@ -3137,6 +3210,7 @@ impl HostHeap {
                 }
             }
         }
+        let _drawing = if for_draw { crate::bufahead::drawing() } else { None };
         #[cfg(not(feature = "diagnostics"))]
         let mut made = self.made.lock(index);
         // For a draw, the wait is timed only when another thread holds
@@ -3367,6 +3441,13 @@ impl HostHeap {
                 }
             }
             let later = !for_draw && (view.is_buffer() || waiting.is_some());
+            if later
+                && view.is_buffer()
+                && crate::bufahead::on()
+                && let Some((address, len)) = ahead_range(&view)
+            {
+                crate::bufahead::written(address, len);
+            }
             let sampler_slot = self.sampler_made.get(index as usize);
             if let Some(slot) = sampler_slot {
                 slot.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -4423,7 +4504,15 @@ fn buffer_srv(
     desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> MakeResult<MadeView> {
-    let Some(shadow) = crate::shadow::try_found(address, len)? else {
+    let ahead = crate::bufahead::fetch_begin();
+    let shadow = crate::shadow::try_found(address, len)?;
+    crate::bufahead::fetch_end(
+        ahead,
+        address,
+        len,
+        shadow.as_ref().map_or(0, |s| std::sync::Arc::as_ptr(&**s) as usize),
+    );
+    let Some(shadow) = shadow else {
         null_buffer(buffer_null::NO_COPY);
         return Ok(None);
     };
@@ -4652,7 +4741,15 @@ fn buffer_uav_inner(
     force_raw: bool,
 ) -> MakeResult<MadeView> {
     use buffer_null as w;
-    let Some(shadow) = crate::shadow::try_found(address, len)? else {
+    let ahead = crate::bufahead::fetch_begin();
+    let shadow = crate::shadow::try_found(address, len)?;
+    crate::bufahead::fetch_end(
+        ahead,
+        address,
+        len,
+        shadow.as_ref().map_or(0, |s| std::sync::Arc::as_ptr(&**s) as usize),
+    );
+    let Some(shadow) = shadow else {
         null_buffer(w::NO_COPY);
         return Ok(None);
     };
@@ -5106,12 +5203,36 @@ pub(super) fn make_resolved(
     Ok(Some((kept, shift, resolved)))
 }
 
+fn ahead_range(view: &View) -> Option<(u64, u64)> {
+    let (address, len) = match view {
+        &View::Constant(address, size) => (address, u64::from(size)),
+        View::Shader(r, Some(_)) | View::Unordered(r, _, Some(_)) => {
+            let r = *r as crate::object::This;
+            if crate::resource::host_resource(r).is_some() {
+                return None;
+            }
+            crate::resource::buffer_bytes(r).map(|(data, len)| (data as u64, len))?
+        }
+        View::Placed(_, resource, _) if resource[0] == 1 => buffer_extent(view)?,
+        _ => return None,
+    };
+    (!crate::heapfeed::holds(address, len)).then_some((address, len))
+}
+
 fn make_inner(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeResult<MadeView> {
     let Some(host) = host() else { return Ok(None) };
     let device = &host.device;
     Ok(match view {
         &View::Constant(address, size) => {
-            let Some(shadow) = crate::shadow::try_find(address, u64::from(size))? else { return Ok(None) };
+            let ahead = crate::bufahead::fetch_begin();
+            let shadow = crate::shadow::try_find(address, u64::from(size))?;
+            crate::bufahead::fetch_end(
+                ahead,
+                address,
+                u64::from(size),
+                shadow.as_ref().map_or(0, |s| std::sync::Arc::as_ptr(s) as usize),
+            );
+            let Some(shadow) = shadow else { return Ok(None) };
             let gpu = shadow.gpu(address);
             if gpu % 256 != 0 {
                 once!(

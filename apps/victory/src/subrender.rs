@@ -348,8 +348,8 @@ mod tests {
 
     #[test]
     fn default_recording_workers_scale_without_oversubscribing_six_core_cpus() {
-        // <= 12T (4C/8T, 6C/12T, 6P+8E bound) -> 6 recording threads; 16T+ -> 8.
-        assert_eq!(default_workers(8, 8), Some(6));
+        // <= 8T (4C/8T) keeps the built-in 5; 12T (6C/12T) -> 6; 16T+ -> 8.
+        assert_eq!(default_workers(8, 8), None);
         assert_eq!(default_workers(8, 12), Some(6));
         assert_eq!(default_workers(8, 14), Some(7));
         assert_eq!(default_workers(8, 16), Some(8));
@@ -721,50 +721,70 @@ mod tests {
     #[test]
     fn lighting_wave_orders_the_active_producer_before_c() {
         let source = 12;
-        let c = PART_C_PHASE.addr();
-        for (four_way, producer) in [(false, source), (true, PART_A2_PHASE.addr())] {
-            let order = LightingOrder::new(true, four_way, source, false, false, ThreeWaySync::Past46).unwrap();
-            let ready = [(11, source), (22, PART_A2_PHASE.addr()), (33, c)];
+        let (a2, c) = (PART_A2_PHASE.addr(), PART_C_PHASE.addr());
+        for (tier, producer) in [(3u8, source), (4u8, a2)] {
+            let order = LightingOrder::new(tier, source, false, false, ThreeWaySync::Past46);
             let mut out = [33, 11, 22];
-            order.order_wave(&mut out, ready.into_iter());
-            assert_eq!(out, if producer == source { [11, 33, 22] } else { [22, 11, 33] });
+            let phase_of = |t: usize| match t {
+                11 => source,
+                22 => a2,
+                33 => c,
+                _ => 0,
+            };
+            order.order_wave(&mut out, phase_of);
+            assert_eq!(out, if producer == source { [11, 33, 22] } else { [11, 22, 33] });
         }
     }
 
     #[test]
-    fn lighting_worker_keeps_the_active_producer_ahead_of_c() {
+    fn lighting_worker_keeps_the_active_producer_ahead_of_b_and_c() {
         let source = 12;
-        let c = PART_C_PHASE.addr();
-        for (four_way, producer) in [(false, source), (true, PART_A2_PHASE.addr())] {
+        let (a2, b, c) = (PART_A2_PHASE.addr(), PART_B_PHASE.addr(), PART_C_PHASE.addr());
+        // 2-way: Part B never runs ahead of Part A when a2_first is on.
+        let two = LightingOrder::new(2, source, true, false, ThreeWaySync::Past46);
+        assert_eq!(two.worker_pick(0, &[(0, b), (2, source)]), 2);
+        assert_eq!(two.worker_pick(0, &[(0, source), (2, b)]), 0);
+        // 3-way & 4-way: producer stays ahead of C for all safe sync modes.
+        for (tier, producer) in [(3u8, source), (4u8, a2)] {
             for sync in [ThreeWaySync::Past46, ThreeWaySync::Past47, ThreeWaySync::Full] {
-                let order = LightingOrder::new(true, four_way, source, false, false, sync).unwrap();
-                assert_eq!(order.producer, producer);
-                assert_eq!(order.worker_pick(Some(producer), c, 1, None, None), 0);
-                assert_eq!(order.worker_pick(Some(c), 0, 0, Some(2), None), 2);
-                assert_eq!(order.worker_pick(Some(99), c, 1, Some(2), None), 2);
-                assert_eq!(order.worker_pick(Some(99), c, 1, None, None), 1);
+                let order = LightingOrder::new(tier, source, false, false, sync);
+                assert_eq!(order.worker_pick(1, &[(0, producer), (1, c)]), 0);
+                assert_eq!(order.worker_pick(0, &[(0, c), (2, producer)]), 2);
+                assert_eq!(order.worker_pick(1, &[(1, c), (2, producer)]), 2);
+                assert_eq!(order.worker_pick(1, &[(1, c)]), 1);
             }
-            assert!(LightingOrder::new(true, four_way, source, false, false, ThreeWaySync::None).is_none());
         }
-        assert!(LightingOrder::new(true, false, 0, true, false, ThreeWaySync::Past46).is_none());
-        assert!(LightingOrder::new(false, false, source, true, false, ThreeWaySync::Past46).is_none());
+        // 3-way is refused when sync is None.
+        assert!(!allow_three_way(ThreeWaySync::None, None));
+        assert!(!allow_three_way(ThreeWaySync::None, Some("1")));
+        assert!(allow_three_way(ThreeWaySync::Past46, None));
+        assert!(!allow_three_way(ThreeWaySync::Past46, Some("0")));
     }
 
     #[test]
     fn lighting_wave_starts_a1_first_and_never_starts_c_ahead_of_a1() {
         let source = 12;
         let (a2, b, c) = (PART_A2_PHASE.addr(), PART_B_PHASE.addr(), PART_C_PHASE.addr());
-        let order = LightingOrder::new(true, true, source, false, true, ThreeWaySync::Past46).unwrap();
-        assert_eq!(order.a1, Some(source));
-        let ready = [(11, source), (22, a2), (33, b), (44, c)];
+        let order = LightingOrder::new(4, source, true, true, ThreeWaySync::Past46);
         let mut out = [44, 99, 33, 22, 11, 77];
-        order.order_wave(&mut out, ready.into_iter());
-        assert_eq!(out, [11, 22, 99, 33, 44, 77]);
-        assert_eq!(order.worker_pick(Some(99), c, 1, None, Some(3)), 3);
-        assert_eq!(order.worker_pick(Some(c), 0, 0, None, Some(3)), 3);
-        assert_eq!(order.worker_pick(Some(source), c, 2, None, None), 0);
-        assert_eq!(order.worker_pick(Some(99), c, 1, Some(2), Some(3)), 2);
-        assert_eq!(order.worker_pick(Some(99), 77, 1, None, Some(3)), 1);
+        let phase_of = |t: usize| match t {
+            11 => source,
+            22 => a2,
+            33 => b,
+            44 => c,
+            _ => 0,
+        };
+        order.order_wave(&mut out, phase_of);
+        // A1 hoisted to front; A2 precedes B and C within their places.
+        assert_eq!(out[0], 11);
+        let pos = |x: usize| out.iter().position(|&v| v == x).unwrap();
+        assert!(pos(22) < pos(33));
+        assert!(pos(22) < pos(44));
+        assert_eq!(order.worker_pick(1, &[(1, c), (3, source)]), 3);
+        assert_eq!(order.worker_pick(0, &[(0, c), (3, source)]), 3);
+        assert_eq!(order.worker_pick(2, &[(0, source), (2, c)]), 0);
+        assert_eq!(order.worker_pick(1, &[(1, c), (2, a2), (3, source)]), 2);
+        assert_eq!(order.worker_pick(1, &[(3, source)]), 1);
     }
 
     #[test]
@@ -1228,9 +1248,9 @@ unsafe extern "C" {
 // its place: the instruction itself for a slot below five, else the same
 // on the cell `track_cell` gives. `victory_track_cell` takes the record,
 // the slot and the kind on the stack, returns the cell in rax and keeps
-// every other general/XMM register. Callers that must preserve RFLAGS
-// (`victory_shadow_view_r12/r15`, `victory_track_clear_*`) already save/restore
-// RFLAGS themselves, so these helpers skip redundant microcoded pushfq/popfq.
+// every other general/XMM register. Every replaced `mov` instruction
+// preserves RFLAGS in the title, so all six track routines save/restore
+// RFLAGS around `cmp` and the helper call.
 std::arch::global_asm!(
     "
     .globl victory_track_cell
@@ -1347,9 +1367,11 @@ victory_shadow_view_r15:
 
     .globl victory_track_load_first
 victory_track_load_first:
+    pushfq
     cmp edi, 5
     jae 1f
     mov r12, [r13 + rdi*8]
+    popfq
     ret
 1:  push rax
     push r13
@@ -1359,13 +1381,16 @@ victory_track_load_first:
     lea rsp, [rsp + 24]
     mov r12, [rax]
     pop rax
+    popfq
     ret
 
     .globl victory_track_store_first
 victory_track_store_first:
+    pushfq
     cmp edi, 5
     jae 1f
     mov [r13 + rdi*8], r12
+    popfq
     ret
 1:  push rax
     push r13
@@ -1375,6 +1400,7 @@ victory_track_store_first:
     lea rsp, [rsp + 24]
     mov [rax], r12
     pop rax
+    popfq
     ret
 
     .globl victory_track_clear_second
@@ -1398,9 +1424,11 @@ victory_track_clear_second:
 
     .globl victory_track_load_second
 victory_track_load_second:
+    pushfq
     cmp r12d, 5
     jae 1f
     mov rbx, [r14 + r12*8 + 0x28]
+    popfq
     ret
 1:  push rax
     push r14
@@ -1410,13 +1438,16 @@ victory_track_load_second:
     lea rsp, [rsp + 24]
     mov rbx, [rax]
     pop rax
+    popfq
     ret
 
     .globl victory_track_store_second
 victory_track_store_second:
+    pushfq
     cmp r12d, 5
     jae 1f
     mov [r14 + r12*8 + 0x28], rbx
+    popfq
     ret
 1:  push rax
     push r14
@@ -1426,6 +1457,7 @@ victory_track_store_second:
     lea rsp, [rsp + 24]
     mov [rax], rbx
     pop rax
+    popfq
     ret
 
     .globl victory_track_clear_first
@@ -1511,6 +1543,7 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
     // scheduling of this frame's waves.
     lpt_flush_deferred_wakes();
     lpt_flush_pending_wakes();
+    LIGHT_QUEUED.store(0, Ordering::Release);
     SPLIT_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
     SPLIT_3WAY_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
     SPLIT_4WAY_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
@@ -1598,15 +1631,19 @@ fn hex_bytes(bytes: &[u8]) -> String {
 /// must point to readable mapped memory.
 unsafe fn verify_byte_checks(base: usize, checks: &[ByteCheck]) -> Result<(), String> {
     for check in checks {
+        let at = base + check.rva;
         // SAFETY: caller guarantees readable mapped memory for this image.
-        let actual = unsafe { std::slice::from_raw_parts((base + check.rva) as *const u8, check.expected.len()) };
+        let live = unsafe { std::slice::from_raw_parts(at as *const u8, check.expected.len()) };
+        // The loader rewrites TLS loads and may change what follows them:
+        // compare the image's own pre-TLS bytes.
+        let actual = victory_loader::title_code_before_tls(at, live);
         if actual != check.expected {
             return Err(format!(
                 "{} at title+{:#x} byte mismatch (expected {}, got {})",
                 check.name,
                 check.rva,
                 hex_bytes(check.expected),
-                hex_bytes(actual),
+                hex_bytes(&actual),
             ));
         }
     }
@@ -2067,126 +2104,126 @@ fn a2_first_enabled() -> bool {
     })
 }
 
-/// The three-way producer is the exact Part A instance, until a worker takes it.
-/// In four-way frames A2 owns the same signal and optionally precedes B too.
+/// Which parts of the split lighting have to leave the queue before which.
+///
+/// The parts wait for each other on the workers that run them. Keeping every
+/// waiting consumer (Part B / Part C) behind every part it waits for (Part A1,
+/// Part A2 / A, and Part B under `full` sync) in both [`Self::order_wave`] and
+/// [`Self::worker_pick`] (including FIFO / initial pops) guarantees no worker
+/// parks on a part whose producer is still sitting in the queue.
+#[derive(Clone, Copy, Debug)]
 struct LightingOrder {
-    producer: usize,
-    /// Exact Part A1 instance (four-way) until a worker takes it, when Part C waits for A1 exit.
-    a1: Option<usize>,
-    before_b: bool,
-    before_c: bool,
+    /// Exact Part A / A1 instance for this frame; 0 once a worker has taken it.
+    source: usize,
+    four_way: bool,
+    /// Part B waits for Part A2 (4-way) or Part A (2/3-way) at `49b`/`62eb`/`0x4e`.
+    b_waits: bool,
+    /// Part C waits for Part A2 / A (`VICTORY_LIGHTING_3WAY_SYNC`).
+    c_waits: bool,
+    /// Part C waits for Part A1 exit (`VICTORY_LIGHTING_A1_SYNC` / `VICTORY_LIGHTING_4WAY_C_AFTER_A1`).
+    c_waits_a1: bool,
+    /// Part C waits for Part B's end (`full`).
+    c_waits_b: bool,
 }
 
 impl LightingOrder {
-    fn current(split_3way: bool, split_4way: bool) -> Option<Self> {
-        Self::while_queued(
-            split_3way,
-            split_4way,
-            LIGHT_IN_FLIGHT.load(Ordering::Acquire) & LIGHT_PART_A2 != 0,
-            LIGHT_SRC_PHASE.load(Ordering::Acquire),
-            a2_first_enabled(),
-            lighting_a1_sync_enabled(),
-            lighting_3way_sync(),
-        )
+    /// Active ordering constraints for this frame while any waited-for part is still queued.
+    fn current() -> Option<Self> {
+        (LIGHT_QUEUED.load(Ordering::Acquire) != 0).then(|| {
+            Self::new(
+                LIGHT_TIER.load(Ordering::Acquire),
+                LIGHT_SRC_PHASE.load(Ordering::Acquire),
+                a2_first_enabled(),
+                lighting_a1_sync_enabled(),
+                lighting_3way_sync(),
+            )
+        })
     }
 
-    fn while_queued(
-        split_3way: bool,
-        split_4way: bool,
-        a2_in_flight: bool,
-        source: usize,
-        a2_first: bool,
-        a1_sync: bool,
-        sync: ThreeWaySync,
-    ) -> Option<Self> {
-        let a1_queued = a1_sync && source != 0;
-        if !split_3way || (split_4way && !a2_in_flight && !a1_queued) {
-            return None;
+    fn new(tier: u8, source: usize, a2_first: bool, c_after_a1: bool, sync: ThreeWaySync) -> Self {
+        Self {
+            source,
+            four_way: tier == 4,
+            b_waits: a2_first,
+            c_waits: tier >= 3 && sync != ThreeWaySync::None,
+            c_waits_a1: tier >= 4 && c_after_a1,
+            c_waits_b: tier >= 3 && sync == ThreeWaySync::Full,
         }
-        Self::new(split_3way, split_4way, source, a2_first, a1_sync, sync)
     }
 
-    fn new(
-        split_3way: bool,
-        split_4way: bool,
-        source: usize,
-        a2_first: bool,
-        a1_sync: bool,
-        sync: ThreeWaySync,
-    ) -> Option<Self> {
-        let producer = if split_4way { PART_A2_PHASE.addr() } else { source };
-        let a1 = (split_4way && a1_sync && source != 0).then_some(source);
-        let before_b = split_4way && a2_first;
-        let before_c = split_3way && sync != ThreeWaySync::None;
-        (producer != 0 && (before_b || before_c)).then_some(Self { producer, a1, before_b, before_c })
+    fn is_part(&self, phase: usize) -> bool {
+        phase != 0
+            && (phase == self.source
+                || phase == PART_A2_PHASE.addr()
+                || phase == PART_B_PHASE.addr()
+                || phase == PART_C_PHASE.addr())
     }
 
-    fn is_consumer(&self, phase: usize) -> bool {
-        (self.before_b && phase == PART_B_PHASE.addr()) || (self.before_c && phase == PART_C_PHASE.addr())
+    /// Whether `waiting` waits for `first`.
+    fn waits_for(&self, waiting: usize, first: usize) -> bool {
+        let is_source = self.source != 0 && first == self.source;
+        let is_producer = if self.four_way { first == PART_A2_PHASE.addr() } else { is_source };
+        if waiting == PART_B_PHASE.addr() {
+            self.b_waits && is_producer
+        } else if waiting == PART_C_PHASE.addr() {
+            (self.c_waits && is_producer)
+                || (self.c_waits_a1 && is_source)
+                || (self.c_waits_b && first == PART_B_PHASE.addr())
+        } else {
+            false
+        }
     }
 
-    fn order_wave(&self, out: &mut [usize], ready: impl Iterator<Item = (usize, usize)>) {
-        let (mut a1, mut producer, mut b, mut c) = (None, None, None, None);
-        for (task, phase) in ready {
-            if self.a1 == Some(phase) {
-                a1 = Some(task);
-            } else if phase == self.producer {
-                producer = Some(task);
-            } else if self.before_b && phase == PART_B_PHASE.addr() {
-                b = Some(task);
-            } else if self.before_c && phase == PART_C_PHASE.addr() {
-                c = Some(task);
+    /// Puts the lighting parts among `tasks` in topological order within their
+    /// existing slots, and moves Part A1 to the head of a 4-way batch when Part C
+    /// waits for A1. Every other task keeps its relative order.
+    fn order_wave(&self, tasks: &mut [usize], phase_of: impl Fn(usize) -> usize) {
+        let mut places = [0usize; 4];
+        let mut parts = [(0usize, 0usize); 4];
+        let mut n = 0;
+        let mut a1_task = None;
+        for (at, &task) in tasks.iter().enumerate() {
+            let phase = phase_of(task);
+            if self.is_part(phase) && n < parts.len() {
+                (places[n], parts[n]) = (at, (task, phase));
+                n += 1;
+                if self.c_waits_a1 && self.source != 0 && phase == self.source {
+                    a1_task = Some(task);
+                }
             }
         }
-        if let Some(producer) = producer {
-            for consumer in [b, c].into_iter().flatten() {
-                order_lighting_producer(out, producer, consumer);
-            }
+        let mut left = [true; 4];
+        for &place in &places[..n] {
+            let next = (0..n).find(|&i| {
+                left[i] && !(0..n).any(|k| k != i && left[k] && self.waits_for(parts[i].1, parts[k].1))
+            });
+            let Some(next) = next else { break };
+            left[next] = false;
+            tasks[place] = parts[next].0;
         }
-        if let Some(a1) = a1
-            && let Some(at) = out.iter().position(|&task| task == a1)
+        if let Some(a1) = a1_task
+            && let Some(at) = tasks.iter().position(|&task| task == a1)
         {
-            out[..=at].rotate_right(1);
+            tasks[..=at].rotate_right(1);
         }
     }
 
-    // Called only with a hoist credit. A consumer's weight can justify a
-    // hoist, but its ready producer gets that slot, even if it weighs less.
-    // Nor is C started ahead of an A1 still queued, at the head or at `a1_j`.
-    fn worker_pick(
-        &self,
-        ready_head: Option<usize>,
-        best_phase: usize,
-        pick: usize,
-        producer_j: Option<usize>,
-        a1_j: Option<usize>,
-    ) -> usize {
-        let pick = self.producer_pick(ready_head, best_phase, pick, producer_j);
-        let c = PART_C_PHASE.addr();
-        let picks_c = if pick == 0 { ready_head == Some(c) } else { best_phase == c && Some(pick) != producer_j };
-        let a1_at = if self.a1.is_some() && ready_head == self.a1 { Some(0) } else { a1_j };
-        match a1_at {
-            Some(j) if picks_c => j,
-            _ => pick,
-        }
-    }
-
-    fn producer_pick(&self, ready_head: Option<usize>, best_phase: usize, pick: usize, producer_j: Option<usize>) -> usize {
-        if let Some(j) = producer_j
-            && ready_head.is_some_and(|phase| self.is_consumer(phase))
-        {
-            return j;
-        }
-        if pick != 0 && self.is_consumer(best_phase) {
-            if ready_head == Some(self.producer) {
-                return 0;
-            }
-            return producer_j.unwrap_or(pick);
-        }
-        pick
+    /// Returns the earliest queued lighting part that the part at `pick` waits for,
+    /// or `pick` itself if none of the queued `parts` must precede it.
+    fn worker_pick(&self, pick: usize, parts: &[(usize, usize)]) -> usize {
+        let Some(&(_, picked)) = parts.iter().find(|&&(at, _)| at == pick) else {
+            return pick;
+        };
+        parts
+            .iter()
+            .filter(|&&(_, phase)| self.waits_for(picked, phase))
+            .map(|&(at, _)| at)
+            .min()
+            .unwrap_or(pick)
     }
 }
 
+#[cfg(test)]
 fn order_lighting_producer(tasks: &mut [usize], producer: usize, consumer: usize) {
     let producer_at = tasks.iter().position(|&task| task == producer);
     let consumer_at = tasks.iter().position(|&task| task == consumer);
@@ -2676,7 +2713,7 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
 
     let split_3way = SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
     let split_4way = SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
-    let order = LightingOrder::current(split_3way, split_4way);
+    let order = LightingOrder::current();
     let mode = lpt_mode();
     if mode != LptMode::Off && (room > 0 || order.is_some()) {
         // SAFETY: we exclusively hold `queue_mutex` and workers have not yet been woken.
@@ -2776,12 +2813,13 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                 let initial = lpt_schedule_wave(&tasks[..count], mode, limit, &mut out[..count]);
 
                 if let Some(ref order) = order {
-                    let ready = tasks[..count]
-                        .iter()
-                        .zip(&phases[..count])
-                        .filter(|(t, _)| t.1 != 0)
-                        .map(|(&(task, _, _), &phase)| (task, phase));
-                    order.order_wave(&mut out[..count], ready);
+                    order.order_wave(&mut out[..count], |task| {
+                        tasks[..count]
+                            .iter()
+                            .zip(&phases[..count])
+                            .find(|(t, _)| t.0 == task && t.1 != 0)
+                            .map_or(0, |(_, &phase)| phase)
+                    });
                 }
                 grant_initial_credits(&ACTIVE_DYN_HOISTED, &INITIAL_HOISTS, initial as u32, credit_tracking);
 
@@ -2944,33 +2982,65 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
             return res;
         }
 
+        let head_phase = (head_ptr as *const usize).read();
+        let order = LightingOrder::current();
         let pop_idx = LPT_WAVE_POPS.fetch_add(1, Ordering::Relaxed);
-        match pop_credit(
+        let credit = pop_credit(
             pop_idx,
             INITIAL_HOISTS.load(Ordering::Relaxed),
             WAVE_WORKERS.load(Ordering::Relaxed),
             ACTIVE_DYN_HOISTED.load(Ordering::Acquire),
             count,
-        ) {
-            PopCredit::InheritInitial => {
-                TLS_DYN_HOISTED.with(|c| c.set(true));
-                return res;
+        );
+        // Even on FIFO / initial pops, never hand out a waiting lighting consumer
+        // (Part B / Part C) while a part it waits for is still queued in this wave.
+        let rotate_to_head = |ring: *mut usize, read_idx: usize, slot0: usize, pick: usize| {
+            let best_ptr = ring.add((read_idx + 1 + pick) & 127).read();
+            for k in (1..=pick).rev() {
+                let src = (read_idx + 1 + k - 1) & 127;
+                let dst = (read_idx + 1 + k) & 127;
+                ring.add(dst).write(ring.add(src).read());
             }
-            PopCredit::Fifo => return res,
-            PopCredit::MayHoist if !lpt_dynamic_pop_enabled() => return res,
-            PopCredit::MayHoist => {}
+            ring.add(slot0).write(best_ptr);
+        };
+        if !matches!(credit, PopCredit::MayHoist if lpt_dynamic_pop_enabled()) {
+            if matches!(credit, PopCredit::InheritInitial) {
+                TLS_DYN_HOISTED.with(|c| c.set(true));
+            }
+            if let Some(order) = order
+                && count > 1
+                && order.is_part(head_phase)
+            {
+                let mut parts = [(0usize, 0usize); 4];
+                parts[0] = (0, head_phase);
+                let mut parts_n = 1usize;
+                for j in 1..count {
+                    let ptr = ring.add((read_idx + 1 + j) & 127).read();
+                    if ptr == 0 {
+                        break;
+                    }
+                    let phase = (ptr as *const usize).read();
+                    if order.is_part(phase) && parts_n < parts.len() {
+                        parts[parts_n] = (j, phase);
+                        parts_n += 1;
+                    }
+                }
+                let pick = order.worker_pick(0, &parts[..parts_n]);
+                if pick > 0 {
+                    rotate_to_head(ring, read_idx, slot0, pick);
+                }
+            }
+            return res;
         }
 
         const DYN_HEAVY_US: u32 = 3_000;
         let use_ema = matches!(lpt_mode(), LptMode::Dynamic | LptMode::All);
         let (allow_dep, _, _) = hoist_dep_cfg();
         let snap = EvalSnap::capture(base, use_ema, fast, allow_dep);
-        let head_phase = (head_ptr as *const usize).read();
         let revision = WEIGHT_REVISION.load(Ordering::Acquire);
         // The head runs next either way: its real readiness decides whether
         // it is skipped, not whether it could itself have been hoisted.
         let (head_ready, _, head_w) = lpt_eval_phase_snap(head_phase, snap);
-        let order = LightingOrder::current(snap.split_3way, snap.split_4way);
         let write_idx = ((base + 0x9C3_BE48) as *const u32).read_volatile() as u64 & 127;
         let stamp = (revision / EMA_WRITE_DONE) << 7 | write_idx;
         let stable_bound = fast && revision.is_multiple_of(EMA_WRITE_DONE) && stamp < (1 << 34);
@@ -2988,9 +3058,15 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
         let mut best_w = 0u32;
         let mut bound = 0u32;
         let mut segment_end = (slot0 + count) & 127;
-        let mut producer_j = None;
-        let mut a1_j = None;
-        let mut best_phase = 0;
+        let mut parts = [(0usize, 0usize); 4];
+        let mut parts_n = 0usize;
+        if let Some(order) = order
+            && head_ready
+            && order.is_part(head_phase)
+        {
+            parts[0] = (0, head_phase);
+            parts_n = 1;
+        }
         for j in 1..count {
             let ptr = ring.add((read_idx + 1 + j) & 127).read();
             if ptr == 0 {
@@ -3001,14 +3077,14 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
             let (_, hoistable, w) = lpt_eval_phase_snap(phase, snap);
             bound = bound.max(w);
             if hoistable {
-                if order.as_ref().is_some_and(|order| phase == order.producer) {
-                    producer_j = Some(j);
-                }
-                if order.as_ref().is_some_and(|order| order.a1 == Some(phase)) {
-                    a1_j = Some(j);
+                if let Some(order) = order
+                    && order.is_part(phase)
+                    && parts_n < parts.len()
+                {
+                    parts[parts_n] = (j, phase);
+                    parts_n += 1;
                 }
                 if w > best_w {
-                    best_phase = phase;
                     best_w = w;
                     best_j = j;
                 }
@@ -3027,17 +3103,10 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
             best_j = 0;
         }
         if let Some(order) = order {
-            best_j = order.worker_pick(head_ready.then_some(head_phase), best_phase, best_j, producer_j, a1_j);
+            best_j = order.worker_pick(best_j, &parts[..parts_n]);
         }
         if best_j > 0 {
-            let best_ptr = ring.add((read_idx + 1 + best_j) & 127).read();
-            // Rotate ring[0..=best_j] right by 1 so all remaining tasks preserve exact FIFO order.
-            for k in (1..=best_j).rev() {
-                let src = (read_idx + 1 + k - 1) & 127;
-                let dst = (read_idx + 1 + k) & 127;
-                ring.add(dst).write(ring.add(src).read());
-            }
-            ring.add(slot0).write(best_ptr);
+            rotate_to_head(ring, read_idx, slot0, best_j);
             ACTIVE_DYN_HOISTED.fetch_add(1, Ordering::AcqRel);
             TLS_DYN_HOISTED.with(|c| c.set(true));
             if !head_ready {
@@ -3070,13 +3139,23 @@ fn lighting_split_enabled() -> bool {
     })
 }
 
+/// 3-way split is unsafe when `VICTORY_LIGHTING_3WAY_SYNC=none` because Part C
+/// would race globals `0x8769dc0`/`0x8d422a0` written before Marker `0x47`.
+fn allow_three_way(sync: ThreeWaySync, toggle: Option<&str>) -> bool {
+    sync != ThreeWaySync::None
+        && !matches!(
+            toggle.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+            Some("0" | "false" | "off" | "no")
+        )
+}
+
 fn lighting_split_3way_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         lighting_split_enabled()
-            && !matches!(
-                std::env::var("VICTORY_LIGHTING_SPLIT_3WAY").ok().as_deref().map(str::trim),
-                Some("0" | "false" | "off" | "no")
+            && allow_three_way(
+                lighting_3way_sync(),
+                std::env::var("VICTORY_LIGHTING_SPLIT_3WAY").ok().as_deref(),
             )
     })
 }
@@ -3092,15 +3171,19 @@ fn lighting_split_4way_enabled() -> bool {
     })
 }
 
-/// `VICTORY_LIGHTING_A1_SYNC` (on unless `0`): in four-way split mode Part C
-/// waits until Part A1 has exited its depth-copy + `UnlockRT` epilog.
+/// `VICTORY_LIGHTING_A1_SYNC` / `VICTORY_LIGHTING_4WAY_C_AFTER_A1` (default on):
+/// in four-way split mode Part C waits until Part A1 has exited its depth-copy +
+/// `UnlockRT` epilog.
 fn lighting_a1_sync_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("VICTORY_LIGHTING_A1_SYNC").ok().as_deref().map(str::trim),
-            Some("0" | "false" | "off" | "no")
-        )
+        let disabled = |name: &str| {
+            matches!(
+                std::env::var(name).ok().as_deref().map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+                Some("0" | "false" | "off" | "no")
+            )
+        };
+        !disabled("VICTORY_LIGHTING_A1_SYNC") && !disabled("VICTORY_LIGHTING_4WAY_C_AFTER_A1")
     })
 }
 
@@ -3313,6 +3396,8 @@ fn note_undrained(group: &str, skips: &AtomicU64, in_flight: &AtomicU32) {
 static SPLIT_INSTALLED: AtomicBool = AtomicBool::new(false);
 static SPLIT_3WAY_INSTALLED: AtomicBool = AtomicBool::new(false);
 static SPLIT_4WAY_INSTALLED: AtomicBool = AtomicBool::new(false);
+/// Bitmask of waited-for lighting split parts still sitting in the queue.
+static LIGHT_QUEUED: AtomicU32 = AtomicU32::new(0);
 static SPLIT_ACTIVE_THIS_FRAME: Aligned<AtomicBool> = Aligned(AtomicBool::new(false));
 static SPLIT_3WAY_ACTIVE_THIS_FRAME: Aligned<AtomicBool> = Aligned(AtomicBool::new(false));
 static SPLIT_4WAY_ACTIVE_THIS_FRAME: Aligned<AtomicBool> = Aligned(AtomicBool::new(false));
@@ -3832,10 +3917,14 @@ fn inject_lighting_split(list: usize, base: usize) -> (bool, bool, bool) {
         let src_this = ((src_phase + 0x10) as *const usize).read();
         let src_arg = ((src_phase + 0x18) as *const u32).read();
 
-        LIGHT_TIER.store(if want_4way { 4 } else if want_3way { 3 } else { 2 }, Ordering::Relaxed);
+        LIGHT_TIER.store(if want_4way { 4 } else if want_3way { 3 } else { 2 }, Ordering::Release);
         light_sync_reset(want_4way && lighting_a1_sync_enabled());
         // Only this exact instance becomes Part A (`lpt_exec_task`).
         LIGHT_SRC_PHASE.store(src_phase, Ordering::Release);
+        let waited_for = LIGHT_PART_A
+            | if want_4way { LIGHT_PART_A2 } else { 0 }
+            | if want_3way && lighting_3way_sync() == ThreeWaySync::Full { LIGHT_PART_B } else { 0 };
+        LIGHT_QUEUED.store(waited_for, Ordering::Release);
 
         if want_4way {
             PART_A2_PHASE.write(lighting_part_a2_entry as *const () as usize, src_this, src_arg, 1);
@@ -4835,6 +4924,9 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize, arg
     }
     let (light_kind, p11_kind, is_rt_bvh) = (kind.light, kind.p11, kind.rt_bvh);
     let (light_part, p11_part) = split_part_bits(kind);
+    if light_part != 0 {
+        LIGHT_QUEUED.fetch_and(!light_part, Ordering::AcqRel);
+    }
     let is_lighting = light_kind != 0;
     let rt_boost = is_rt_bvh && rt_phase_boost_enabled();
     // The tier of the set this part belongs to, fixed when the set was injected.
@@ -5491,7 +5583,7 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 /// down to 1, while staying above [`BUILT`] (`5`) so the title's async-compute
 /// switch remains unchanged unless the user explicitly asks for `5`.
 fn default_workers(most: usize, logical_frame_threads: usize) -> Option<usize> {
-    if most <= BUILT {
+    if most <= BUILT || logical_frame_threads <= 8 {
         return None;
     }
     Some((logical_frame_threads / 2).clamp(BUILT + 1, most))

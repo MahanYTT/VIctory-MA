@@ -278,9 +278,12 @@ pub fn run(
     impl Drop for PadReleaseGuard {
         fn drop(&mut self) {
             victory_hle::modules::gameinput::shutdown();
+            victory_core::shortcuts::put_back_for_good();
         }
     }
     let _pad_release = PadReleaseGuard;
+    victory_gpu::on_window_activate(victory_core::shortcuts::window_in_front);
+    victory_gpu::on_host_abort(victory_core::shortcuts::put_back_for_good);
     // Which processors title threads run on, before anything starts one.
     victory_hle::modules::placement::start();
     // The settings file before the hooks that read it.
@@ -366,15 +369,20 @@ pub fn run(
     unsafe {
         crate::hooks::job_worker_dekker_fix(&hash, image.base(), image_size);
         crate::tupdate::install(&hash, image.base(), image_size);
+        // Install joinwake before `spin_fixes` so `QUEUE_POP` verifies against the unmodified site.
+        victory_hle::joinwake::install(&hash, image.base(), image_size, None);
         crate::spin_fixes::install(&hash, image.base(), image_size, crate::heap_events::flip_hooked());
         crate::stability::install(&hash, image.base(), image_size);
         crate::visual_fixes::install(&hash, image.base(), image_size);
+        crate::script_rate::install(&hash, image.base(), image_size);
         crate::constant_heap::install(&hash, image.base(), image_size);
         crate::scene_pool::install(&hash, image.base(), image_size);
         crate::first_person_suite::install(&hash, image.base(), image_size);
+        crate::occlusion_recomp::install(&hash, image.base(), image_size);
         crate::hooks::console_preset(&hash, image.base(), image_size);
         crate::hooks::hold_watchdog(&hash, image.base(), image_size);
     }
+    crate::title_opt::install(&hash, image.base(), image.info());
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -397,6 +405,7 @@ pub fn run(
     // the loader's atexit handler ends the other threads.
     victory_hle::modules::lifecycle::drain_saves();
     victory_gpu::dlss::nr::clean_exit(code);
+    victory_core::shortcuts::put_back_for_good();
     drop(_vise_guard);
     victory_core::logging::shutdown();
     println!("title exited with {code}");

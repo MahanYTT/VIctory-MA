@@ -86,7 +86,7 @@
 //! loudly ([`breach`]).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{self, Relaxed}};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{self, Relaxed}};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -102,9 +102,9 @@ const MAX_ORDER: usize = 20;
 // Adapted from ExzoTikStyle's upstream/victory#6758. This replaces the
 // kept-page bitmap, so warm and buddy ownership never overlap.
 /// Maximum committed bytes retained in the per-order warm LIFO pool under healthy commit headroom.
-const WARM_CAP_NORMAL: u64 = 512 << 20;
+const WARM_CAP_NORMAL: u64 = 128 << 20;
 /// Reduced warm pool cap when system commit headroom drops below [`HEADROOM_LOW`].
-const WARM_CAP_LOW: u64 = 128 << 20;
+const WARM_CAP_LOW: u64 = 96 << 20;
 /// Floor warm pool cap under tight lazy-pagefile commit headroom (< 3 GiB, >= 1 GiB)
 /// so streaming churn does not thrash VirtualAlloc/VirtualFree every frame.
 const WARM_CAP_CRITICAL: u64 = 64 << 20;
@@ -114,7 +114,7 @@ const HEADROOM_FLOOR: u64 = 1 << 30;
 const HEADROOM_REFRESH: Duration = Duration::from_millis(250);
 const KEEP_SPARE: u64 = 8 << 30;
 const KEEP_SHARE: u64 = 4;
-const WARM_CAP_KEEP: u64 = 2 << 30;
+const WARM_CAP_KEEP: u64 = 192 << 20;
 
 static ARENA_GEN: AtomicU64 = AtomicU64::new(0);
 static ARENA_LIFECYCLE: Mutex<()> = Mutex::new(());
@@ -467,6 +467,177 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
     ASKED.store(budget.unwrap_or(0), Relaxed);
 }
 
+/// Maximum free 64 KiB pages written into `[job + 0x24]` by `0x20CF700` so its
+/// downstream `shl eax, 0x10; movsxd rcx, eax` never overflows `i32`.
+pub const MIP_JOB_FREE_PAGES_MAX: i32 = 0x7FFF;
+
+const STREAM_POOL_12G_DEFAULT: u64 = 12 << 30;
+const STREAM_POOL_UNLOCK_MAX: u64 = 16 << 30;
+/// Covers nominal 16 GB, 24 GB, and 32 GB cards.
+const STREAM_POOL_MIN_VRAM: u64 = 14 << 30;
+/// Mid-tier (16 GB) cap; >=20 GiB cards can unlock up to 12 GiB.
+const STREAM_POOL_LARGE_CARD: u64 = 20 << 30;
+const STREAM_POOL_16G_CAP: u64 = 8 << 30;
+/// Minimum host physical RAM required before `VICTORY_STREAM_POOL_12G=1` may
+/// raise the stream pool above stock (prevents pagefile thrash on 16 GiB PCs).
+const STREAM_POOL_12G_MIN_RAM: u64 = 24 << 30;
+const SERIES_X_POOL: u64 = 6236 << 20;
+const FREE_RAM_RESERVE: u64 = 12 << 30;
+const FREE_COMMIT_RESERVE: u64 = 14 << 30;
+const GROWTH_STEP: u64 = 256 << 20;
+
+static MIP_JOB_CLAMP_INSTALLED: AtomicBool = AtomicBool::new(false);
+static STREAM_POOL_UNLOCK_APPLIED: AtomicBool = AtomicBool::new(false);
+
+fn parse_stream_pool_12g(raw: Option<&str>) -> bool {
+    raw.map(str::trim)
+        .is_none_or(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+}
+
+/// `VICTORY_STREAM_POOL_12G=1` (default ON on >=14 GiB VRAM and >=24 GiB RAM):
+/// unlocks the streaming pool and all 10 category budgets above Series X's
+/// 6,236 MiB cap (up to 8 GiB on 16 GB cards, up to 12 GiB on >=20 GiB cards),
+/// strictly interlocked with the `0x20CF700` `0x7FFF` free-page clamp.
+pub fn stream_pool_12g_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_stream_pool_12g(std::env::var("VICTORY_STREAM_POOL_12G").ok().as_deref());
+        if on {
+            tracing::info!("streamed memory: stream-pool unlock armed (VICTORY_STREAM_POOL_12G=1)");
+        }
+        on
+    })
+}
+
+/// Records whether the mandatory `0x20CF700` `0x7FFF` clamp detour is installed.
+pub fn set_mip_job_clamp_installed(installed: bool) {
+    MIP_JOB_CLAMP_INSTALLED.store(installed, Ordering::Release);
+}
+
+/// True only after `lower_categories` actually raised the title's stream pool
+/// budget, keeping `0x20CF700` an unmodified passthrough on sub-14 GiB cards.
+#[inline]
+pub fn stream_pool_unlock_applied() -> bool {
+    STREAM_POOL_UNLOCK_APPLIED.load(Ordering::Acquire)
+}
+
+/// Clamps the byte argument passed into `0x20CF700(free_bytes)` so that its
+/// internal `shr rdi, 0x10; mov [rsi + 0x24], edi` stores at most `0x7FFF`.
+#[inline]
+pub fn clamp_mip_job_free_bytes(free_bytes: i64) -> u64 {
+    if free_bytes <= 0 {
+        free_bytes as u64
+    } else {
+        (((free_bytes as u64) >> 16).min(MIP_JOB_FREE_PAGES_MAX as u64)) << 16
+    }
+}
+
+fn stream_pool_16g_cap_enabled() -> bool {
+    static CAP: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool_default_on(
+        &CAP,
+        "VICTORY_STREAM_POOL_16G_CAP",
+        "cap the mid-tier stream pool at 8 GiB",
+    )
+}
+
+#[inline]
+fn stream_pool_12g_ram_allowed(total_ram: u64) -> bool {
+    total_ram == 0 || total_ram >= STREAM_POOL_12G_MIN_RAM
+}
+
+#[cfg(windows)]
+fn host_total_physical_ram() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain POD struct filled by GlobalMemoryStatusEx.
+    let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    mem.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: `mem` has `dwLength` initialized for `GlobalMemoryStatusEx`.
+    if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 {
+        mem.ullTotalPhys
+    } else {
+        0
+    }
+}
+
+#[cfg(not(windows))]
+fn host_total_physical_ram() -> u64 {
+    0
+}
+
+#[cfg(windows)]
+fn available_system_memory() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain POD struct filled by GlobalMemoryStatusEx.
+    let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    mem.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: `mem` has `dwLength` initialized for `GlobalMemoryStatusEx`.
+    (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0).then_some((mem.ullAvailPhys, mem.ullAvailPageFile))
+}
+
+#[cfg(not(windows))]
+fn available_system_memory() -> Option<(u64, u64)> {
+    None
+}
+
+fn resolve_unlocked_stream_budget(
+    asked: u64,
+    own: u64,
+    reserved_arena: usize,
+    physical: u64,
+    cap_16g: bool,
+) -> Option<u64> {
+    if own == 0 || physical < STREAM_POOL_MIN_VRAM {
+        return None;
+    }
+    let vram_cap = (physical * 3 / 5) & !0xFFFF;
+    let mut target = if asked > own {
+        asked.min(STREAM_POOL_UNLOCK_MAX).min((physical * 3 / 4) & !0xFFFF)
+    } else {
+        STREAM_POOL_12G_DEFAULT.min(vram_cap)
+    };
+    if cap_16g && physical < STREAM_POOL_LARGE_CARD {
+        target = target.min(STREAM_POOL_16G_CAP);
+    }
+    if reserved_arena > 0 {
+        let arena_cap = ((reserved_arena as u64) * 3 / 4) & !0xFFFF;
+        target = target.min(arena_cap);
+    }
+    target &= !0xFFFF;
+    (target > own).then_some(target)
+}
+
+fn limit_growth_to_free_memory(
+    asked: u64,
+    own: u64,
+    target: u64,
+    ram_free: u64,
+    commit_free: u64,
+) -> u64 {
+    if asked != 0 || own != SERIES_X_POOL {
+        return target;
+    }
+    let room = ram_free
+        .saturating_sub(FREE_RAM_RESERVE)
+        .min(commit_free.saturating_sub(FREE_COMMIT_RESERVE));
+    let limit = own.saturating_add(room / 2);
+    if limit >= target {
+        return target;
+    }
+    (limit & !(GROWTH_STEP - 1)).max(own)
+}
+
+fn scale_category_unlocked(value: u64, own: u64, chosen: u64) -> u64 {
+    if own == 0 || chosen == own {
+        return value;
+    }
+    if chosen > own && (value > own || value % PAGE as u64 != 0) {
+        return value;
+    }
+    let scaled = u128::from(value) * u128::from(chosen) / u128::from(own);
+    (scaled as u64) & !(PAGE as u64 - 1)
+}
+
 /// The least automatic category target (a multiple of 64 KiB) so 6 GiB cards
 /// do not collapse into endless load-refusal thrashing.
 const AUTO_FLOOR: u64 = 2400 << 20;
@@ -528,6 +699,79 @@ fn lower_categories() {
     let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
+    // Unlock the stream pool + all 10 category budgets on >=14 GiB VRAM /
+    // >=24 GiB RAM adapters when the mandatory `0x20CF700` clamp is active.
+    if stream_pool_12g_enabled() && physical >= STREAM_POOL_MIN_VRAM {
+        let t = title();
+        // SAFETY: init is paused and the title's native pool counter is live.
+        let own = unsafe { (t.budget as *const u64).read_volatile() };
+        if asked == 0 || asked > own {
+            let total_ram = host_total_physical_ram();
+            if !stream_pool_12g_ram_allowed(total_ram) {
+                tracing::info!(
+                    total_ram_mib = total_ram >> 20,
+                    title_budget_mib = own >> 20,
+                    "streamed memory: keeping title stream pool budget on <=16 GiB RAM (refusing VICTORY_STREAM_POOL_12G=1)"
+                );
+                return;
+            }
+            if !MIP_JOB_CLAMP_INSTALLED.load(Ordering::Acquire) {
+                tracing::error!(
+                    "streamed memory: refusing VICTORY_STREAM_POOL_12G=1 unlock because the mandatory 0x20CF700 0x7FFF clamp detour is not installed; keeping title budget ({} MB)",
+                    own >> 20
+                );
+                return;
+            }
+            let reserved = ARENA.window().1;
+            let (ram_free, commit_free) = available_system_memory().unwrap_or((u64::MAX, u64::MAX));
+            let unlocked = resolve_unlocked_stream_budget(
+                asked,
+                own,
+                reserved,
+                physical,
+                stream_pool_16g_cap_enabled(),
+            )
+            .map(|target| limit_growth_to_free_memory(asked, own, target, ram_free, commit_free))
+            .filter(|&target| target > own);
+            if let Some(target) = unlocked {
+                STREAM_POOL_UNLOCK_APPLIED.store(true, Ordering::Release);
+                let mut categories = [[0u64; 2]; CATEGORIES];
+                for (i, c) in categories.iter_mut().enumerate() {
+                    let at = (t.categories + i * 8) as *mut u64;
+                    // SAFETY: init is paused in `open` before any streaming worker reads the 10 category budgets.
+                    unsafe {
+                        c[0] = at.read_volatile();
+                        c[1] = scale_category_unlocked(c[0], own, target);
+                        at.write_volatile(c[1]);
+                    }
+                }
+                // SAFETY: init is paused in `open`; raising pool budget with `0x20CF700` clamp active.
+                unsafe { (t.budget as *mut u64).write_volatile(target) };
+                let mb = |i: usize| {
+                    categories
+                        .iter()
+                        .map(|c| format!("{:.1}", c[i] as f64 / 1048576.0))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                tracing::info!(
+                    "streamed memory: unlocked pool budget from {} MB to {} MB (VICTORY_STREAM_POOL_12G=1, 0x20CF700 0x7FFF clamp active), category budgets from [{}] MB to [{}] MB",
+                    own >> 20,
+                    target >> 20,
+                    mb(0),
+                    mb(1)
+                );
+                return;
+            }
+            tracing::info!(
+                own_mb = own >> 20,
+                reserved_mb = reserved >> 20,
+                physical_mb = physical >> 20,
+                "streamed memory: VICTORY_STREAM_POOL_12G=1 capped at or below title budget; keeping title budget"
+            );
+            return;
+        }
+    }
     // Apply PR #746 only to a discrete NVIDIA adapter under Wine.
     let nvidia_wine = physical != 0 && crate::vendor::policy().limit_pager_budget;
     let asked = auto_category_target(asked, process, physical, nvidia_wine);
@@ -3673,5 +3917,43 @@ mod tests {
         assert_eq!(TEST_USED.load(Relaxed), 0);
         assert_all_waiters_zero();
         assert_eq!(BREACHES.load(Relaxed), breaches_before);
+    }
+
+    #[test]
+    fn stream_pool_unlock_clamps_mip_job_free_pages_and_scales_categories() {
+        assert_eq!(clamp_mip_job_free_bytes(-1), u64::MAX);
+        assert_eq!(clamp_mip_job_free_bytes(0), 0);
+        assert_eq!(clamp_mip_job_free_bytes(512 << 20), 512 << 20);
+        assert_eq!(
+            clamp_mip_job_free_bytes(4 << 30),
+            (MIP_JOB_FREE_PAGES_MAX as u64) << 16
+        );
+        // 16 GB card with 16G cap gets 8 GiB (8192 MiB); 24 GB card gets 12 GiB.
+        assert_eq!(
+            resolve_unlocked_stream_budget(0, SERIES_X_POOL, 16 << 30, 16 << 30, true),
+            Some(8 << 30)
+        );
+        assert_eq!(
+            resolve_unlocked_stream_budget(0, SERIES_X_POOL, 24 << 30, 24 << 30, true),
+            Some(12 << 30)
+        );
+        // 12 GB card stays below STREAM_POOL_MIN_VRAM (14 GiB).
+        assert_eq!(
+            resolve_unlocked_stream_budget(0, SERIES_X_POOL, 16 << 30, 12 << 30, true),
+            None
+        );
+        // Scaling 1855 MiB texture category from 6236 MiB -> 8192 MiB stays 64 KiB aligned.
+        let scaled = scale_category_unlocked(1855 << 20, SERIES_X_POOL, 8 << 30);
+        assert_eq!(scaled & 0xFFFF, 0);
+        assert!(scaled > (2400 << 20) && scaled < (2500 << 20));
+        // Free-memory limiter clamps cleanly on tight available RAM.
+        assert_eq!(
+            limit_growth_to_free_memory(0, SERIES_X_POOL, 8 << 30, 12 << 30, 14 << 30),
+            SERIES_X_POOL
+        );
+        assert_eq!(
+            limit_growth_to_free_memory(0, SERIES_X_POOL, 8 << 30, 24 << 30, 30 << 30),
+            8 << 30
+        );
     }
 }

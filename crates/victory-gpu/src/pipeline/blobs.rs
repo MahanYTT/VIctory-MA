@@ -755,13 +755,13 @@ pub(super) fn trim_pack_working_set_async() {
     let Some(pack) = loaded_pack() else {
         return;
     };
-    // Evict cold startup pages of large (>= 2 GiB) mapped packs immediately
-    // into Windows' Standby list (`VirtualUnlock`), or any pack when system
-    // RAM or commit headroom drops below 4 GiB. Standby pages remain in RAM
-    // with zero disk I/O if re-read, while letting Windows reclaim them for
-    // world streaming before free physical memory collapses below 1 GiB.
+    // Evict cold startup pages of mapped packs (>= 256 MiB) into Windows' Standby
+    // list (`VirtualUnlock`) once startup preparation drains, or any pack when
+    // system RAM or commit headroom drops below 4 GiB. Standby pages remain in
+    // RAM with zero disk I/O if re-read, while keeping cold PSO blobs out of the
+    // live process working set during gameplay.
     const TRIM_PRESSURE_BYTES: u64 = 4 << 30;
-    const LARGE_PACK_BYTES: usize = 2 << 30;
+    const LARGE_PACK_BYTES: usize = 256 << 20;
     if pack.byte_len() < LARGE_PACK_BYTES
         && let Some((avail_commit, avail_phys)) = super::make::avail_memory_headroom()
         && avail_phys >= TRIM_PRESSURE_BYTES
@@ -1972,9 +1972,6 @@ pub(super) fn uncached_creations() -> u64 {
 /// The first drain may occur either before or after the render-phase fence.
 /// Report cumulative totals at both, without draining counters or flushing the writer.
 pub(super) fn report_cache_reuse(checkpoint: &'static str) {
-    if checkpoint == "render phases" {
-        trim_pack_working_set_async();
-    }
     let (shader_hits, shader_misses) = crate::shader_cache::counts();
     let summary = COUNTS.cache_summary(
         (shader_hits, shader_misses, crate::shader_cache::store_failures()),

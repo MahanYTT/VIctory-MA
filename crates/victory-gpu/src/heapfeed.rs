@@ -62,10 +62,25 @@ use crate::staging::{Made, Piece, Staging, Want};
 
 /// `VICTORY_HEAP_DIRECT`: write announcements in place on supported hosts.
 mod direct;
+/// `VICTORY_REBAR_FED_HEAP`: lock-free ReBAR `GPU_UPLOAD` fed heap (default ON).
+mod rebar;
 
 // Most announcements cover a single range. Spill only when the card's
 // own ranges split a write into more than four pieces.
 type InPlace = smallvec::SmallVec<[(usize, *mut u8, usize); 4]>;
+
+/// `VICTORY_REBAR_FED_HEAP`: whether the lock-free ReBAR `GPU_UPLOAD` fed heap
+/// is requested (default ON when `GPUUploadHeapSupported`).
+pub(crate) fn rebar_wanted() -> bool {
+    rebar::wanted()
+}
+
+/// Flushes this recording thread's buffered `< 256 B` ReBAR writes on
+/// `HostList::close()` so small-write rings drain in parallel before submit.
+#[inline]
+pub(crate) fn flush_current_thread() {
+    rebar::flush_current_thread();
+}
 
 /// `VICTORY_HEAP_DIRECT`: whether the fed heap is asked for in card memory the
 /// CPU maps ([`direct`]).
@@ -93,6 +108,9 @@ fn track_heap_cuts(requested: bool, heap: &OnceLock<Arc<Shadow>>) -> bool {
 /// for the bytes of those decided before ([`direct`]).
 /// Nothing with `VICTORY_HEAP_DIRECT` and `VICTORY_OBJECT_DIRECT` off (two loads).
 pub(crate) fn cut(number: u64) {
+    if rebar::in_use() {
+        rebar::sync_before_submit();
+    }
     let heap = track_heap_cuts(direct::wanted(), &FED);
     let obj = crate::bufobj::direct_wanted();
     if !heap && !obj {
@@ -2228,23 +2246,39 @@ pub(crate) fn fill(shadow: &mut Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
-        let filled = match first_fill(version, feed.before_fill, direct::post_cut(), || {
-            feed.queue(start, start, end, &mut made)
-        }) {
-            Ok(filled) => filled,
-            Err(want) => {
-                #[cfg(feature = "diagnostics")]
-                {
-                    feed.model = None;
+        let use_rebar = rebar::wanted() && shadow.fed_mapping().is_some();
+        let filled = if use_rebar {
+            let mapped = shadow.fed_mapping().expect("rebar requires fed_mapping");
+            if version != Some(feed.before_fill) {
+                take(start, mapped, end - start);
+                #[cfg(target_arch = "x86_64")]
+                // SAFETY: baseline SSE `sfence` drains WC stores for initial fill.
+                unsafe {
+                    std::arch::x86_64::_mm_sfence();
                 }
-                drop(feed);
-                drop(made.take());
-                let Some(m) = want.make() else {
-                    no_upload_memory();
-                    return false;
-                };
-                made = Some(m);
-                continue;
+                #[cfg(not(target_arch = "x86_64"))]
+                std::sync::atomic::fence(Ordering::SeqCst);
+            }
+            true
+        } else {
+            match first_fill(version, feed.before_fill, direct::post_cut(), || {
+                feed.queue(start, start, end, &mut made)
+            }) {
+                Ok(filled) => filled,
+                Err(want) => {
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        feed.model = None;
+                    }
+                    drop(feed);
+                    drop(made.take());
+                    let Some(m) = want.make() else {
+                        no_upload_memory();
+                        return false;
+                    };
+                    made = Some(m);
+                    continue;
+                }
             }
         };
         #[cfg(feature = "diagnostics")]
@@ -2255,9 +2289,15 @@ pub(crate) fn fill(shadow: &mut Arc<Shadow>) -> bool {
             );
         }
         feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
-        // A staged fill starts with every stripe pending. A mapped fill
-        // has no copy in flight (submission 0) and a real first-use mark.
-        if let Some(mapped) = shadow.fed_mapping() {
+        if use_rebar {
+            let mapped = shadow.fed_mapping().expect("rebar requires fed_mapping");
+            rebar::publish(mapped as usize);
+            tracing::info!(
+                "the title's graphics heap {start:#x}+{len:#x}: direct ReBAR GPU_UPLOAD VRAM (VICTORY_REBAR_FED_HEAP=1); zero staging copies, zero copy-queue sync"
+            );
+        } else if let Some(mapped) = shadow.fed_mapping() {
+            // A staged fill starts with every stripe pending. A mapped fill
+            // has no copy in flight (submission 0) and a real first-use mark.
             feed.direct = mapped as usize;
             direct::start(end - start);
             if filled {
@@ -2470,6 +2510,15 @@ pub fn written(address: usize, len: usize, event: Event) {
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
+    // `VICTORY_REBAR_FED_HEAP`: lock-free direct ReBAR VRAM write path.
+    if stop != 0 && rebar::in_use() {
+        let from = address.max(start);
+        let to = end.min(stop);
+        if from < to {
+            rebar::written(start, stop, from, to, event);
+        }
+        return;
+    }
     // `VICTORY_HEAP_DIRECT`: the feed's lock orders every mark (never the shard path).
     if stop != 0 && !direct::in_use() && written_sharded(address, end, start, stop, event) {
         return;
@@ -2605,6 +2654,9 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
         if shared.as_deref() == Some(&joined) {
             return;
         }
+    }
+    if rebar::in_use() {
+        rebar::flush_all_coalesce();
     }
     {
         let mut shared = CARDS_OWN.write().unwrap_or_else(|e| e.into_inner());

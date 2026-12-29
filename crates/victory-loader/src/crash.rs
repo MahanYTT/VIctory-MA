@@ -112,6 +112,7 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
         }
         let print = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
+            victory_core::shortcuts::put_back_now();
             victory_core::logging::flush();
             append_to_log(&format!(
                 "victory: panic on thread {:?}: {info}\n{}",
@@ -606,6 +607,7 @@ fn first_chance_verdict(sites: &[FirstChanceSite], code: i32, at: usize) -> Firs
 /// # Safety
 /// `info` comes from the system, for an exception being dispatched.
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
+    victory_core::shortcuts::put_back_for_good();
     // SAFETY: forwarded from the caller.
     unsafe { report("unhandled exception", info, true) };
 }

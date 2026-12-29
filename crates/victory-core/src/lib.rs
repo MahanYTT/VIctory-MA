@@ -11,6 +11,7 @@ pub mod pad;
 pub mod patience;
 pub mod policy;
 mod processors;
+pub mod shortcuts;
 pub mod switch;
 pub mod text;
 

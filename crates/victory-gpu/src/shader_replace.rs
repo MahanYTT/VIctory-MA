@@ -515,10 +515,41 @@ struct Interface {
 }
 
 /// The usable file for program `hash` of `stage`.
+/// Whether a positions-reading replacement shader should defer to the native
+/// NVAPI `op98` translation when hardware triangle-vertex fetch is active.
+#[inline]
+fn deferred_to_nvapi_op98(hash: u64, file: &File) -> bool {
+    victory_shader::emit::sites::nvapi_op98()
+        && crate::perf_flags::rt_nvapi_elide_copies()
+        && reads_positions(file)
+        && victory_shader::emit::sites::has_vertex_consumers(hash)
+}
+
+/// Whether any active shader replacement reads the software `rt_positions` pool.
+/// When `false` under qualified NVAPI `op98`, `rt.rs` elides all BLAS triangle
+/// position copies and pool allocations.
+pub(crate) fn replacements_read_positions() -> bool {
+    crate::nvapi::qualify_rt_positions();
+    let Some(Ok(rep)) = FOLDER.get() else {
+        return false;
+    };
+    let use_od = crate::host::shadow_od();
+    let sharp = sharp_sun_shadows_enabled();
+    let smooth = smooth_shadows();
+    rep.files.keys().copied().any(|key| {
+        rep.active_with_options(key, use_od, sharp, smooth)
+            .is_some_and(|f| reads_positions(f) && !deferred_to_nvapi_op98(key.0.0, f))
+    })
+}
+
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let key = (ReplacementHash::parse(hash)?, stage);
-    files().active_with_sharp(key, crate::host::shadow_od(), sharp_sun_shadows_enabled())
+    let f = files().active_with_sharp(key, crate::host::shadow_od(), sharp_sun_shadows_enabled())?;
+    if deferred_to_nvapi_op98(key.0.0, f) {
+        return None;
+    }
+    Some(f)
 }
 
 mod embedded {
@@ -578,24 +609,22 @@ fn files() -> &'static Replacements {
 /// A deterministic digest of every active shader replacement (bytes, `.views`,
 /// and `.interface`), for the pipeline warm manifest (`pipeline::manifest`).
 pub(crate) fn identity() -> [u8; 32] {
+    crate::nvapi::qualify_rt_positions();
     match FOLDER.get() {
         Some(Ok(files)) => {
-            static CACHE: [[[[OnceLock<[u8; 32]>; 2]; 2]; 2]; 2] = [
-                [
-                    [[OnceLock::new(), OnceLock::new()], [OnceLock::new(), OnceLock::new()]],
-                    [[OnceLock::new(), OnceLock::new()], [OnceLock::new(), OnceLock::new()]],
-                ],
-                [
-                    [[OnceLock::new(), OnceLock::new()], [OnceLock::new(), OnceLock::new()]],
-                    [[OnceLock::new(), OnceLock::new()], [OnceLock::new(), OnceLock::new()]],
-                ],
-            ];
+            static CACHE: [OnceLock<[u8; 32]>; 32] = [const { OnceLock::new() }; 32];
             let use_od = crate::host::shadow_od();
             let sharp = sharp_sun_shadows_enabled();
             let promote = victory_shader::emit::promote_bindings_enabled();
             let smooth = smooth_shadows();
-            *CACHE[usize::from(use_od)][usize::from(sharp)][usize::from(promote)][usize::from(smooth)]
-                .get_or_init(|| files.identity_with_options(use_od, sharp, smooth))
+            let nvapi_elide =
+                victory_shader::emit::sites::nvapi_op98() && crate::perf_flags::rt_nvapi_elide_copies();
+            let idx = usize::from(use_od)
+                | (usize::from(sharp) << 1)
+                | (usize::from(promote) << 2)
+                | (usize::from(smooth) << 3)
+                | (usize::from(nvapi_elide) << 4);
+            *CACHE[idx].get_or_init(|| files.identity_with_options(use_od, sharp, smooth))
         }
         _ => *blake3::hash(b"no shader replacements").as_bytes(),
     }
@@ -716,7 +745,9 @@ impl Replacements {
             }
         }
         for key in keys {
-            let file = self.active_with_options(key, use_od, sharp_sun_shadows, use_smooth);
+            let file = self
+                .active_with_options(key, use_od, sharp_sun_shadows, use_smooth)
+                .filter(|f| !deferred_to_nvapi_op98(key.0.0, f));
             let guarded = self.needs_sidecar(key, use_od);
             if file.is_some() || guarded {
                 selected.push((key, file, guarded));

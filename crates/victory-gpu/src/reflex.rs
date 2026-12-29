@@ -500,9 +500,9 @@ fn cpu_sleep_policy() -> CpuSleep {
     })
 }
 
-const fn should_sleep(policy: CpuSleep, cpu_bound: bool, held: bool) -> bool {
+const fn should_sleep(policy: CpuSleep, cpu_bound: bool, held: bool, submit_ahead: bool) -> bool {
     held || match policy {
-        CpuSleep::Auto => !cpu_bound,
+        CpuSleep::Auto => !cpu_bound && !submit_ahead,
         CpuSleep::Always => true,
         CpuSleep::Never => false,
     }
@@ -526,14 +526,15 @@ pub(crate) struct Load {
 const WINDOW: usize = 4;
 const SHARE_FRAMES: usize = 16;
 const STALE: u64 = 32;
-const CALM_FRAMES: u32 = 32;
+const CALM_FRAMES: u32 = 64;
 const BUSY_FRAMES: u32 = 3 * WINDOW as u32 + 1;
 const SHORT_STRETCH: u32 = 240;
 const CALM_MOST: u32 = 128;
 const EASE_FRAMES: u32 = 128;
-/// GPU busy percent hysteresis: enter CPU-bound pause below 88%, resume Reflex at >= 96%
-/// after 4 consecutive busy readings (~30 frames).
-const BUSY_PERCENT: [u64; 2] = [88, 96];
+/// GPU busy percent hysteresis: enter CPU-bound pause below 74% (64 consecutive
+/// calm frames), resume Reflex at >= 86% so 1440p/4K scenes running at 80-99% GPU
+/// keep smooth frame pacing without flapping Reflex on and off every few seconds.
+const BUSY_PERCENT: [u64; 2] = [74, 86];
 const WAIT_US: [u64; 2] = [500, 2_000];
 const PRESENT_US: [u64; 2] = [2_000, 5_000];
 
@@ -797,17 +798,29 @@ impl Watch {
 static WATCH: Mutex<Watch> = Mutex::new(Watch::new());
 static CPU_BOUND: AtomicU64 = AtomicU64::new(0);
 static UNSLEPT: AtomicU64 = AtomicU64::new(0);
+static SUBMIT_AHEAD_NOTED: AtomicBool = AtomicBool::new(false);
 
 fn nvapi_pace_sleeps(api: &Api) -> bool {
     let policy = cpu_sleep_policy();
     let held = sleep_held();
+    let submit_ahead = crate::submitahead::on();
     let boost = WANTED.load(Relaxed) == Mode::Boost as u8;
     let mut s = submitting();
     let cpu_bound = s.generation != 0 && CPU_BOUND.load(Relaxed) == s.generation;
-    let sleeps = should_sleep(policy, cpu_bound, held);
+    let sleeps = should_sleep(policy, cpu_bound, held, submit_ahead);
     if ACTIVE.load(Relaxed) && sleeps == s.paused {
         if api.give_mode(sleeps, sleeps && boost) == 0 {
             s.paused = !sleeps;
+            if !sleeps
+                && policy == CpuSleep::Auto
+                && !held
+                && submit_ahead
+                && !SUBMIT_AHEAD_NOTED.swap(true, Relaxed)
+            {
+                tracing::info!(
+                    "Reflex: VICTORY_SUBMIT_AHEAD active; skipping NVAPI pre-tick sleep so overlapped submission is not stalled (set VICTORY_REFLEX_CPU_SLEEP=always to force)"
+                );
+            }
         } else {
             REFUSED.fetch_add(1, Relaxed);
         }
@@ -817,7 +830,11 @@ fn nvapi_pace_sleeps(api: &Api) -> bool {
 
 /// Observe one presented frame's waits and auto-pause NVAPI Reflex when CPU-bound.
 pub(crate) fn frame_load(load: Load) {
-    if cpu_sleep_policy() != CpuSleep::Auto || !ACTIVE.load(Relaxed) || crate::streamline::active() {
+    if cpu_sleep_policy() != CpuSleep::Auto
+        || !ACTIVE.load(Relaxed)
+        || crate::streamline::active()
+        || (!sleep_held() && crate::submitahead::on())
+    {
         return;
     }
     let Some(Ok(api)) = API.get() else { return };
@@ -1157,5 +1174,19 @@ mod tests {
                 assert_eq!(effective(wanted, false, force, true), (wanted.max(Mode::On as u8), false));
             }
         }
+    }
+
+    #[test]
+    fn should_sleep_skips_auto_nvapi_sleep_when_submit_ahead_is_active() {
+        // Auto mode sleeps when GPU-bound without SubmitAhead, pauses when CPU-bound,
+        // and suppresses NVAPI pre-tick sleep under SubmitAhead unless held by FG.
+        assert!(should_sleep(CpuSleep::Auto, false, false, false));
+        assert!(!should_sleep(CpuSleep::Auto, true, false, false));
+        assert!(!should_sleep(CpuSleep::Auto, false, false, true));
+        assert!(should_sleep(CpuSleep::Auto, false, true, true));
+        // Explicit Always / Never overrides still take precedence when not held.
+        assert!(should_sleep(CpuSleep::Always, true, false, true));
+        assert!(!should_sleep(CpuSleep::Never, false, false, false));
+        assert!(should_sleep(CpuSleep::Never, false, true, true));
     }
 }

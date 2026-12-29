@@ -621,14 +621,38 @@ struct Constants {
     white: f32,
     max_ratio: f32,
     hdr_delta: u32,
-    pad1: f32,
+    lights: f32,
 }
+
+/// Least share of each channel of a bright light preserved when the neural model darkens it.
+const LEAST_LIGHT_KEPT: f32 = 0.95;
 
 fn hdr_delta_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("VICTORY_NR_HDR_DELTA")
             .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+    })
+}
+
+fn lights_kept(value: Option<&str>) -> f32 {
+    let off = value.is_some_and(|v| {
+        ["0", "off", "false", "no"]
+            .iter()
+            .any(|no| v.trim().eq_ignore_ascii_case(no))
+    });
+    if off { 0.0 } else { LEAST_LIGHT_KEPT }
+}
+
+fn keep_lights_share() -> f32 {
+    static KEPT: OnceLock<f32> = OnceLock::new();
+    *KEPT.get_or_init(|| {
+        let kept = lights_kept(std::env::var("VICTORY_DLSS_NR_LIGHTS").ok().as_deref());
+        tracing::info!(
+            kept,
+            "DLSS neural rendering: bright-light preservation share (VICTORY_DLSS_NR_LIGHTS)"
+        );
+        kept
     })
 }
 
@@ -1597,7 +1621,7 @@ fn evaluate(
         white: crate::hdr::scene_paper_white(),
         max_ratio: MAX_RATIO,
         hdr_delta: u32::from(hdr_delta_enabled()),
-        pad1: 0.0,
+        lights: keep_lights_share(),
     };
     // Each frame's descriptors in a slot of the ring of its own.
     let slot = (next % u64::from(VIEW_RING)) as u32 * VIEWS_PER_FRAME;
@@ -2146,5 +2170,15 @@ mod tests {
         ask(None);
         assert!(!asked());
         assert_eq!(epoch(), 0);
+    }
+
+    #[test]
+    fn lights_kept_defaults_on_and_disables_on_off_words() {
+        assert_eq!(lights_kept(None), LEAST_LIGHT_KEPT);
+        assert_eq!(lights_kept(Some("1")), LEAST_LIGHT_KEPT);
+        assert_eq!(lights_kept(Some("on")), LEAST_LIGHT_KEPT);
+        for off in ["0", "off", "OFF", "false", " no "] {
+            assert_eq!(lights_kept(Some(off)), 0.0, "{off:?}");
+        }
     }
 }

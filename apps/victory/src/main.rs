@@ -22,17 +22,20 @@ mod inspect;
 mod mips;
 mod mods;
 mod native_bundle;
+mod occlusion_recomp;
 mod patch_util;
 mod pieces;
 mod rain;
 mod record_room;
 mod run;
 mod scene_pool;
+mod script_rate;
 mod sdks;
 mod shader;
 mod spin_fixes;
 mod stability;
 mod subrender;
+mod title_opt;
 mod translate;
 mod tupdate;
 mod vise;
@@ -57,19 +60,20 @@ static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[global_allocator]
 static HEAP: victory_gpu::Counting<mimalloc::MiMalloc> = victory_gpu::Counting(mimalloc::MiMalloc);
 
-/// mimalloc commit tuning, from allocator tuning `03ad2d8` (on the low-spec
-/// v2.1 base): purge freed pages after 200 ms instead of v3's 1000 ms and
-/// commit page memory on demand, part of the lower commit charge of
-/// allocator tuning's v2.1.1 low-spec preset. Enum ids of `mi_option_e` in the mimalloc v3 the
-/// `mimalloc` 0.1.52 / `libmimalloc-sys` 0.1.49 crates build (their default;
-/// no `v2` feature here), checked against `c_src/mimalloc/v3/include/mimalloc.h`:
-/// `mi_option_purge_delay` = 15, `mi_option_page_commit_on_demand` = 40.
-/// Recheck both when bumping `libmimalloc-sys` (v2 has no
-/// `page_commit_on_demand`; its option list ends at 38).
+/// mimalloc commit tuning: only tighten purge delay and on-demand page commit
+/// on `<= 16 GiB` RAM hosts where commit headroom is scarce. On `> 16 GiB`
+/// hosts, mimalloc v3's default 1000 ms purge delay and eager segment commit
+/// avoid periodic `VirtualFree(MEM_DECOMMIT)` / `VirtualAlloc(MEM_COMMIT)`
+/// kernel MM stalls across worker threads.
+/// Enum ids of `mi_option_e` in mimalloc v3 (`mimalloc` 0.1.52 /
+/// `libmimalloc-sys` 0.1.49): `mi_option_purge_delay` = 15,
+/// `mi_option_page_commit_on_demand` = 40.
 #[cfg(windows)]
 const MI_OPTION_PURGE_DELAY: i32 = 15;
 #[cfg(windows)]
 const MI_OPTION_PAGE_COMMIT_ON_DEMAND: i32 = 40;
+#[cfg(any(windows, test))]
+const LOW_RAM_MOST_GIB: u64 = 16;
 
 #[cfg(windows)]
 unsafe extern "C" {
@@ -78,14 +82,33 @@ unsafe extern "C" {
     fn mi_option_set_default(option: i32, value: std::ffi::c_long);
 }
 
-/// Sets mimalloc's defaults (allocator tuning / low-spec tuning above). Defaults
-/// only: a `MIMALLOC_PURGE_DELAY` / `MIMALLOC_PAGE_COMMIT_ON_DEMAND`
-/// environment variable marks its option initialised and still wins.
+#[cfg(any(windows, test))]
+fn wants_low_ram_allocator_tuning(ram_gib: Option<u64>) -> bool {
+    ram_gib.is_some_and(|gib| (1..=LOW_RAM_MOST_GIB).contains(&gib))
+}
+
+#[cfg(windows)]
+fn total_ram_gib() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `status` is properly initialized with its byte size for Win32 `GlobalMemoryStatusEx`.
+    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status.ullTotalPhys >> 30)
+}
+
+/// Applies low-RAM mimalloc defaults only on `<= 16 GiB` hosts. Defaults only:
+/// an explicit `MIMALLOC_PURGE_DELAY` / `MIMALLOC_PAGE_COMMIT_ON_DEMAND`
+/// environment variable still wins.
 #[cfg(windows)]
 fn tune_allocator() {
+    if !wants_low_ram_allocator_tuning(total_ram_gib()) {
+        return;
+    }
     // SAFETY: writes mimalloc's option table for valid v3 option ids only.
     unsafe {
-        mi_option_set_default(MI_OPTION_PURGE_DELAY, 200);
+        mi_option_set_default(MI_OPTION_PURGE_DELAY, 10);
         mi_option_set_default(MI_OPTION_PAGE_COMMIT_ON_DEMAND, 1);
     }
 }

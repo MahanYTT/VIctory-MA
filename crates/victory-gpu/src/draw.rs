@@ -857,10 +857,11 @@ pub(crate) struct State {
     /// The root arguments the host list has under those root signatures.
     sent: Sent,
     host_heaps: [usize; 2],
-    /// The host list ([`HostList::id`]) and the view heap's table (its GPU
-    /// address) that [`State::heap_buffers`] and [`State::view_shifts`] last
-    /// asked the list about: a bind of the same takes no lock of the list's.
-    heap_tables: [(u64, u64); 2],
+    /// The host list ([`HostList::id`]), the bound descriptor heaps, and the
+    /// view heap's table (its GPU address) that [`State::heap_buffers`] and
+    /// [`State::view_shifts`] last asked the list about: a bind of the same
+    /// takes no descriptor-heap lookup and no lock of the list's.
+    heap_tables: [(u64, [usize; 2], u64); 2],
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -908,17 +909,20 @@ pub(crate) struct State {
     /// slot that reads zeros for null constant views
     /// ([`State::null_constants`]).
     list_views: crate::host::FastMap<(usize, usize), u32>,
+    /// Per-list cache of the null 256-byte structured UAV slot used for NVIDIA
+    /// NVAPI `op98` extension binding (`u127, space99`), keyed by `(title_heap, host_heap_ptr)`.
+    nvapi_views: Option<Box<crate::host::FastMap<(usize, usize), u32>>>,
     /// Per-list cache of single-slot SRV/UAV views created by [`State::view_entry`]
     /// for fed-heap `bytes` entries, keyed by `(heap_key, record_words, kind)`.
     /// Eliminates ~2,500 redundant `CreateShaderResourceView` + slot allocations/frame.
     byte_views: crate::host::FastMap<(usize, [u64; 4], u8), u32>,
     /// Per-list cache of stage `Source::Own` scratch placements for standing
     /// tables with `built.bytes` overlapping `table_plan.slot_bits` or packed
-    /// shifts, keyed by `(built_chunk, built_offset, table_plan_ptr)` ->
+    /// shifts, keyed by `(built_chunk, built_offset, table_plan_ptr, viewed_records_hash)` ->
     /// `(chunk, offset, words_start, len)`. `own_table_words` retains the
     /// patched words so multi-table chunk convergence can copy them safely.
     own_cache_list: u64,
-    own_table_cache: crate::host::FastMap<(usize, u64, usize), (usize, u64, usize, usize)>,
+    own_table_cache: crate::host::FastMap<(usize, u64, usize, u64), (usize, u64, usize, usize)>,
     own_table_words: Vec<u32>,
     /// 1-entry MRU for `list_views`: `(heap_key, chunk, view_slot)`.
     last_list_view: (usize, usize, u32),
@@ -6046,6 +6050,7 @@ impl State {
             lent,
             singles,
             list_views,
+            nvapi_views,
             byte_views,
             own_cache_list,
             own_table_cache,
@@ -6140,7 +6145,7 @@ impl State {
         *host_pipeline = 0;
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
-        *heap_tables = [(0, 0); 2];
+        *heap_tables = [(0, [0; 2], 0); 2];
         dynamic.reuse();
         held.reuse();
         *held_raw_bufs = HeldRawBufs::default();
@@ -6165,6 +6170,9 @@ impl State {
         }
         *singles = SingleSlots::default();
         list_views.reuse();
+        if let Some(views) = nvapi_views.as_deref_mut() {
+            views.clear();
+        }
         byte_views.reuse();
         *own_cache_list = 0;
         own_table_cache.reuse();
@@ -6926,17 +6934,24 @@ impl State {
     /// the next draw or dispatch sets the heaps, root signatures and
     /// pipeline, and graphics fixed-function state is replayed before the next
     /// graphics draw.
-    pub(crate) fn after_foreign(&mut self, _list: &HostList) {
-        self.mark_replay_needed(true);
+    pub(crate) fn after_foreign(&mut self, list: &HostList) {
+        list.views_unbound();
+        self.mark_replay_needed_with(true, false);
     }
 
     /// Marks host pipeline/roots/heaps/inputs invalid and defers graphics
     /// fixed-function replay until [`Self::flush_replay`] before a graphics draw.
     fn mark_replay_needed(&mut self, dirty_targets: bool) {
+        self.mark_replay_needed_with(dirty_targets, false);
+    }
+
+    fn mark_replay_needed_with(&mut self, dirty_targets: bool, heaps_kept: bool) {
         self.rect_indirect_cache.clear();
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
-        self.host_heaps = [0; 2];
+        if !heaps_kept {
+            self.host_heaps = [0; 2];
+        }
         self.input_vertex = None;
         self.input_index = None;
         self.host_topology = None;
@@ -7415,8 +7430,10 @@ impl State {
         let _zone = victory_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
-        if list.pass_state_left() {
-            self.mark_replay_needed(true);
+        match list.pass_state_left() {
+            crate::host::PassLeft::Nothing => {}
+            crate::host::PassLeft::HeapsKept => self.mark_replay_needed_with(true, true),
+            crate::host::PassLeft::OwnHeap => self.mark_replay_needed_with(true, false),
         }
         if !compute {
             self.flush_replay(list);
@@ -7446,18 +7463,23 @@ impl State {
         if self.host_heaps != self.heaps {
             let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
             let mut count = 0;
+            let mut ring = None;
             for heap in self
                 .heaps
                 .iter()
                 .filter(|&&h| h != 0)
                 .filter_map(|&h| crate::descriptor::heap(h as This).host())
             {
+                if ring.is_none() {
+                    ring = heap.plane_ring();
+                }
                 list.keep(&heap.heap);
                 heaps[count] = Some(heap.heap.clone());
                 count += 1;
             }
             // SAFETY: an open list and shader-visible heaps.
             unsafe { l.SetDescriptorHeaps(&heaps[..count]) };
+            list.note_views_bound(ring);
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
         }
@@ -8218,6 +8240,25 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
             }
+            if let Some(param) = stage.nvapi_extn_param {
+                let key = self.heaps[0];
+                if key == 0 {
+                    return false;
+                }
+                let Some(heap) = crate::descriptor::heap(key as This).host() else {
+                    return false;
+                };
+                let heap_raw = heap.heap.as_raw() as usize;
+                let Some(index) = self.nvapi_extn_slot((key, heap_raw), |state| {
+                    let index = state.single(key, heap)?;
+                    crate::nvapi::null_extn_view(heap, index);
+                    Some(index)
+                }) else {
+                    return false;
+                };
+                // SAFETY: slot is allocated in `self.dynamic` on the bound view heap.
+                unsafe { self.sent.set(list, true, param, Arg::Table, heap.gpu_handle(index).ptr) };
+            }
         }
         self.sent.sync_epochs(compute, epochs(), p.static_data_params, p.rtas_params);
         self.sent.finish(list, compute);
@@ -8360,6 +8401,14 @@ impl State {
     /// view shifts by host slot (`victory_shader::emit::SLOT_SHIFTS`), held
     /// by `list`.
     fn view_shifts(&mut self, list: &HostList) -> Option<u64> {
+        let id = list.id();
+        if crate::perf_flags::fast_heap_tables()
+            && self.heap_tables[1].0 == id
+            && self.heap_tables[1].1 == self.heaps
+            && self.heap_tables[1].2 != 0
+        {
+            return Some(self.heap_tables[1].2);
+        }
         let heap = self
             .heaps
             .iter()
@@ -8368,7 +8417,7 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.shifts_gpu()?;
-        let asked = (list.id(), gpu);
+        let asked = (id, self.heaps, gpu);
         if self.heap_tables[1] == asked {
             return Some(gpu);
         }
@@ -8395,6 +8444,14 @@ impl State {
     /// title writes recorded later in the same list are not seen.
     fn heap_buffers(&mut self, list: &HostList) -> Option<u64> {
         let _zone = victory_tracy::zone_fine!("draw: heap buffer views pass");
+        let id = list.id();
+        if crate::perf_flags::fast_heap_tables()
+            && self.heap_tables[0].0 == id
+            && self.heap_tables[0].1 == self.heaps
+            && self.heap_tables[0].2 != 0
+        {
+            return Some(self.heap_tables[0].2);
+        }
         let heap = self
             .heaps
             .iter()
@@ -8403,7 +8460,7 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
-        let asked = (list.id(), gpu);
+        let asked = (id, self.heaps, gpu);
         if self.heap_tables[0] == asked {
             return Some(gpu);
         }
@@ -8660,6 +8717,7 @@ impl State {
         let needs_owned_use = |shadow: &crate::shadow::Shadow| {
             cfg!(feature = "diagnostics") || shadow.fed() || shadow.has_uploaded()
         };
+        let frame = crate::frame::current();
         let notes = &mut self.heap_use_notes;
         notes.clear();
         list.defer_refresh_batch(|batch| {
@@ -8670,8 +8728,10 @@ impl State {
                         notes.push(i);
                     }
                 } else {
-                    let len = to - from;
-                    batch.refresh(shadow, *from, len, Ask::sized(Who::HeapViews, len));
+                    for (a, b) in shadow.unrefreshed_in_frame(frame, *from, *to).into_iter().flatten() {
+                        let len = b - a;
+                        batch.refresh(shadow, a, len, Ask::sized(Who::HeapViews, len));
+                    }
                 }
             }
         });
@@ -10726,8 +10786,10 @@ impl State {
         {
             return false;
         }
-        if list.pass_state_left() {
-            self.mark_replay_needed(true);
+        match list.pass_state_left() {
+            crate::host::PassLeft::Nothing => {}
+            crate::host::PassLeft::HeapsKept => self.mark_replay_needed_with(true, true),
+            crate::host::PassLeft::OwnHeap => self.mark_replay_needed_with(true, false),
         }
         self.flush_replay(list);
 
@@ -12464,7 +12526,7 @@ impl State {
         if !t.host.half_views.is_empty() {
             crate::halves::add(crate::halves::N::Binds, 1);
         }
-        let mut pending_own_keys: smallvec::SmallVec<[(usize, (usize, u64, usize)); 4]> = smallvec::SmallVec::new();
+        let mut pending_own_keys: smallvec::SmallVec<[(usize, (usize, u64, usize, u64)); 4]> = smallvec::SmallVec::new();
         for table_plan in &plan.tables {
             let slot = table_plan.slot;
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
@@ -12568,11 +12630,10 @@ impl State {
                 && built.live == live_serial
                 && built.heap == heap_key
                 && built.writes == writes
-                && built.reuse_standing(now, reads, reach, persistent, &table_plan.half_dwords, |chunk, offset| {
-                    if cacheable {
-                        cached_own = self.own_table_cache.get(&(chunk, offset, table_plan_ptr)).copied();
-                    }
-                    cached_own.is_some()
+                && built.reuse_standing(now, reads, reach, persistent, &table_plan.half_dwords, |_, _| {
+                    // Persistent tables that materialize byte views need a guarded snapshot
+                    // of their raw descriptor records so the cache key reflects record lengths/strides.
+                    false
                 })
             {
                 stood = Some(());
@@ -12607,15 +12668,7 @@ impl State {
             let takes_slots = stood.is_some() && reads.needs_byte_views(&built.bytes);
             let pack_shifts = stood.is_some() && t.host.packed_shifts && !built.shifted.is_empty();
             let shift_only = !takes_slots && pack_shifts && twins.is_empty();
-            if cached_own.is_none()
-                && (takes_slots || pack_shifts)
-                && (cacheable || (cfg!(not(feature = "diagnostics")) && shift_only))
-                && twins.is_empty()
-                && reach as usize <= len
-            {
-                cached_own = self.own_table_cache.get(&(b_chunk, b_offset, table_plan_ptr)).copied();
-            }
-            if takes_slots && cached_own.is_none() {
+            if takes_slots {
                 viewed.extend(built.bytes.iter().filter_map(|&k| {
                     let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
                     if !(table_plan.every_slot || slot) || !reads.has(k) {
@@ -12638,6 +12691,37 @@ impl State {
                 for (&(_, _, i), &record) in viewed.iter().zip(&snapshot.sparse) {
                     snapshot.entries[i] = record;
                 }
+            }
+            // An entry's standing word names its slot/place, not its raw record
+            // length or stride: mix each viewed entry's index and raw record words
+            // into the cache key so different byte views never alias.
+            let viewed_hash = if viewed.is_empty() {
+                0u64
+            } else {
+                let mut hash = 0u64;
+                let mix = |h: u64, w: u64| (h.rotate_left(23) ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                for &(k, kind, entry) in viewed.iter() {
+                    let kind_tag = match kind {
+                        ResourceType::Srv => 1u64,
+                        ResourceType::Uav => 2u64,
+                        _ => 3u64,
+                    };
+                    hash = mix(hash, (u64::from(k) << 8) | kind_tag);
+                    if let Some(words) = snapshot.entries.get(entry) {
+                        for &w in words {
+                            hash = mix(hash, w);
+                        }
+                    }
+                }
+                hash
+            };
+            if cached_own.is_none()
+                && (takes_slots || pack_shifts)
+                && (cacheable || (cfg!(not(feature = "diagnostics")) && shift_only))
+                && twins.is_empty()
+                && reach as usize <= len
+            {
+                cached_own = self.own_table_cache.get(&(b_chunk, b_offset, table_plan_ptr, viewed_hash)).copied();
             }
             let needs_own = !twins.is_empty() || !viewed.is_empty() || pack_shifts;
             let placed = built.placement(slot, at, reach, needs_own, cached_own);
@@ -12719,7 +12803,7 @@ impl State {
                     && (picks.is_empty() || shift_only)
                     && reach as usize <= len
                 {
-                    pending_own_keys.push((placed_idx, (b_chunk, b_offset, table_plan_ptr)));
+                    pending_own_keys.push((placed_idx, (b_chunk, b_offset, table_plan_ptr, viewed_hash)));
                 }
             }
             // Diagnostics: the constant views in the heap view this stage
@@ -13969,6 +14053,21 @@ impl State {
     /// A single dynamic slot of the view heap `heap_key`
     /// for this list, taken [`SINGLES_AT_ONCE`] at a time and held with the
     /// list's other dynamic slots until its submission has run.
+    fn nvapi_extn_slot(
+        &mut self,
+        key: (usize, usize),
+        make: impl FnOnce(&mut Self) -> Option<u32>,
+    ) -> Option<u32> {
+        if let Some(&index) = self.nvapi_views.as_deref().and_then(|views| views.get(&key)) {
+            return Some(index);
+        }
+        let index = make(self)?;
+        let views = self.nvapi_views.get_or_insert_with(Box::default);
+        views.retain(|&(addr, _), _| addr != key.0);
+        views.insert(key, index);
+        Some(index)
+    }
+
     fn single(&mut self, heap_key: usize, host: &crate::descriptor::host::HostHeap) -> Option<u32> {
         if let Some(index) = self.singles.take(heap_key) {
             return Some(index);
@@ -17621,7 +17720,10 @@ mod tests {
         // `tables_done()` clears slab, list_views, own_table_cache, own_table_words, and SlotTable prior/made.
         s.table_slots[0][0].built.prior = true;
         s.own_table_words.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
-        s.own_table_cache.insert((0xBEEF, 0, 1), (0xBEEF, 64, 0, 8));
+        s.own_table_cache.insert((0xBEEF, 0, 1, 0), (0xBEEF, 64, 0, 8));
+        s.own_table_cache.insert((0xBEEF, 0, 1, 0x1234), (0xBEEF, 128, 8, 8));
+        assert_eq!(s.own_table_cache.get(&(0xBEEF, 0, 1, 0)), Some(&(0xBEEF, 64, 0, 8)));
+        assert_eq!(s.own_table_cache.get(&(0xBEEF, 0, 1, 0x1234)), Some(&(0xBEEF, 128, 8, 8)));
         s.place_slab.note_direct(9, 0xBEEF);
         s.tables_done();
         assert!(!s.table_slots[0][0].built.prior);

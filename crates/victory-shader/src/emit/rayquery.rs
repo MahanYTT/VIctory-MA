@@ -598,10 +598,27 @@ impl<'a> Lower<'a> {
         floats.into_iter().map(|v| self.s.m.cast(j, Cast::Bitcast, v, i32t)).collect()
     }
 
-    /// The committed triangle's corners in bottom-level space from the host positions pool
-    /// (`victory-gpu` `rt`: [`sites::SLOT_POOL`] and [`sites::SLOT_INSTANCES`]), or three
-    /// stand-in corners square to the ray ([`Self::synthetic_triangle`]) where no copy exists.
+    /// The committed triangle's corners in bottom-level space: via native NVAPI
+    /// `op98` (`NvGetRayQueryCommittedTriangleObjectPosition`) when qualified on
+    /// NVIDIA GPUs, else from the host positions pool (`victory-gpu` `rt`:
+    /// [`sites::SLOT_POOL`] and [`sites::SLOT_INSTANCES`]), or three stand-in
+    /// corners square to the ray ([`Self::synthetic_triangle`]) on miss.
     fn committed_corners(&mut self, rq: V, hit: V, view: u32) -> [V; 9] {
+        if sites::nvapi_op98() {
+            let f32t = self.s.t.f32;
+            let c = self.cur;
+            let stand_in = self.synthetic_triangle(c, rq);
+            let (fetch, join) = (self.s.m.new_block(), self.s.m.new_block());
+            self.s.m.terminate(c, Term::CondBr(hit, fetch, join));
+            let corners = nvapi_op98_triangle_positions(&mut self.s, fetch, rq);
+            self.s.m.terminate(fetch, Term::Br(join));
+            self.cur = join;
+            return std::array::from_fn(|i| {
+                let phi = self.s.m.phi(join, f32t);
+                self.s.m.set_phi(phi, vec![(stand_in[i], c), (corners[i], fetch)]);
+                phi
+            });
+        }
         self.pool_triangle_positions(rq, hit, view)
     }
 
@@ -1291,6 +1308,108 @@ fn abort_query(s: &mut Shader, block: usize, rq: V) {
     s.op(block, "rayQuery_Abort", Attr::NoUnwind, s.t.void, 181, &[rq]);
 }
 
+/// NvGetRayQueryCommittedTriangleObjectPosition (`op98`): the counter result
+/// is the extension message index, then nine successive counter increments
+/// return the committed triangle's object-space float bits in vertex order,
+/// reordered into `CORNERS` order (`[1, 0, 2]`).
+fn nvapi_op98_triangle_positions(s: &mut Shader, block: usize, rq: V) -> [V; 9] {
+    let (counter, stores) = s.nvapi_handles();
+    let inc = s.m.i8(1);
+    let flags = s.op(block, "rayQuery_StateScalar.i32", Attr::NoUnwind, s.t.i32, 195, &[rq]);
+    let index = s.op(block, "bufferUpdateCounter", Attr::NoUnwind, s.t.i32, 70, &[counter, inc]);
+    let undef = s.m.undef(s.t.i32);
+    let mask = s.m.i8(1);
+    let align = s.m.i32(4);
+    let opcode = s.m.i32(98);
+    for (offset, value) in [(0, opcode), (76, flags)] {
+        let offset = s.m.i32(offset);
+        // The extension protocol requires the unmodified counter token as the index.
+        s.dx_op(
+            block,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            s.t.void,
+            140,
+            &[stores, index, offset, value, undef, undef, undef, mask, align],
+        );
+    }
+    let positions: [V; 9] = std::array::from_fn(|_| {
+        let bits = s.op(block, "bufferUpdateCounter", Attr::NoUnwind, s.t.i32, 70, &[counter, inc]);
+        s.m.cast(block, Cast::Bitcast, bits, s.t.f32)
+    });
+    std::array::from_fn(|i| positions[CORNERS[i / 3] * 3 + i % 3])
+}
+
+/// Emits a self-contained 1-thread `cs_6_6` DXIL compute shader for verifying
+/// NVAPI `op98` committed triangle-vertex fetch at device startup.
+///
+/// Bindings:
+/// - Root SRV `t<SLOT_RTAS>, space1`: TLAS
+/// - Root UAV `u0, space1`: 40-byte output (`[hit_flag, v1.xyz, v0.xyz, v2.xyz]`
+///   in `CORNERS = [1, 0, 2]` order, matching production `nvapi_op98_triangle_positions`)
+/// - Descriptor table `u127, space99`: NVAPI extension slot
+///
+/// Traces a single ray from `(2.55, 0.35, 0.0)` along `(0.0, 0.0, 1.0)` over `[0.001, 100.0]`.
+pub fn op98_probe_dxil() -> Vec<u8> {
+    let mut s = Shader::new(false);
+    s.threads = Some([1, 1, 1]);
+    let b = s.entry;
+    let handle = s.rtas_handle(sites::SLOT_RTAS);
+    let output = s.root_uav_handle(0);
+    let flags = s.m.i32(1); // RAY_FLAG_FORCE_OPAQUE
+    let rq = s.op(b, "allocateRayQuery", Attr::NoUnwind, s.t.i32, 178, &[flags]);
+    let zero = s.m.f32(0);
+    let tmin = s.m.f32(0.001_f32.to_bits());
+    let tmax = s.m.f32(100.0_f32.to_bits());
+    let ox = s.m.f32(2.55_f32.to_bits());
+    let oy = s.m.f32(0.35_f32.to_bits());
+    let one = s.m.f32(1.0_f32.to_bits());
+    let mask = s.m.i32(255);
+    emit_trace_ray_inline(
+        &mut s,
+        b,
+        rq,
+        handle,
+        flags,
+        mask,
+        [ox, oy, zero],
+        tmin,
+        [zero, zero, one],
+        tmax,
+    );
+    let walk = s.m.new_block();
+    let check = s.m.new_block();
+    let hit = s.m.new_block();
+    let exit = s.m.new_block();
+    s.m.terminate(b, Term::Br(walk));
+    let more = s.op(walk, "rayQuery_Proceed.i1", Attr::NoUnwind, s.t.i1, 180, &[rq]);
+    s.m.terminate(walk, Term::CondBr(more, walk, check));
+    let status = s.op(check, "rayQuery_StateScalar.i32", Attr::NoUnwind, s.t.i32, 184, &[rq]);
+    let triangle = s.m.i32(1);
+    let committed = s.m.cmp(check, pred::EQ, status, triangle);
+    s.m.terminate(check, Term::CondBr(committed, hit, exit));
+    let positions = nvapi_op98_triangle_positions(&mut s, hit, rq);
+    let yes = s.m.i32(0x8000_0000);
+    let undef = s.m.undef(s.t.i32);
+    let write_mask = s.m.i8(1);
+    let align = s.m.i32(4);
+    let bits = positions.map(|p| s.m.cast(hit, Cast::Bitcast, p, s.t.i32));
+    for (i, word) in std::iter::once(yes).chain(bits).enumerate() {
+        let offset = s.m.i32(4 * i as u32);
+        s.op(
+            hit,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            s.t.void,
+            140,
+            &[output, offset, undef, word, undef, undef, undef, write_mask, align],
+        );
+    }
+    s.m.terminate(hit, Term::Br(exit));
+    s.m.terminate(exit, Term::Ret);
+    s.finish()
+}
+
 /// Emits `dx.op.rayQuery_TraceRayInline` (op 179) in `block`.
 #[allow(clippy::too_many_arguments)]
 fn emit_trace_ray_inline(
@@ -1593,6 +1712,24 @@ mod tests {
         assert_eq!(parse_ray_proceed_limit(Some("0")), 0);
         assert_eq!(parse_ray_proceed_limit(Some("128")), 128);
         assert_eq!(parse_ray_proceed_limit(Some(" 512 ")), 512);
+    }
+
+    #[test]
+    fn nvapi_positions_declare_counter_uav_and_probe_blob_matches() {
+        let blob = super::op98_probe_dxil();
+        assert!(crate::emit::uses_nvapi_op98(&blob));
+        assert!(!crate::emit::uses_nvapi_op98(&[]));
+        let container = crate::Container::parse(&blob).unwrap();
+        let psv = container.part(crate::FourCC::PSV0).unwrap().data;
+        let table = &psv[4 + u32::from_le_bytes(psv[..4].try_into().unwrap()) as usize..];
+        let count = u32::from_le_bytes(table[..4].try_into().unwrap()) as usize;
+        assert_eq!(count, 3, "t<SLOT_RTAS> SRV, u0 output UAV, and u127/space99 counter UAV");
+        let types: Vec<_> = table[8..]
+            .chunks_exact(24)
+            .take(count)
+            .map(|r| u32::from_le_bytes(r[..4].try_into().unwrap()))
+            .collect();
+        assert!(types.contains(&9), "must declare UAVStructuredWithCounter (kind 9)");
     }
 
     #[test]

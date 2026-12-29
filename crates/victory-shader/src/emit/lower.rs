@@ -7995,9 +7995,16 @@ impl<'a> Lower<'a> {
             }
             let zero = self.s.m.f32(0);
             let z = self.s.m.cmp(c, pred::OEQ, finite_op, zero);
-            return self.s.m.select(c, z, zero, product);
+            let sel = self.s.m.select(c, z, zero, product);
+            if super::flm3_enabled() {
+                self.s.m.mark_legacy_mul_guard(sel);
+            }
+            return sel;
         }
         let product = legacy_product(&mut self.s.m, c, a, b, fast);
+        if super::flm3_enabled() && !fast {
+            self.s.m.mark_legacy_mul_guard(product);
+        }
         // A class check somewhere keeps the exact form here; the clean-up
         // takes the host multiply where no check reads the product.
         if host && !fast && super::shader_opt() & super::CLASS_CONE_MUL != 0 {
@@ -20765,6 +20772,8 @@ impl<'a> Lower<'a> {
             let offset = self.x.p.blocks[to].offset as u32;
             self.s.report_loop(self.cur, super::by_hash::current_hash(), offset);
             self.end_guarded(at, &[]);
+        } else {
+            self.s.m.mark_loop_limit_guard(over);
         }
         (over, next)
     }

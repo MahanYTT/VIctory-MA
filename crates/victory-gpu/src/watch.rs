@@ -1238,6 +1238,129 @@ pub(crate) fn writes_into(start: usize, end: usize, out: &mut Vec<(usize, u64)>)
     writes_marked_into(start, end, true, None, out)
 }
 
+/// Queries and resets hardware write-watch dirty bits at 4 KiB granularity for
+/// `[start, start + len)`, updating the sharded 64 KiB journal (`JOURNALS` and
+/// `SUB_JOURNALS`) so overlapping `Shadow` copies never miss writes, and
+/// unioning any 64 KiB pages recorded in the journal after `since` (e.g.
+/// cleared by `ask_once`).
+///
+/// Returns `None` if the range is not `MEM_WRITE_WATCH` memory. When
+/// `since == 0` (initial baseline), resets dirty bits and returns
+/// `Some((now, Vec::new()))`. Otherwise returns
+/// `Some((now, merged_byte_spans_relative_to_start))`.
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+pub(crate) fn dirty_4k_spans(
+    start: usize,
+    len: usize,
+    since: u64,
+) -> Option<(u64, Vec<(usize, usize)>)> {
+    if len == 0 {
+        return Some((since, Vec::new()));
+    }
+    use windows_sys::Win32::System::Memory::GetWriteWatch;
+    const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    let end = start.checked_add(len)?;
+    let a4 = start & !(KERNEL_PAGE - 1);
+    let b4 = end.next_multiple_of(KERNEL_PAGE);
+    let mut count = (b4 - a4) / KERNEL_PAGE;
+    let (first_64k, last_64k) = (start / PAGE, end.div_ceil(PAGE));
+
+    thread_local! {
+        static DIRTY_4K_BUF: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+        static DIRTY_4K_PAGES: std::cell::RefCell<Vec<(usize, u16)>> = const { std::cell::RefCell::new(Vec::new()) };
+        static DIRTY_4K_PRIOR: std::cell::RefCell<Vec<(usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let now = {
+        let _ww = lock_write_watch(a4, b4);
+        DIRTY_4K_BUF.with(|buf_cell| {
+            let mut found = buf_cell.borrow_mut();
+            if found.len() < count {
+                found.resize(count, 0);
+            }
+            let mut granularity = 0u32;
+            // SAFETY: `found` holds at least `count` entries; `a4..b4` is page-aligned.
+            let rc = unsafe {
+                GetWriteWatch(
+                    WRITE_WATCH_FLAG_RESET,
+                    a4 as *const _,
+                    b4 - a4,
+                    found.as_mut_ptr().cast(),
+                    &mut count,
+                    &mut granularity,
+                )
+            };
+            if rc != 0 {
+                return None;
+            }
+            let now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
+            if since > 0 {
+                DIRTY_4K_PRIOR.with(|prior_cell| {
+                    let mut prior = prior_cell.borrow_mut();
+                    prior.clear();
+                    journal_read_range_into(first_64k, last_64k, None, &mut prior);
+                    for &(p, w) in prior.iter() {
+                        if w > since {
+                            let s = (p * PAGE).max(start);
+                            let e = ((p + 1) * PAGE).min(end);
+                            if s < e {
+                                spans.push((s - start, e - start));
+                            }
+                        }
+                    }
+                });
+            }
+            if count > 0 {
+                let gran = (granularity as usize).max(KERNEL_PAGE);
+                DIRTY_4K_PAGES.with(|pages_cell| {
+                    let mut pages = pages_cell.borrow_mut();
+                    pages.clear();
+                    for &addr in &found[..count] {
+                        let page = addr / PAGE;
+                        let sub = ((addr % PAGE) / KERNEL_PAGE).min(15);
+                        let bit = 1u16 << sub;
+                        if let Some(last) = pages.last_mut()
+                            && last.0 == page
+                        {
+                            last.1 |= bit;
+                        } else {
+                            pages.push((page, bit));
+                        }
+                        if since > 0 {
+                            let s = addr.max(start);
+                            let e = addr.saturating_add(gran).min(end);
+                            if s < e {
+                                spans.push((s - start, e - start));
+                            }
+                        }
+                    }
+                    let mut sink = Vec::new();
+                    journal_record_and_read_marked_into(&pages, now, 0, 0, true, None, &mut sink);
+                });
+            }
+            if found.capacity() > FOUND_RETAIN {
+                found.truncate(FOUND_RETAIN);
+                found.shrink_to_fit();
+            }
+            Some(now)
+        })
+    }?;
+
+    if since == 0 || spans.is_empty() {
+        return Some((now, Vec::new()));
+    }
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for (a, b) in spans {
+        match merged.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => merged.push((a, b)),
+        }
+    }
+    Some((now, merged))
+}
+
 /// [`writes_into`] that also records per-2 MiB chunk marks into `marks`
 /// under the same journal shard lock (`VICTORY_COLD_SKIP`,
 /// `crate::shadow::cold_skip`).
@@ -4666,5 +4789,72 @@ mod watch_tests {
             AHEAD_ACTIVE.store(prev.3, Ordering::Release);
         }
         journal_clear_range(first, last);
+    }
+
+    #[test]
+    fn dirty_4k_spans_tracks_merges_overlaps_and_fallbacks() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+        let len = 2 * PAGE;
+        // SAFETY: reserving and committing write-watched scratch memory for this test.
+        let ptr = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                len,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as *mut u8;
+        assert!(!ptr.is_null(), "VirtualAlloc(MEM_WRITE_WATCH) failed");
+        struct FreeMem(*mut u8);
+        impl Drop for FreeMem {
+            fn drop(&mut self) {
+                // SAFETY: `self.0` came from `VirtualAlloc`.
+                unsafe {
+                    let _ = VirtualFree(self.0.cast(), 0, MEM_RELEASE);
+                }
+            }
+        }
+        let _free = FreeMem(ptr);
+        let base = ptr as usize;
+
+        // Baseline reset returns empty spans.
+        let (g0, spans0) = dirty_4k_spans(base, len, 0).expect("write-watched region must succeed");
+        assert!(g0 > 0);
+        assert!(spans0.is_empty());
+
+        // No writes since g0 -> empty spans.
+        let (g1, spans1) = dirty_4k_spans(base, len, g0).unwrap();
+        assert!(spans1.is_empty());
+
+        // Write two adjacent 4 KiB pages + one disjoint 4 KiB page.
+        // SAFETY: offsets are inside the committed `len` region.
+        unsafe {
+            ptr.add(4096).write_volatile(1);
+            ptr.add(8192).write_volatile(2);
+            ptr.add(PAGE + 4096).write_volatile(3);
+        }
+        let (g2, spans2) = dirty_4k_spans(base, len, g1).unwrap();
+        assert_eq!(spans2, vec![(4096, 12288), (PAGE + 4096, PAGE + 8192)]);
+
+        // Subsequent clean query returns empty.
+        let (g3, spans3) = dirty_4k_spans(base, len, g2).unwrap();
+        assert!(spans3.is_empty());
+
+        // Simulate an overlapping reader calling `writes_into` first (clearing the
+        // kernel dirty bit): `dirty_4k_spans(..., g3)` must still report the page
+        // through the shared journal.
+        // SAFETY: offset inside committed region.
+        unsafe { ptr.add(2048).write_volatile(4) };
+        let mut scratch = Vec::new();
+        let _ = writes_into(base, base + len, &mut scratch);
+        let (_g4, spans4) = dirty_4k_spans(base, len, g3).unwrap();
+        assert_eq!(spans4, vec![(0, PAGE)]);
+
+        // Plain heap memory is not write-watched -> returns None.
+        let plain = vec![0u8; PAGE];
+        assert!(dirty_4k_spans(plain.as_ptr() as usize, plain.len(), 0).is_none());
     }
 }

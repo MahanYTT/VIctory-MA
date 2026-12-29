@@ -105,21 +105,21 @@ fn spin_until(budget: Duration, mut ready: impl FnMut() -> bool) -> bool {
 }
 
 /// Whether an opt-in switch value enables the feature (`1`, `on`, `true`).
-#[cfg(test)]
 fn opted_value(v: &str) -> bool {
     let v = v.trim();
     v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
 }
 
-/// Whether `VICTORY_SUBMIT_AHEAD` is enabled (default ON; set `0`/`off`/`false` to disable).
+/// Whether `VICTORY_SUBMIT_AHEAD` is enabled (opt-in, default OFF; set `1`/`on`/`true` to enable).
+///
+/// Defaulting OFF avoids cross-thread list-detach/enqueue overhead, cuts peak RAM
+/// by ~600 MiB, and keeps NVIDIA Reflex markers strictly aligned with host
+/// `ExecuteCommandLists` and `Present` calls.
 fn enabled_value(v: Option<&str>) -> bool {
-    v.is_none_or(|raw| {
-        let s = raw.trim();
-        s != "0" && !s.eq_ignore_ascii_case("off") && !s.eq_ignore_ascii_case("false")
-    })
+    v.is_some_and(opted_value)
 }
 
-/// Whether `VICTORY_SUBMIT_AHEAD` is active (default ON when late submission is active).
+/// Whether `VICTORY_SUBMIT_AHEAD` is active (opt-in when late submission is active).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -138,19 +138,27 @@ pub(crate) fn on() -> bool {
     })
 }
 
-/// Whether async thin-list pipelining through `victory-submit-ahead` is active
-/// (`VICTORY_SUBMIT_AHEAD_THIN`, default ON when `VICTORY_SUBMIT_AHEAD` is on;
-/// set `0`/`off`/`false` to wait for thin translation on the title thread).
+/// Whether async thin-list pipelining through `victory-thin-drain` is active
+/// (`VICTORY_SUBMIT_AHEAD_THIN`, opt-in, default OFF; set `1`/`on`/`true` to
+/// drain thin-list batches asynchronously on `victory-thin-drain` instead of
+/// synchronously at `ExecuteCommandLists` before handing detached lists to
+/// `victory-submit-ahead`).
+///
+/// Defaulting OFF avoids piling 10+ submissions behind the single
+/// `victory-thin-drain` stage and stalling 6-7 ms at `Present`, which improves
+/// both average FPS and 1% / 0.1% lows while cutting frame-to-frame jitter.
 pub(crate) fn thin_on() -> bool {
     static THIN_ON: OnceLock<bool> = OnceLock::new();
     *THIN_ON.get_or_init(|| {
         if !on() {
             return false;
         }
-        let enabled = enabled_value(std::env::var("VICTORY_SUBMIT_AHEAD_THIN").ok().as_deref());
+        let enabled = std::env::var("VICTORY_SUBMIT_AHEAD_THIN")
+            .ok()
+            .is_some_and(|v| opted_value(&v));
         tracing::info!(
             on = enabled,
-            "submit ahead (VICTORY_SUBMIT_AHEAD_THIN): thin-list translation drains asynchronously on victory-submit-ahead"
+            "submit ahead (VICTORY_SUBMIT_AHEAD_THIN): thin-list translation drains asynchronously on victory-thin-drain"
         );
         enabled
     })
@@ -734,16 +742,19 @@ mod tests {
     }
 
     #[test]
-    fn default_on_parsing_respects_explicit_opt_outs() {
-        assert!(super::enabled_value(None));
-        assert!(super::enabled_value(Some("1")));
-        assert!(super::enabled_value(Some("true")));
-        assert!(super::enabled_value(Some("")));
+    fn opt_in_enabled_value_defaults_off_and_accepts_opt_ins() {
+        assert!(!super::enabled_value(None));
+        assert!(!super::enabled_value(Some("")));
         assert!(!super::enabled_value(Some("0")));
         assert!(!super::enabled_value(Some(" 0 ")));
         assert!(!super::enabled_value(Some("off")));
         assert!(!super::enabled_value(Some("OFF")));
         assert!(!super::enabled_value(Some("false")));
+        assert!(super::enabled_value(Some("1")));
+        assert!(super::enabled_value(Some(" 1 ")));
+        assert!(super::enabled_value(Some("on")));
+        assert!(super::enabled_value(Some("ON")));
+        assert!(super::enabled_value(Some("true")));
     }
 
     /// Calls run in strict FIFO order even past a full line, and `wait_all` waits for completion.

@@ -136,6 +136,7 @@ pub(crate) struct HostPolicy {
     pub has_fp8: bool,
     pub keep_updatable_rt_whole: bool,
     pub order_rt_position_copies: bool,
+    pub nvapi_rt_op98: bool,
     // Snapshot for reporting. The translator owns this switch and its override.
     pub bvh_fences: bool,
     pub translator: TranslatorPolicy,
@@ -210,6 +211,7 @@ impl HostPolicy {
             has_fp8: matches!(family, GpuFamily::NvidiaAda | GpuFamily::NvidiaBlackwell),
             keep_updatable_rt_whole: nvidia_wine,
             order_rt_position_copies: nvidia_wine,
+            nvapi_rt_op98: native_nvidia,
             bvh_fences: amd,
             translator: TranslatorPolicy::resolve(wine, amd && !wine, family, &read),
         }
@@ -317,6 +319,13 @@ pub fn is_nvidia_host() -> bool {
     policy().vendor == Vendor::Nvidia
 }
 
+/// Publishes the device-qualified NVAPI `op98` committed-triangle vertex fetch
+/// mode to `victory-shader` after `crate::nvapi::qualify_rt_positions` passes
+/// its 0-ULP GPU boot self-test.
+pub(crate) fn enable_nvapi_op98() {
+    emit::sites::set_host_rt_mode(true, emit::sites::TrianglePositions::NvapiOp98, false);
+}
+
 /// Before any worker, heap probe or cache key (victory-rdna 830c64b, 48f5910).
 pub(crate) fn init(
     vendor_id: u32,
@@ -331,6 +340,7 @@ pub(crate) fn init(
             std::env::var(key)
         });
         emit::set_host_nvidia(vendor == Vendor::Nvidia);
+        emit::set_host_blackwell(policy.family == GpuFamily::NvidiaBlackwell);
         emit::set_host_amd(vendor == Vendor::Amd);
         emit::set_host_rdna2(policy.family == GpuFamily::Rdna2);
         let rx_9000 = emit::set_host_rx_9000(vendor_id, device_id);

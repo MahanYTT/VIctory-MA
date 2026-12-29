@@ -92,13 +92,19 @@ pub(super) fn submit(frame: u64) {
                     if LAST_TRIM.swap(frame, Relaxed) == frame {
                         return;
                     }
-                    if let Some(m) = guard.as_mut() {
-                        m.store.trim();
+                    let evicted = if let Some(m) = guard.as_mut() {
+                        let out = m.store.trim_collect();
                         sync_kept_bytes(m);
-                    }
+                        out
+                    } else {
+                        Vec::new()
+                    };
+                    drop(guard);
+                    drop(evicted);
                 } else if LAST_TRIM.swap(frame, Relaxed) == frame {
                     return;
                 }
+                trim_empty_heaps();
                 prepare(Caller::Worker);
             })
         });
@@ -232,16 +238,20 @@ fn candidates(lock: &RwLock<Option<Mips>>, sparse: &[u64], caller: Caller) -> Op
     if has_sparse_kept {
         drop(guard);
         let mut write = caller.acquire_write(lock)?;
-        if let Some(m) = write.as_mut() {
-            let dropped = m
+        let evicted = if let Some(m) = write.as_mut() {
+            let (dropped, evicted) = m
                 .store
-                .drop_where(crate::frame::current(), |s| rank(s.hosted.heap()).is_some());
+                .drop_where_collect(crate::frame::current(), |s| rank(s.hosted.heap()).is_some());
             COMPACTED[2].fetch_add(dropped, Relaxed);
             if std::ptr::eq(lock, &MIPS) {
                 sync_kept_bytes(m);
             }
-        }
+            evicted
+        } else {
+            Vec::new()
+        };
         drop(write);
+        drop(evicted);
         guard = caller.acquire_read(lock)?;
     }
     let m = guard.as_ref()?;
