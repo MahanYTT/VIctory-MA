@@ -260,6 +260,23 @@ pub(crate) fn blackwell_reg_config() -> bitcode::opt::BlackwellRegConfig {
     }
 }
 
+thread_local! {
+    /// Whether the program currently being lowered requires strictly sound legacy
+    /// multiplies (`by_hash::SOUND_LEGACY_MULS`: no `FAST_MUL_LEGACY` or `FAST_FP`
+    /// relaxation, preserving `0 × NaN/Inf = +0.0` against HDR operands).
+    static SOUND_LEGACY_MULS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the active translation scope requires sound legacy multiplies.
+pub(crate) fn sound_legacy_muls_active() -> bool {
+    SOUND_LEGACY_MULS.get()
+}
+
+/// Runs `f` with sound legacy multiplies enabled (`on = true`) or disabled (`on = false`).
+pub fn with_sound_legacy_muls<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&SOUND_LEGACY_MULS, on, f)
+}
+
 /// Whether exception-source non-finiteness taint analysis (`VICTORY_FLM3`, default on) is active.
 pub(crate) fn flm3_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2296,7 +2313,9 @@ fn emit_program(
         prims: meta.prims.clone(),
         mesh_stride: meta.mesh_stride,
     };
-    let mut l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
+    let mut l = with_sound_legacy_muls(by_hash::sound_legacy_muls(c), || {
+        lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))
+    })?;
     f16native::attempt(&l.dxil, std::mem::take(&mut l.f16_sites));
     let wave_size = l.wave_size;
     let shader = HostShader {

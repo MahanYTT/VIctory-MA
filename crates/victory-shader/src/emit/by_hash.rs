@@ -796,6 +796,29 @@ pub(crate) fn current_opt_profile() -> OptProfile {
     opt_profile_of(current_hash())
 }
 
+/// Programs whose legacy multiplies must stay strictly sound (`0 × NaN/Inf = +0.0`,
+/// no fast-FP `nnan`/`ninf`/`nsz` relaxation): water temporal resolve, DoF-aware
+/// scene-color temporal resolve, bloom, corona, reflection/lighting denoisers,
+/// shadow-mask, spatial-filter, and screen-probe passes.
+const SOUND_LEGACY_MULS: &[u64] = include!("by_hash/sound_legacy_muls.rs");
+
+/// Whether the program in `c` is one of [`SOUND_LEGACY_MULS`].
+pub(super) fn sound_legacy_muls(c: &Container) -> bool {
+    sound_legacy_muls_of(hash(c))
+}
+
+fn sound_legacy_muls_of(h: u64) -> bool {
+    SOUND_LEGACY_MULS.contains(&h)
+}
+
+fn feed_sound_legacy_muls(table: &[u64], h: u64, f: &mut Feed) -> bool {
+    let on = table.contains(&h);
+    if on {
+        f.u64(22);
+    }
+    on
+}
+
 /// Programs whose LDS reads stay inside the group's memory in the lanes outside EXEC
 /// (`lower::with_idle_lds_reads`). Each of them runs on a host of 32-lane waves in a form that
 /// leaves skips or early-outs out, so that every lane walks to the group barriers its LDS
@@ -1177,6 +1200,10 @@ pub const NO_RULES: [u8; 32] = [0; 32];
 /// entry edited, added or removed changes the key of the programs it applies to and of no
 /// other. What an entry's fields mean is this file's and the lowering's code, which are.
 pub fn rules_for(container: &[u8]) -> [u8; 32] {
+    rules_for_in(container, SOUND_LEGACY_MULS)
+}
+
+fn rules_for_in(container: &[u8], sound_legacy_muls: &[u64]) -> [u8; 32] {
     let Ok(c) = Container::parse(container) else {
         return NO_RULES;
     };
@@ -1291,6 +1318,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         f.u64(6);
         any = true;
     }
+    any |= feed_sound_legacy_muls(sound_legacy_muls, h, &mut f);
     any |= feed_water_fallback(&mut f, h);
     any |= raw_sites::feed_rr_raw(h, &mut f);
     // (tag 7)
@@ -1523,7 +1551,7 @@ mod loops_open_tests {
 
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 18] = [
+        let tables: [(&str, Vec<u64>); 19] = [
             ("CUBE_ARRAYS", CUBE_ARRAYS.iter().map(|e| e.0).collect()),
             ("LOCAL_WAVE_BODY", LOCAL_WAVE_BODY.iter().map(|e| e.0).collect()),
             ("ROUNDED_POINT_SAMPLES", ROUNDED_POINT_SAMPLES.to_vec()),
@@ -1531,6 +1559,7 @@ mod loops_open_tests {
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("PROFILES", PROFILES.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
+            ("SOUND_LEGACY_MULS", SOUND_LEGACY_MULS.to_vec()),
             ("IDLE_LDS_READS", IDLE_LDS_READS.to_vec()),
             ("ALIKE", ALIKE.to_vec()),
             ("HALF_WAVE_LDS", HALF_WAVE_LDS.to_vec()),
@@ -1551,6 +1580,19 @@ mod loops_open_tests {
                 .map(|h| format!("{h:016x}"))
                 .collect();
             assert!(twice.is_empty(), "{name} names {twice:?} more than once");
+        }
+    }
+
+    #[test]
+    fn sound_legacy_muls_key_only_the_listed_programs() {
+        assert_eq!(SOUND_LEGACY_MULS.len(), 57);
+        assert!(sound_legacy_muls_of(0x9a33_a94e_2820_9a2f)); // CS_TemporalResolve2_Water
+        assert!(sound_legacy_muls_of(0xc89f_7bd3_8af4_f529)); // CS_SceneColorTemporalResolveDualOutputDOFAware
+        for &h in SOUND_LEGACY_MULS {
+            let mut f = Feed(blake3::Hasher::new());
+            assert!(feed_sound_legacy_muls(SOUND_LEGACY_MULS, h, &mut f), "{h:016x}");
+            let mut other = Feed(blake3::Hasher::new());
+            assert!(!feed_sound_legacy_muls(SOUND_LEGACY_MULS, h ^ 1, &mut other));
         }
     }
 

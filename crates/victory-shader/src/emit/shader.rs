@@ -1092,8 +1092,10 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        let fast_fp = super::shader_opt() & super::FAST_FP != 0;
+        let sound_legacy = super::sound_legacy_muls_active();
+        let fast_fp = !sound_legacy && (super::shader_opt() & super::FAST_FP != 0);
         self.m.set_fast_fp(fast_fp);
+        self.m.set_sound_legacy_muls(sound_legacy);
         let strict_outputs: Vec<u32> = self
             .outputs
             .iter()

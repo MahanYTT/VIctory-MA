@@ -83,11 +83,11 @@ float4 main(PSInput input) : SV_Target0
     Texture2D<float4> cocTex = ResourceDescriptorHeap[min(table_word(tabB, 96u), NULL_VIEW_SLOT)];
     float cocBias = cocTex.SampleLevel(s0, uv, 0.0f).x - 1.0f;
 
-    // Win 1A: Whenever |cocBias| <= 0.5, |min(cocBias, |physCoc|)| <= 0.5 is guaranteed for all
-    // possible physCoc, so alpha == 0 unconditionally. Discard immediately before any CBV/buffer/depth
-    // loads, CoC math, bokeh taps, or RGBA16F ROP read-modify-write.
+    // Win 1A: Whenever |cocBias| <= 0.5 (or NaN), |min(cocBias, |physCoc|)| <= 0.5 is guaranteed
+    // for all possible physCoc, so alpha == 0 unconditionally. Discard immediately before any
+    // CBV/buffer/depth loads, CoC math, bokeh taps, or RGBA16F ROP read-modify-write.
     [branch]
-    if (abs(cocBias) <= 0.5f)
+    if (!(abs(cocBias) > 0.5f))
     {
         discard;
         return float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -127,9 +127,9 @@ float4 main(PSInput input) : SV_Target0
         const float aperInv   = dofParams.y;
         const float focusDist = dofParams.z;
 
-        // If focalLen >= focusDist, physCoc == 0 -> min(cocBias, 0) == 0 -> alpha == 0 -> discard.
+        // If !(focalLen < focusDist), physCoc == 0 -> min(cocBias, 0) == 0 -> alpha == 0 -> discard.
         [branch]
-        if (focalLen >= focusDist)
+        if (!(focalLen < focusDist))
         {
             discard;
             return float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -320,6 +320,12 @@ float4 main(PSInput input) : SV_Target0
     float3 row0 = mad(c10, s1.x, c00 * s0.x);
     float3 row1 = mad(c11, s1.x, c01 * s0.x);
     float3 rgb  = mad(row1, s1.y, row0 * s0.y);
+
+    if (!all(isfinite(rgb)))
+    {
+        discard;
+        return float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
 
     return float4(rgb, alpha);
 }

@@ -7275,7 +7275,7 @@ impl<'a> Lower<'a> {
 
     #[inline]
     fn fast_fp(&self) -> bool {
-        super::shader_opt() & super::FAST_FP != 0
+        !super::sound_legacy_muls_active() && (super::shader_opt() & super::FAST_FP != 0)
     }
 
     /// The hardware's maximum (`max`) or minimum of two floats: as DXIL's
@@ -7970,7 +7970,8 @@ impl<'a> Lower<'a> {
         if self.same_fsrc(inst, 0, 1) {
             return self.s.m.bin(c, Bin::Mul, a, a);
         }
-        let fast_mul = super::shader_opt() & super::FAST_MUL_LEGACY != 0;
+        let sound = super::sound_legacy_muls_active();
+        let fast_mul = !sound && (super::shader_opt() & super::FAST_MUL_LEGACY != 0);
         let (a_non_fin, b_non_fin) = if fast_mul {
             (
                 self.s.m.may_be_non_finite(a, 3),

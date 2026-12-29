@@ -335,6 +335,9 @@ pub(crate) struct Module {
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
     fast_fp: bool,
+    /// Requires sound `0 × NaN/Inf = +0.0` legacy multiplies with `+0.0` sign
+    /// preservation (`emit::by_hash::SOUND_LEGACY_MULS`).
+    sound_legacy_muls: bool,
     /// Output signature IDs whose arithmetic must stay strictly IEEE-exact
     /// (`SV_Position`, `SV_Depth*`, `SV_ClipDistance`, `SV_CullDistance`) so
     /// depth prepass and G-buffer passes match bit-for-bit (`DepthFunc = EQUAL`).
@@ -410,6 +413,7 @@ impl Default for Module {
             mds: Vec::new(),
             named: Vec::new(),
             fast_fp: false,
+            sound_legacy_muls: false,
             strict_outputs: Vec::new(),
             allow_fmad_contract: false,
             whole_quad: HashSet::new(),
@@ -874,6 +878,12 @@ impl Module {
     /// instructions and fast-math algebraic folding in [`Module::optimise`].
     pub fn set_fast_fp(&mut self, on: bool) {
         self.fast_fp = on;
+    }
+
+    /// Requires sound exponent-bound legacy-mul cleanup with `+0.0` zero-sign
+    /// preservation in [`Module::optimise`].
+    pub fn set_sound_legacy_muls(&mut self, on: bool) {
+        self.sound_legacy_muls = on;
     }
 
     /// Marks output signature IDs whose backward dataflow cone must stay
@@ -1950,6 +1960,17 @@ impl Module {
                 };
             }
         }
+        // Any surviving legacy-mul guard (`select(zero, 0.0, a * b)`) must keep its
+        // multiply strictly IEEE-exact so `nnan`/`ninf`/`nsz` cannot let the GPU
+        // driver fold away `0 * Inf/NaN = +0.0`.
+        for &gid in &self.legacy_mul_guards {
+            if let Some(inst) = self.insts.get(gid as usize)
+                && let Op::Select(_, _, V::Inst(mi)) = inst.op
+                && let Some(slot) = strict.get_mut(mi as usize)
+            {
+                *slot = true;
+            }
+        }
         strict
     }
 
@@ -1994,6 +2015,17 @@ impl Module {
         }
         if !seeds.is_empty() {
             self.backward_cone(&seeds, &mut strict);
+        }
+        // Any surviving legacy-mul guard (`select(zero, 0.0, a * b)`) must keep its
+        // multiply strictly IEEE-exact so `nnan`/`ninf`/`nsz` cannot let the GPU
+        // driver fold away `0 * Inf/NaN = +0.0`.
+        for &gid in &self.legacy_mul_guards {
+            if let Some(inst) = self.insts.get(gid as usize)
+                && let Op::Select(_, _, V::Inst(mi)) = inst.op
+                && let Some(slot) = strict.get_mut(mi as usize)
+            {
+                *slot = true;
+            }
         }
         strict
     }
@@ -3788,5 +3820,37 @@ mod tests {
             strict[div_idx as usize],
             "f32 division must stay strict even when divisor has a positive lower bound"
         );
+    }
+
+    #[test]
+    fn surviving_legacy_mul_guard_keeps_multiply_strict() {
+        let mut m = Module::default();
+        let void = m.void();
+        let f32t = m.float();
+        let fty = m.func_ty(void, vec![]);
+        m.ptr(fty);
+        let _main = m.function("main", fty, None, true);
+        let entry = m.new_block();
+        let ptr = m.global("in", f32t, 3);
+        let a = m.load(entry, ptr);
+        let b = m.load(entry, ptr);
+        let zero = m.f32(0);
+        let prod = m.bin(entry, Bin::Mul, a, b);
+        let az = m.cmp(entry, pred::OEQ, a, zero);
+        let bz = m.cmp(entry, pred::OEQ, b, zero);
+        let either = m.bin(entry, Bin::Or, az, bz);
+        let guarded = m.select(entry, either, zero, prod);
+        m.mark_legacy_mul_guard(guarded);
+        let plain = m.bin(entry, Bin::Mul, a, b);
+        m.terminate(entry, Term::Ret);
+
+        let strict = m.strict_fp_insts();
+        let V::Inst(prod_idx) = prod else { unreachable!() };
+        let V::Inst(plain_idx) = plain else { unreachable!() };
+        assert!(
+            strict[prod_idx as usize],
+            "multiply inside surviving legacy-mul guard must never receive fast-math flags"
+        );
+        assert!(!strict[plain_idx as usize]);
     }
 }

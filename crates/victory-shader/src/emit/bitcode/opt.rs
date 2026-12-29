@@ -2444,10 +2444,15 @@ impl Module {
             });
             let mut phase3_changed = false;
             if crate::emit::flm3_enabled() && passes & FACTS != 0 {
-                let sound = !crate::emit::flm3_fast_enabled();
+                let sound = self.sound_legacy_muls || !crate::emit::flm3_fast_enabled();
+                let zero_sign = self.sound_legacy_muls;
                 let (guards_changed, simplified_muls) =
-                    self.simplify_legacy_mul_guards(sound, false);
-                let fused = self.fuse_fmad_candidates(&simplified_muls);
+                    self.simplify_legacy_mul_guards(sound, zero_sign);
+                let fused = if self.sound_legacy_muls {
+                    false
+                } else {
+                    self.fuse_fmad_candidates(&simplified_muls)
+                };
                 phase3_changed |= guards_changed || fused;
             }
             if bounded_on {

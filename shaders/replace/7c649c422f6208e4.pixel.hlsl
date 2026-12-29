@@ -108,6 +108,7 @@ float4 main(PSInput inp) : SV_Target0
     // Kick sceneTex sample early so its fetch latency overlaps with the 10 CBV loads below.
     Texture2D<float4> sceneTex = ResourceDescriptorHeap[view_slot(tabB, 1216u)];
     float3 sceneRGB = sceneTex.Sample(s1, uv).rgb;
+    sceneRGB = select(isfinite(sceneRGB), sceneRGB, 0.0f);
 
     // Main post-process constant buffer (table B + 0x540).
     uint cbBase;
@@ -186,6 +187,7 @@ float4 main(PSInput inp) : SV_Target0
         float blendT = saturate(mad(saturate(vigWeight), r050.y, r050.x));
         Texture2D<float4> blurTex = ResourceDescriptorHeap[view_slot(tabB, 1152u)];
         float3 blurRGB = blurTex.Sample(s1, uv).rgb;
+        blurRGB = select(isfinite(blurRGB), blurRGB, color);
         color = mad(blurRGB - color, blendT, color);
     }
 
@@ -230,7 +232,7 @@ float4 main(PSInput inp) : SV_Target0
             float4 t40 = lutParamTex.Load(int3(4, 0, 0));
             const float EPS8 = 9.9999999392252902907785028219223e-09f;
             float logExp      = log2(inp.tc0.z);
-            float logLuma     = log2(EPS8 + luma);
+            float logLuma     = log2(EPS8 + max(luma, 0.0f));
             float logMin      = log2(EPS8 + t40.y);
             float logMax      = log2(EPS8 + t40.z);
             float invLogRange = rcp(max(EPS8, logMax - logMin));
@@ -247,6 +249,7 @@ float4 main(PSInput inp) : SV_Target0
             float t1 = 2.4739310741424560546875f + baseLog;
             localExp = exp2(mad((t1 > 0.0f) ? r3c0.z : r3c0.y, t1,
                                 mad(r3c0.w, logSum - baseLog, -2.4739310741424560546875f - logSum)));
+            localExp = isfinite(localExp) ? localExp : 1.0f;
         }
 
         // Bloom composite with blue-noise UV jitter.
@@ -267,8 +270,12 @@ float4 main(PSInput inp) : SV_Target0
 
         Texture2D<float4> bloomTex = ResourceDescriptorHeap[view_slot(tabB, 1248u)];
         float3 bloomRGB = bloomTex.Sample(s2, bloomUV).rgb;
+        bloomRGB = select(isfinite(bloomRGB), max(bloomRGB, 0.0f), 0.0f);
 
-        color = mad(r040.x, expScale * bloomRGB, localExp * color);
+        // Preserve RDNA2 v_mul_legacy_f32 (0 * anything = 0) semantics on bloom composite.
+        float bloomGain = (r040.x == 0.0f || expScale == 0.0f) ? 0.0f : (r040.x * expScale);
+        float3 bloomTerm = (bloomGain != 0.0f) ? (bloomGain * bloomRGB) : float3(0.0f, 0.0f, 0.0f);
+        color = mad(localExp, color, bloomTerm);
         color = max(color * inp.tc0.z, 0.0f);
 
         // Optional pivot power curve (r520.y != 0).
@@ -383,6 +390,7 @@ float4 main(PSInput inp) : SV_Target0
         {
             Texture2D<float4> avgTex = ResourceDescriptorHeap[view_slot(tabB, 256u)];
             float3 avgRGB = avgTex.Sample(s1, uv).rgb * expScale;
+            avgRGB = select(isfinite(avgRGB), avgRGB, 0.0f);
             float avgLuma = mad(0.07209999859333038330078125f, avgRGB.b,
                                 mad(0.2125000059604644775390625f, avgRGB.r,
                                     0.7153999805450439453125f * avgRGB.g));
