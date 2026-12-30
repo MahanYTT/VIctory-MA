@@ -1675,6 +1675,9 @@ pub(crate) struct HostPipeline {
     pub(crate) dispatch_writes_any: bool,
     pub(crate) dispatch_pure_reads_twin: bool,
     pub(crate) dispatch_pure_reads_strict: bool,
+    /// True for `214cae4f6e1ef745` (`CS_ExposureHistogramSums`), which needs a
+    /// compute-to-compute UAV barrier after the title's histogram clear.
+    pub(crate) exposure_wait: bool,
 }
 
 impl std::ops::Deref for HostPipeline {
@@ -1897,6 +1900,7 @@ impl HostPipeline {
             });
         let (static_data_params, rtas_params) = derive_static_param_masks(&built.stages);
         let indirect = crate::indirect::PipelineFlags::new(&built.stages);
+        let exposure_wait = matches!(shaders, [cs] if cs.stage == "compute" && cs.hash == "214cae4f6e1ef745");
         Some(HostPipeline {
             built,
             indirect,
@@ -1907,6 +1911,7 @@ impl HostPipeline {
             dispatch_writes_any,
             dispatch_pure_reads_twin,
             dispatch_pure_reads_strict,
+            exposure_wait,
         })
     }
 }

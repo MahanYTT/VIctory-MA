@@ -309,11 +309,12 @@ impl Module {
     }
 
     fn zero_kind(&self, ty: Ty) -> bool {
-        matches!(self.types[ty.0 as usize], TypeDef::Int(_) | TypeDef::Float)
+        matches!(self.types[ty.0 as usize], TypeDef::Int(_) | TypeDef::Half | TypeDef::Float)
     }
 
     fn zero_of(&mut self, ty: Ty) -> V {
         let zero = match self.types[ty.0 as usize] {
+            TypeDef::Half => Const::Half(0),
             TypeDef::Float => Const::Float(0),
             _ => Const::Int(0),
         };

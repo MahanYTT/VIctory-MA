@@ -167,7 +167,9 @@ const RESERVE_MOST: u64 = 1 << 30;
 /// releasing the oldest ones (`crate::texheap::keep_empty`).
 pub(crate) fn spare_bytes(figures: Option<Figures>, kept: u64) -> u64 {
     let least = crate::texheap::block().saturating_mul(2).max(128 << 20);
-    const MOST: u64 = 1 << 30;
+    // Keep up to 256 MiB (eight 32 MiB texture heaps) of empty warm spares so
+    // bursty texture streaming stays fast without pinning 1 GiB of idle VRAM.
+    const MOST: u64 = 256 << 20;
     let room = figures.map_or(0, |f| f.target().saturating_sub(f.used.saturating_sub(kept)));
     (room / 2).clamp(least, MOST)
 }

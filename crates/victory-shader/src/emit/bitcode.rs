@@ -8,9 +8,14 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
+mod load_vec;
 pub mod loops;
+mod mesh_fold;
 pub mod opt;
 mod pairs;
+mod reuse;
+mod structural;
+mod uniformity;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).
@@ -91,6 +96,7 @@ pub(crate) struct Ty(u32);
 enum TypeDef {
     Void,
     Int(u32),
+    Half,
     Float,
     Double,
     /// Pointee and address space.
@@ -99,6 +105,13 @@ enum TypeDef {
     Array(u32, Ty),
     Vector(u32, Ty),
     Func(Ty, Vec<Ty>),
+}
+
+/// State of the single `addrspace(3)` `@lds` groupshared array global.
+pub(crate) enum LdsState {
+    Absent,
+    Valid { global: V, dwords: u32 },
+    Unsupported,
 }
 
 /// A value: a global variable, a function, a module constant, or an
@@ -112,6 +125,7 @@ pub(crate) enum V {
 }
 
 /// A global variable declaration (thread-group shared memory).
+#[derive(Clone)]
 struct Global {
     name: String,
     ty: Ty,
@@ -127,6 +141,7 @@ struct Global {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Const {
     Int(i64),
+    Half(u16),
     Float(u32),
     Undef,
     Aggregate(Vec<u32>),
@@ -188,6 +203,8 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    FpTrunc = 7,
+    FpExt = 8,
     Bitcast = 11,
 }
 
@@ -614,6 +631,9 @@ impl Module {
     pub fn double(&mut self) -> Ty {
         self.ty(TypeDef::Double)
     }
+    pub fn half(&mut self) -> Ty {
+        self.ty(TypeDef::Half)
+    }
     pub fn ptr(&mut self, to: Ty) -> Ty {
         self.ty(TypeDef::Ptr(to, 0))
     }
@@ -742,6 +762,10 @@ impl Module {
         self.const_bool[idx] = Some(c);
         c
     }
+    pub fn f16(&mut self, bits: u16) -> V {
+        let t = self.half();
+        self.constant(t, Const::Half(bits))
+    }
     pub fn f32(&mut self, bits: u32) -> V {
         let hot = match bits {
             0 => Some(0),
@@ -760,6 +784,26 @@ impl Module {
             self.const_f32_hot[idx] = Some(c);
         }
         c
+    }
+    pub fn f32_constant_bits(&self, v: V) -> Option<u32> {
+        if !matches!(self.types[self.type_of(v).0 as usize], TypeDef::Float) {
+            return None;
+        }
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Float(bits) => Some(bits),
+                _ => None,
+            },
+            V::Inst(i) => match self.insts[i as usize].op {
+                Op::Cast(Cast::Bitcast, x)
+                    if matches!(self.types[self.type_of(x).0 as usize], TypeDef::Int(32)) =>
+                {
+                    self.int_value(x).map(|bits| bits as u32)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
     }
     pub fn undef(&mut self, ty: Ty) -> V {
         self.constant(ty, Const::Undef)
@@ -2261,6 +2305,107 @@ impl Module {
         let V::Inst(i) = phi else { panic!() };
         self.insts[i as usize].op = Op::Phi(incoming);
     }
+
+    /// Moves instructions from `pos` onward and the outgoing terminator into a
+    /// fresh tail block, rewriting successor phi predecessor blocks accordingly.
+    #[allow(dead_code)]
+    pub(super) fn split_tail(&mut self, block: usize, pos: usize) -> usize {
+        let tail = self.new_block();
+        self.blocks[tail].body = self.blocks[block].body.split_off(pos);
+        self.blocks[tail].term = self.blocks[block].term.take();
+        for &s in successors(self.blocks[tail].term).iter() {
+            for &id in &self.blocks[s].phis {
+                if let Op::Phi(inc) = &mut self.insts[id as usize].op {
+                    for (_, p) in inc {
+                        if *p == block {
+                            *p = tail;
+                        }
+                    }
+                }
+            }
+        }
+        tail
+    }
+
+    /// Removes instructions matching `pred` from `blocks[block].body`.
+    #[allow(dead_code)]
+    pub(crate) fn remove_body_insts(&mut self, block: usize, pred: impl Fn(u32) -> bool) {
+        self.blocks[block].body.retain(|&id| !pred(id));
+    }
+
+    /// Whether any live instruction emitted from reachable blocks uses `half` or `i16`.
+    pub fn uses_16bit(&self) -> bool {
+        let is_16 = |ty: Ty| matches!(self.types[ty.0 as usize], TypeDef::Half | TypeDef::Int(16));
+        if !self.types.iter().any(|t| matches!(t, TypeDef::Half | TypeDef::Int(16))) {
+            return false;
+        }
+        let live = self.live();
+        let mut seen = vec![false; self.blocks.len()];
+        let mut stack = Vec::new();
+        if !seen.is_empty() {
+            seen[0] = true;
+            stack.push(0usize);
+        }
+        while let Some(b) = stack.pop() {
+            for &s in successors(self.blocks[b].term).iter() {
+                if s < seen.len() && !seen[s] {
+                    seen[s] = true;
+                    stack.push(s);
+                }
+            }
+        }
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !seen[b] {
+                continue;
+            }
+            for &i in blk.phis.iter().filter(|&&i| live[i as usize]).chain(&blk.body) {
+                let inst = &self.insts[i as usize];
+                if is_16(inst.ty) {
+                    return true;
+                }
+                let mut found = false;
+                for_each_operand(&inst.op, |v| {
+                    found |= is_16(self.type_of(v));
+                });
+                if found {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Inspects the module's `addrspace(3)` `@lds` global so `Shader::lds` and
+    /// `Shader::lds_dwords` stay synchronized with `PSV0` after LDS stripping.
+    pub(crate) fn resolve_lds_state(&self) -> LdsState {
+        let mut found: Option<(u32, u32)> = None;
+        for (idx, g) in self.globals.iter().enumerate() {
+            if g.space != 3 {
+                continue;
+            }
+            if found.is_some() || g.init.is_some() || g.name != "lds" {
+                return LdsState::Unsupported;
+            }
+            let TypeDef::Array(len, elem_ty) = self.types[g.ty.0 as usize] else {
+                return LdsState::Unsupported;
+            };
+            if len == 0 || self.types[elem_ty.0 as usize] != TypeDef::Int(32) {
+                return LdsState::Unsupported;
+            }
+            if self.types[g.ptr.0 as usize] != TypeDef::Ptr(g.ty, 3) {
+                return LdsState::Unsupported;
+            }
+            found = Some((idx as u32, len));
+        }
+        match found {
+            Some((idx, dwords)) => LdsState::Valid {
+                global: V::Global(idx),
+                dwords,
+            },
+            None => LdsState::Absent,
+        }
+    }
+
     pub fn terminate(&mut self, block: usize, t: Term) {
         self.blocks[block].term = Some(t);
     }
@@ -3013,7 +3158,16 @@ impl Module {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn write(&self) -> Vec<u8> {
+        let has_16 = self
+            .types
+            .iter()
+            .any(|t| matches!(t, TypeDef::Half | TypeDef::Int(16)));
+        self.write_with(has_16)
+    }
+
+    pub fn write_with(&self, native_16bit_layout: bool) -> Vec<u8> {
         let est_words = self
             .insts
             .len()
@@ -3057,6 +3211,7 @@ impl Module {
                 TypeDef::Void => w.record(2, &[]),
                 TypeDef::Float => w.record(3, &[]),
                 TypeDef::Double => w.record(4, &[]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
                 TypeDef::Ptr(p, space) => w.record(8, &[u64::from(p.0), u64::from(*space)]),
                 TypeDef::Array(n, e) => w.record(11, &[u64::from(*n), u64::from(e.0)]),
@@ -3084,11 +3239,12 @@ impl Module {
         w.exit();
 
         w.record_bytes(2, &[], b"dxil-ms-dx");
-        w.record_bytes(
-            3,
-            &[],
-            b"e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64",
-        );
+        let datalayout: &[u8] = if native_16bit_layout {
+            b"e-m:e-p:32:32-i1:32-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-n8:16:32:64"
+        } else {
+            b"e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64"
+        };
+        w.record_bytes(3, &[], datalayout);
         let first_const = (self.globals.len() + self.funcs.len()) as u64;
         for g in &self.globals {
             // [type, address space << 2 | explicit type | constant, init id
@@ -3149,6 +3305,7 @@ impl Module {
             match c {
                 Const::Undef => w.record(3, &[]),
                 Const::Int(v) => w.record(4, &[signed(*v)]),
+                Const::Half(bits) => w.record(6, &[u64::from(*bits)]),
                 Const::Float(bits) => w.record(6, &[u64::from(*bits)]),
                 Const::Aggregate(ids) => {
                     r.clear();

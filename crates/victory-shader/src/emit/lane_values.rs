@@ -367,7 +367,10 @@ fn is_partial_or_special_write(inst: &Inst) -> bool {
     let Fields::Valu(v) = &inst.fields else {
         return false;
     };
-    if v.sdwa.is_some() || matches!(name, "v_fma_mixlo_f16" | "v_fma_mixhi_f16") {
+    if v.sdwa.is_some()
+        || matches!(name, "v_fma_mixlo_f16" | "v_fma_mixhi_f16")
+        || (v.opsel & 8 != 0 && !name.starts_with("v_pk_") && !name.starts_with("v_dot"))
+    {
         return true;
     }
     let partial_16 = name.ends_with("_f16")

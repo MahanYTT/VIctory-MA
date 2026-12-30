@@ -2600,6 +2600,25 @@ pub(crate) fn sync_wait(list: &HostList) {
     recorded(list, stats::SITE_SYNC);
 }
 
+/// Compute-to-compute UAV global barrier. Used ahead of `214cae4f6e1ef745`
+/// (`CS_ExposureHistogramSums`), which the title dispatches right after
+/// clearing the histograms without an intervening barrier.
+const COMPUTE_UAV: Global = Global {
+    sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+    access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+};
+
+/// Records a compute-to-compute UAV global barrier on `list`.
+pub(crate) fn compute_uav(list: &HostList) {
+    list.note_barriers(&[COMPUTE_UAV], &[]);
+    list.bump_indirect_epoch();
+    if coalesce_list_barriers() {
+        list.queue_barriers(&[COMPUTE_UAV], &[]);
+    } else {
+        record(&list.list7, &[COMPUTE_UAV], &[]);
+    }
+}
+
 /// The title's wait for earlier work as [`sync_wait`] records it.
 pub(crate) fn sync_on(list: &ID3D12GraphicsCommandList7) {
     record(list, &[FULL], &[]);

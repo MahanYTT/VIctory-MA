@@ -371,6 +371,7 @@ pub fn run(
         crate::tupdate::install(&hash, image.base(), image_size);
         // Install joinwake before `spin_fixes` so `QUEUE_POP` verifies against the unmodified site.
         victory_hle::joinwake::install(&hash, image.base(), image_size, None);
+        crate::hooks::install_sysdep_futex(&hash, image.base(), image_size);
         crate::spin_fixes::install(&hash, image.base(), image_size, crate::heap_events::flip_hooked());
         crate::stability::install(&hash, image.base(), image_size);
         crate::visual_fixes::install(&hash, image.base(), image_size);

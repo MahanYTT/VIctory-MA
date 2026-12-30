@@ -302,11 +302,13 @@ pub(crate) mod flags {
     pub const DOUBLES: u64 = 1 << 2;
     /// ForceEarlyDepthStencil (no `SFI0` bit).
     pub const EARLY_DEPTH: u64 = 1 << 3;
+    pub const LOW_PRECISION: u64 = 1 << 5;
     pub const STENCIL_REF: u64 = 1 << 11;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
     pub const UAVS_64: u64 = 1 << 15;
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const BARYCENTRICS: u64 = 1 << 22;
+    pub const NATIVE_LOW_PRECISION: u64 = 1 << 23;
     pub const INT64: u64 = 1 << 20;
     pub const ATOMIC_TYPED64: u64 = 1 << 27;
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
@@ -559,6 +561,74 @@ impl Shader {
         self.wave_size = Some(32);
         self.flags |= flags::WAVE_OPS;
         Ok(())
+    }
+
+    /// Synchronizes `self.lds` and `self.lds_dwords` with the module's `@lds`
+    /// global so `PSV0` shared-memory metadata matches after LDS compaction.
+    fn sync_lds_global(&mut self) {
+        match self.m.resolve_lds_state() {
+            super::bitcode::LdsState::Valid { global, dwords } => {
+                self.lds = Some(global);
+                self.lds_dwords = dwords;
+            }
+            super::bitcode::LdsState::Absent => {
+                if self.lds.take().is_some() {
+                    self.lds_dwords = 0;
+                }
+            }
+            super::bitcode::LdsState::Unsupported => {}
+        }
+    }
+
+    /// Folds an eligible 64/96/128-thread Wave32 mesh shader into a single
+    /// 32-lane warp looping 2..=4x, with uniform read hoisting and post-fold
+    /// cleanup, rolled back automatically if SSA verification fails.
+    pub(crate) fn try_fold_mesh_wave32(&mut self, passes: u32) -> bool {
+        if passes & super::bitcode::opt::FOLD == 0
+            || !super::mesh_fold_enabled()
+            || !super::host_uses_wave32()
+        {
+            return false;
+        }
+        let Some(mesh) = self.mesh else {
+            return false;
+        };
+        if mesh.topology != 2 || self.lds_dwords != 0 || self.lds.is_some() {
+            return false;
+        }
+        if self.wave_size.is_some_and(|w| w != 32) {
+            return false;
+        }
+        let Some([threads, 1, 1]) = self.threads else {
+            return false;
+        };
+        if threads <= 32 || threads % 32 != 0 || threads > 128 {
+            return false;
+        }
+        let fold_passes = threads / 32;
+        let i32t = self.t.i32;
+        let folded = self.m.checked_rewrite(|m| {
+            let Some((preheader, header, latch)) = m.fold_mesh_wave32_ex(fold_passes, i32t) else {
+                return false;
+            };
+            if super::mesh_fold_v2_enabled() {
+                m.hoist_folded_mesh_reads_at(preheader, header, latch);
+                let post = passes
+                    & (super::bitcode::opt::FOLD
+                        | super::bitcode::opt::DEAD
+                        | super::bitcode::opt::LOADS);
+                if post != 0 {
+                    m.optimise_cleanup(post);
+                }
+            }
+            true
+        });
+        if folded {
+            self.threads = Some([32, 1, 1]);
+            true
+        } else {
+            false
+        }
     }
 
     /// The thread-group shared memory: `[lds_dwords x i32]` in address
@@ -1125,6 +1195,7 @@ impl Shader {
         self.m.set_threads(self.host_threads());
         self.m.set_wave_size(self.wave_size);
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        let mut structural_rewrote = false;
         if passes != 0 {
             self.m.place_shared = self.should_place_shared();
             self.m.optimise(passes);
@@ -1135,6 +1206,48 @@ impl Shader {
             {
                 self.m.guard_material_work();
             }
+            self.sync_lds_global();
+            if super::strip_dead_lds_enabled()
+                && self.mesh.is_none()
+                && !self.pixel
+                && self.geometry.is_none()
+                && self.threads.is_some()
+                && self.lds_dwords > 0
+            {
+                let cur_lds = self.lds_dwords;
+                let mut next_lds = cur_lds;
+                if self.m.checked_rewrite(|m| {
+                    next_lds = m.strip_dead_lds(cur_lds);
+                    next_lds != cur_lds
+                }) {
+                    self.lds_dwords = next_lds;
+                    self.sync_lds_global();
+                    structural_rewrote = true;
+                }
+            }
+            let cleanup = passes & (super::bitcode::opt::DEAD | super::bitcode::opt::FOLD);
+            if self.mesh.is_some()
+                && passes & super::bitcode::opt::FOLD != 0
+                && super::mesh_guard_merge_enabled()
+                && self.m.checked_rewrite(|m| m.merge_mesh_guards())
+            {
+                self.m.optimise_cleanup(cleanup);
+                self.sync_lds_global();
+                structural_rewrote = true;
+            }
+            let mesh_folded = self.try_fold_mesh_wave32(passes);
+            structural_rewrote |= mesh_folded;
+            if !mesh_folded
+                && self.mesh.is_some_and(|mesh| mesh.topology == 2)
+                && self.threads == Some([128, 1, 1])
+                && self.lds_dwords == 0
+                && passes & super::bitcode::opt::FOLD != 0
+                && self.m.checked_rewrite(|m| m.early_mesh_counts())
+            {
+                self.m.optimise_cleanup(cleanup);
+                structural_rewrote = true;
+            }
+            let _ = structural_rewrote;
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::ROVS, used.rovs),
@@ -1563,6 +1676,12 @@ impl Shader {
         if self.pixel && self.outputs.iter().any(|o| o.kind == 20) {
             self.flags |= flags::STENCIL_REF;
         }
+        let native_16bit = self.m.uses_16bit();
+        if native_16bit {
+            self.flags |= flags::LOW_PRECISION | flags::NATIVE_LOW_PRECISION;
+        } else {
+            self.flags &= !(flags::LOW_PRECISION | flags::NATIVE_LOW_PRECISION);
+        }
         // Entry properties: shader flags (tag 0), geometry state (1),
         // thread-group size (4), wave size (11).
         let mut props = Vec::new();
@@ -1645,7 +1764,7 @@ impl Shader {
         }
         self.m.single_latches();
         self.m.shape_loops();
-        let bitcode = self.m.write();
+        let bitcode = self.m.write_with(native_16bit);
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());
         dxil.extend((((24 + bitcode.len()) / 4) as u32).to_le_bytes());
@@ -1694,6 +1813,9 @@ impl Shader {
         }
         if self.flags & flags::RAYTRACING_TIER_1_1 != 0 {
             features |= 0x10_0000;
+        }
+        if self.flags & flags::LOW_PRECISION != 0 && self.flags & flags::NATIVE_LOW_PRECISION != 0 {
+            features |= 0x4_0000;
         }
         let sfi0 = features.to_le_bytes();
         let isg1 = program_signature(&self.inputs, true);
@@ -2002,6 +2124,46 @@ mod tests {
         // Depth / depth-GE / depth-LE / coverage / stencil-ref exports reject EARLY_DEPTH.
         for kind in [14u8, 17, 18, 19, 20] {
             assert!(!check(true, false, |_, _| {}, Some(kind)), "kind {kind} must reject EARLY_DEPTH");
+        }
+    }
+
+    #[test]
+    fn native_16bit_fptrunc_sets_sfi0_and_passes_validator() {
+        use crate::dxbc::{Container, FourCC};
+        use crate::emit::bitcode::Cast;
+        use crate::emit::with_native_f16_pack;
+
+        assert!(with_native_f16_pack(true, crate::emit::native_f16_pack_enabled));
+        assert!(!with_native_f16_pack(false, crate::emit::native_f16_pack_enabled));
+
+        let mut s = Shader::new(false);
+        s.threads = Some([32, 1, 1]);
+        let b = s.entry;
+        let uav = s.root_uav_handle(0);
+        let tid = s.op(b, "flattenedThreadIdInGroup.i32", Attr::ReadNone, s.t.i32, 96, &[]);
+        let f = s.m.cast(b, Cast::UiToFp, tid, s.t.f32);
+        let f16t = s.m.half();
+        let i16t = s.m.int(16);
+        let h = s.m.cast(b, Cast::FpTrunc, f, f16t);
+        let b16 = s.m.cast(b, Cast::Bitcast, h, i16t);
+        let b32 = s.m.cast(b, Cast::ZExt, b16, s.t.i32);
+        let undef = s.m.undef(s.t.i32);
+        let mask = s.m.i8(1);
+        let align = s.m.i32(4);
+        let voidt = s.t.void;
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[uav, tid, undef, b32, undef, undef, undef, mask, align]);
+        s.m.terminate(b, Term::Ret);
+        assert!(s.m.uses_16bit());
+        let mut dxil = s.finish();
+        let c = Container::parse(&dxil).expect("valid DXBC container");
+        let sfi0 = c.part(FourCC(*b"SFI0")).expect("SFI0 part");
+        let bits = u64::from_le_bytes(sfi0.data[..8].try_into().unwrap());
+        assert_ne!(bits & 0x4_0000, 0, "native 16-bit SFI0 bit must be set");
+        if let Ok(mut v) = crate::emit::validator::Validator::load(
+            crate::emit::validator::Validator::default_path().as_deref(),
+        ) {
+            let res = v.validate(&mut dxil);
+            assert!(res.is_ok(), "dxil.dll validation failed: {:?}", res.err());
         }
     }
 }

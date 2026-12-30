@@ -322,7 +322,10 @@ impl Module {
                 let ty = self.insts[p as usize].ty;
                 let (scalar, boolean) = match self.types[ty.0 as usize] {
                     super::TypeDef::Int(1) => (true, true),
-                    super::TypeDef::Int(_) | super::TypeDef::Float | super::TypeDef::Double => {
+                    super::TypeDef::Int(_)
+                    | super::TypeDef::Half
+                    | super::TypeDef::Float
+                    | super::TypeDef::Double => {
                         (true, false)
                     }
                     _ => (false, false),

@@ -198,6 +198,136 @@ std::arch::global_asm!(
     "pop rdi",
     "ret",
     ".seh_endproc",
+    ".p2align 4",
+    ".globl victory_read_in_place_fast",
+    ".def victory_read_in_place_fast; .scl 2; .type 32; .endef",
+    ".seh_proc victory_read_in_place_fast",
+    "victory_read_in_place_fast:",
+    ".seh_endprologue",
+    "mov rax, r8",
+    ".globl victory_read_in_place_fast_at",
+    "victory_read_in_place_fast_at:",
+    "cmp rax, 256",
+    "jb 30f",
+    "mov r10, rcx",
+    "neg r10",
+    "and r10, 31",
+    "jz 40f",
+    "sub rax, r10",
+    "test r10b, 1",
+    "jz 22f",
+    "movzx r9d, byte ptr [rdx]",
+    "mov byte ptr [rcx], r9b",
+    "add rdx, 1",
+    "add rcx, 1",
+    "22:",
+    "test r10b, 2",
+    "jz 23f",
+    "movzx r9d, word ptr [rdx]",
+    "mov word ptr [rcx], r9w",
+    "add rdx, 2",
+    "add rcx, 2",
+    "23:",
+    "test r10b, 4",
+    "jz 24f",
+    "mov r9d, dword ptr [rdx]",
+    "mov dword ptr [rcx], r9d",
+    "add rdx, 4",
+    "add rcx, 4",
+    "24:",
+    "test r10b, 8",
+    "jz 25f",
+    "mov r9, qword ptr [rdx]",
+    "mov qword ptr [rcx], r9",
+    "add rdx, 8",
+    "add rcx, 8",
+    "25:",
+    "test r10b, 16",
+    "jz 40f",
+    "vmovdqu xmm0, xmmword ptr [rdx]",
+    "vmovdqu xmmword ptr [rcx], xmm0",
+    "add rdx, 16",
+    "add rcx, 16",
+    "jmp 40f",
+    "30:",
+    "cmp rax, 128",
+    "jb 50f",
+    ".p2align 4",
+    "40:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqu ymm2, ymmword ptr [rdx + 64]",
+    "vmovdqu ymm3, ymmword ptr [rdx + 96]",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "vmovdqu ymmword ptr [rcx + 32], ymm1",
+    "vmovdqu ymmword ptr [rcx + 64], ymm2",
+    "vmovdqu ymmword ptr [rcx + 96], ymm3",
+    "add rdx, 128",
+    "add rcx, 128",
+    "sub rax, 128",
+    "cmp rax, 128",
+    "jae 40b",
+    "50:",
+    "test al, 64",
+    "jz 52f",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "vmovdqu ymmword ptr [rcx + 32], ymm1",
+    "add rdx, 64",
+    "add rcx, 64",
+    "52:",
+    "test al, 32",
+    "jz 53f",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "add rdx, 32",
+    "add rcx, 32",
+    "53:",
+    "test al, 16",
+    "jz 54f",
+    "vmovdqu xmm0, xmmword ptr [rdx]",
+    "vmovdqu xmmword ptr [rcx], xmm0",
+    "add rdx, 16",
+    "add rcx, 16",
+    "54:",
+    "test al, 8",
+    "jz 55f",
+    "mov r9, qword ptr [rdx]",
+    "mov qword ptr [rcx], r9",
+    "add rdx, 8",
+    "add rcx, 8",
+    "55:",
+    "test al, 4",
+    "jz 56f",
+    "mov r9d, dword ptr [rdx]",
+    "mov dword ptr [rcx], r9d",
+    "add rdx, 4",
+    "add rcx, 4",
+    "56:",
+    "test al, 2",
+    "jz 57f",
+    "movzx r9d, word ptr [rdx]",
+    "mov word ptr [rcx], r9w",
+    "add rdx, 2",
+    "add rcx, 2",
+    "57:",
+    "test al, 1",
+    "jz 58f",
+    "movzx r9d, byte ptr [rdx]",
+    "mov byte ptr [rcx], r9b",
+    "58:",
+    ".globl victory_read_in_place_fast_end",
+    "victory_read_in_place_fast_end:",
+    "vzeroupper",
+    "xor eax, eax",
+    "ret",
+    ".globl victory_read_in_place_fast_fault",
+    "victory_read_in_place_fast_fault:",
+    "vzeroupper",
+    "mov eax, 1",
+    "ret",
+    ".seh_endproc",
 );
 
 #[cfg(target_arch = "x86_64")]
@@ -206,6 +336,7 @@ unsafe extern "C" {
     /// faulted (part of `dst` may be written).
     fn victory_read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32;
     fn victory_read_in_place_avx2(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    fn victory_read_in_place_fast(dst: *mut u8, src: *const u8, len: usize) -> u32;
     /// The copy instruction range `[at, end)`, and where a fault in it goes on.
     static victory_read_in_place_at: u8;
     static victory_read_in_place_end: u8;
@@ -213,6 +344,25 @@ unsafe extern "C" {
     static victory_read_in_place_avx2_at: u8;
     static victory_read_in_place_avx2_end: u8;
     static victory_read_in_place_avx2_fault: u8;
+    static victory_read_in_place_fast_at: u8;
+    static victory_read_in_place_fast_end: u8;
+    static victory_read_in_place_fast_fault: u8;
+}
+
+#[cfg(target_arch = "x86_64")]
+fn guest_read_fast_enabled() -> bool {
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match STATE.load(std::sync::atomic::Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            let on = !std::env::var("VICTORY_GUEST_READ_FAST")
+                .ok()
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"));
+            STATE.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+            on
+        }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -228,6 +378,10 @@ unsafe fn read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32 {
             has
         }
     };
+    if avx2 && guest_read_fast_enabled() {
+        // SAFETY: caller guarantees `dst` is writable for `len` bytes and VEH handler is installed.
+        return unsafe { victory_read_in_place_fast(dst, src, len) };
+    }
     // SAFETY: caller guarantees `dst` is writable for `len` bytes and VEH handler is installed.
     if avx2 && len >= 64 {
         unsafe { victory_read_in_place_avx2(dst, src, len) }
@@ -238,7 +392,9 @@ unsafe fn read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32 {
 
 #[cfg(target_arch = "x86_64")]
 fn install() {
-    use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, EXCEPTION_IN_PAGE_ERROR, NTSTATUS};
+    use windows_sys::Win32::Foundation::{
+        EXCEPTION_ACCESS_VIOLATION, EXCEPTION_GUARD_PAGE, EXCEPTION_IN_PAGE_ERROR, NTSTATUS,
+    };
     use windows_sys::Win32::System::Diagnostics::Debug::{
         AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
     };
@@ -248,11 +404,20 @@ fn install() {
         unsafe {
             let r = &*(*info).ExceptionRecord;
             let code = r.ExceptionCode;
-            if code != EXCEPTION_ACCESS_VIOLATION as NTSTATUS && code != EXCEPTION_IN_PAGE_ERROR as NTSTATUS {
+            if code != EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+                && code != EXCEPTION_IN_PAGE_ERROR as NTSTATUS
+                && code != EXCEPTION_GUARD_PAGE as NTSTATUS
+            {
                 return EXCEPTION_CONTINUE_SEARCH;
             }
             let context = &mut *(*info).ContextRecord;
             let rip = context.Rip as usize;
+            let fast_at = std::ptr::addr_of!(victory_read_in_place_fast_at) as usize;
+            let fast_end = std::ptr::addr_of!(victory_read_in_place_fast_end) as usize;
+            if rip >= fast_at && rip < fast_end {
+                context.Rip = std::ptr::addr_of!(victory_read_in_place_fast_fault) as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
             let at = std::ptr::addr_of!(victory_read_in_place_at) as usize;
             let end = std::ptr::addr_of!(victory_read_in_place_end) as usize;
             let avx2_at = std::ptr::addr_of!(victory_read_in_place_avx2_at) as usize;
@@ -628,6 +793,22 @@ mod tests {
         drop(changing);
         assert!(!read(src, dst.as_mut_ptr(), dst.len()));
         assert_eq!(dst, [0; 128]);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn fast_avx2_copy_matches_across_lengths_and_alignments() {
+        let src: Vec<u8> = (0..600).map(|i| ((i * 73 + 19) & 0xff) as u8).collect();
+        let mut dst = vec![0xaa_u8; 640];
+        for dst_off in [0usize, 1, 3, 7, 15, 16, 31] {
+            for len in [0usize, 1, 2, 3, 4, 7, 8, 15, 16, 31, 32, 47, 63, 64, 95, 127, 128, 191, 255, 256, 257, 300, 513] {
+                dst.fill(0xaa);
+                assert!(copy_known(src[1..].as_ptr(), dst[dst_off..].as_mut_ptr(), len));
+                assert_eq!(&dst[..dst_off], &vec![0xaa; dst_off][..], "prefix dst_off={dst_off} len={len}");
+                assert_eq!(&dst[dst_off..dst_off + len], &src[1..1 + len], "body dst_off={dst_off} len={len}");
+                assert_eq!(dst[dst_off + len], 0xaa, "sentinel dst_off={dst_off} len={len}");
+            }
+        }
     }
 
     #[cfg(target_arch = "x86_64")]

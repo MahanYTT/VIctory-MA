@@ -338,11 +338,29 @@ impl<H> ReuseSlabs<H> {
         Self { pools: Mutex::new([Vec::new(), Vec::new()]), counts, over_budget }
     }
 
+    #[cfg(test)]
     fn sweep(&self, idle: impl Fn(u64) -> bool) {
+        self.sweep_keeping(0, idle);
+    }
+
+    fn sweep_keeping(&self, keep_empty: usize, idle: impl Fn(u64) -> bool) {
         let mut gone = Vec::new();
         let Ok(mut pools) = self.pools.try_lock() else { return };
         for pool in pools.iter_mut() {
-            gone.extend(pool.extract_if(.., |h| h.empty_since.is_some_and(&idle)));
+            let mut kept = 0usize;
+            gone.extend(pool.extract_if(.., |h| {
+                let Some(stamp) = h.empty_since else {
+                    return false;
+                };
+                if !idle(stamp) {
+                    return false;
+                }
+                if kept < keep_empty {
+                    kept += 1;
+                    return false;
+                }
+                true
+            }));
         }
         drop(pools);
         drop(gone);
@@ -559,17 +577,19 @@ pub(crate) fn sweep() {
         return;
     }
     let Some(f) = crate::cardmem::figures().filter(|f| f.budget != 0) else { return };
-    let (ms, frames) = if f.used > f.target() {
-        (2_000, 60)
+    let (ms, frames, keep_empty) = if f.used > f.target() {
+        (2_000, 60, 0)
     } else if crate::cardmem::tight_budget() {
-        (10_000, 300)
+        (10_000, 300, 0)
     } else {
-        return;
+        // Below target on roomy cards: release cold empty slabs after 15 s
+        // while keeping one warm empty slab per pool to avoid alloc spikes.
+        (15_000, 450, 1)
     };
     let idle = |stamp| crate::host::long_ago(stamp, ms, frames);
     if reuse_enabled() {
-        REUSE_SLABS.sweep(|stamp| f.over_budget() || idle(stamp));
-    } else {
+        REUSE_SLABS.sweep_keeping(keep_empty, |stamp| f.over_budget() || idle(stamp));
+    } else if keep_empty == 0 {
         trim_idle(&SLABS, idle);
     }
 }
@@ -1289,5 +1309,40 @@ mod tests {
             placed > 0 && committed > 0,
             "placed {placed} committed {committed}"
         );
+    }
+
+    #[test]
+    fn calm_sweep_releases_excess_empty_slabs_while_keeping_one_warm_spare() {
+        static COUNTS_TEST: Counts = Counts {
+            live: AtomicU64::new(0),
+            kept: AtomicU64::new(0),
+            reserved: AtomicU64::new(0),
+        };
+        let slabs: ReuseSlabs<u32> = ReuseSlabs::new(&COUNTS_TEST, || false);
+        {
+            let mut pools = slabs.pools.lock().unwrap();
+            for id in 1..=3u64 {
+                COUNTS_TEST.kept.fetch_add(HEAP, Relaxed);
+                COUNTS_TEST.reserved.fetch_add(HEAP, Relaxed);
+                pools[PoolKind::Owned as usize].push(ReuseHeap {
+                    id,
+                    heap: id as u32,
+                    size: HEAP,
+                    zeroed_hwm: 0,
+                    free: BTreeMap::new(),
+                    max_free: 0,
+                    live_bytes: 0,
+                    free_bytes: HEAP,
+                    empty_since: Some(1),
+                    _book: Book { counts: &COUNTS_TEST, capacity: HEAP, published: true },
+                });
+            }
+        }
+        slabs.sweep_keeping(1, |_| true);
+        assert_eq!(slabs.pools.lock().unwrap()[PoolKind::Owned as usize].len(), 1);
+        assert_eq!(COUNTS_TEST.kept.load(Relaxed), HEAP);
+        slabs.sweep_keeping(0, |_| true);
+        assert_eq!(slabs.pools.lock().unwrap()[PoolKind::Owned as usize].len(), 0);
+        assert_eq!(COUNTS_TEST.kept.load(Relaxed), 0);
     }
 }

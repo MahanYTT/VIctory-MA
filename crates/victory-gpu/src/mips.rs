@@ -3151,7 +3151,7 @@ impl Store {
             self.reuse.worth(),
             self.kept_bytes,
             crate::cardmem::kept_growth_room(self.kept_bytes),
-            adaptive_kept_enabled(),
+            adaptive_kept_enabled() && kept_large_ram_ok(),
         );
         self.trim_to_limit(frame, &mut evicted);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
@@ -3321,6 +3321,71 @@ fn adaptive_kept_enabled() -> bool {
     })
 }
 
+static KEPT_RAM_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Gates the adaptive >512 MiB kept mip cache ceiling on host RAM and commit
+/// headroom (`VICTORY_KEPT_RAM_GATE`, default on).
+fn kept_ram_gate_enabled() -> bool {
+    static GATE: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool_default_on(
+        &GATE,
+        "VICTORY_KEPT_RAM_GATE",
+        "gate adaptive kept mip cache on host RAM and commit",
+    )
+}
+
+fn kept_large_ram_ok() -> bool {
+    !kept_ram_gate_enabled() || KEPT_RAM_OK.load(Acquire)
+}
+
+fn kept_ram_hysteresis(was_healthy: bool, physical: u64, available: u64, commit: u64) -> bool {
+    let (ram_floor, commit_floor) = if was_healthy {
+        (6 << 30, 256 << 20)
+    } else {
+        (8 << 30, 512 << 20)
+    };
+    physical > (30 << 30) && available >= ram_floor && commit >= commit_floor
+}
+
+/// Samples host memory outside the `MIPS` lock at most once every 250 ms.
+fn sample_kept_ram() {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let next = NEXT.load(Relaxed);
+    if now < next
+        || kept_cap().is_some()
+        || !kept_ram_gate_enabled()
+        || NEXT.compare_exchange(next, u64::MAX, Acquire, Relaxed).is_err()
+    {
+        return;
+    }
+    // SAFETY: zeroed status struct with `dwLength` initialized for `GlobalMemoryStatusEx`.
+    let mut memory: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    memory.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    let before = KEPT_RAM_OK.load(Relaxed);
+    // SAFETY: `memory` is properly initialized and valid for writes.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut memory) } != 0
+        && kept_ram_hysteresis(
+            before,
+            memory.ullTotalPhys,
+            memory.ullAvailPhys,
+            memory.ullAvailPageFile,
+        );
+    KEPT_RAM_OK.store(ok, Release);
+    NEXT.store(now.saturating_add(250), Release);
+    if before != ok {
+        tracing::info!(
+            adaptive_kept_ram_ok = ok,
+            physical_mib = memory.ullTotalPhys >> 20,
+            available_mib = memory.ullAvailPhys >> 20,
+            commit_mib = memory.ullAvailPageFile >> 20,
+            "kept mip levels: host memory tier changed"
+        );
+    }
+}
+
 /// Computes the kept-texture ceiling using the measured reuse-distance cutoff
 /// (`worth`) and hysteresis-damped VRAM growth room (`growth_room`), while
 /// always preserving explicit `VICTORY_KEPT_MIPS_MB` overrides (`cap`).
@@ -3382,6 +3447,21 @@ fn reuse_histogram_learns_working_set_and_adaptive_limit_respects_override() {
     );
 }
 
+#[test]
+fn kept_ram_hysteresis_gates_large_kept_limit_on_host_memory() {
+    // Hosts with <= 30 GiB total physical RAM stay on the 512 MiB baseline.
+    assert!(!kept_ram_hysteresis(false, 16 << 30, 12 << 30, 4 << 30));
+    assert!(!kept_ram_hysteresis(true, 30 << 30, 12 << 30, 4 << 30));
+    // Entry requires >= 8 GiB free RAM and >= 512 MiB free commit on >30 GiB hosts.
+    assert!(!kept_ram_hysteresis(false, 32 << 30, 7 << 30, 4 << 30));
+    assert!(!kept_ram_hysteresis(false, 32 << 30, 8 << 30, 256 << 20));
+    assert!(kept_ram_hysteresis(false, 32 << 30, 8 << 30, 512 << 20));
+    // Once healthy, stays healthy down to 6 GiB free RAM and 256 MiB free commit.
+    assert!(kept_ram_hysteresis(true, 32 << 30, 6 << 30, 256 << 20));
+    assert!(!kept_ram_hysteresis(true, 32 << 30, (6 << 30) - 1, 256 << 20));
+    assert!(!kept_ram_hysteresis(true, 32 << 30, 6 << 30, (256 << 20) - 1));
+}
+
 /// `VICTORY_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
 fn kept_cap() -> Option<u64> {
     static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -3408,6 +3488,7 @@ pub(crate) fn kept_bytes() -> u64 {
 /// heaps), and the D3D12 spec forbids `SetResidencyPriority` on placed resources
 /// (triggers `DXGI_ERROR_INVALID_CALL` 0x887A0001 when VRAM crosses threshold).
 pub(crate) fn submission() {
+    sample_kept_ram();
     // Also service a pending prefix before maintenance if a background
     // worker could not be started, even on a submission without uploads.
     if SENT.load(Acquire) != APPLIED.load(Relaxed) {

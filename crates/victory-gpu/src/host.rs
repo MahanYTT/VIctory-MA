@@ -3135,6 +3135,13 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
             .is_ok()
             .then_some(o1.WaveLaneCountMax);
+        let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+        let native16 = device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, (&raw mut o4).cast(), size_of_val(&o4) as u32)
+            .is_ok()
+            && o4.Native16BitShaderOpsSupported.as_bool();
+        crate::vendor::set_native_16bit(native16);
+        tracing::info!(native16, "host device: native 16-bit shader ops");
         // Selection already excludes software adapters. Keep display labels
         // separate from the raw optional policy input, including a raw zero.
         let (umd, driver_source) = if on_wine() {

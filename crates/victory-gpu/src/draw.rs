@@ -8999,6 +8999,9 @@ impl State {
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
+        if p.exposure_wait {
+            crate::barriers::compute_uav(list);
+        }
         list.note_gpu_commands(|| {
             if crate::host::twin_versioning() {
                 p.dispatch_pure_reads_twin

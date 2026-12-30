@@ -143,6 +143,20 @@ const SWEEP_FRAMES: u64 = 4;
 /// the thread begins another set within the frame (a title that presents
 /// nothing for a long time has no frames to end one).
 const FRAMED_MOST: usize = 1 << 15;
+/// Direct-mapped per-thread cache of recently created per-frame placed views
+/// inside the thread's current [`FrameSet`].
+const KEPT_VIEWS: usize = 256;
+
+fn placed_srv_cache_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("VICTORY_PLACED_SRV_CACHE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"));
+        tracing::info!(on, "staged views: per-thread placed SRV cache (VICTORY_PLACED_SRV_CACHE)");
+        on
+    })
+}
 /// Changes of host copies kept for those that ask what was told since a
 /// count ([`met_since`], [`changes_in`]).
 const LOG: usize = super::STREAM_HISTORY;
@@ -2561,18 +2575,44 @@ pub(crate) fn carry(view: &View, i: u32, generation: u32) -> [u32; 5] {
         if !within(&m.heap, range.0, range.1) {
             return [0; 5];
         }
+        let r = Record { i, generation, carried: [0; 5] };
+        let reuse = placed_srv_cache_enabled();
+        if reuse && let Some(kept) = m.kept(heap, view) {
+            return carried_words(&r, &kept);
+        }
         let Ok((framed, position)) = m.frame(heap, view.clone(), range) else {
             return [0; 5];
         };
         count(N::Carried);
         #[cfg(feature = "diagnostics")]
         count(N::CarriedClass + memory_class(&m.heap, range));
-        let r = Record { i, generation, carried: [0; 5] };
+        if reuse {
+            m.keep(view, &framed, framed.slot, position);
+        }
         carried_words(
             &r,
             &Carried { index: framed.index, slot: framed.slot, serial: m.set.serial, position },
         )
     })
+}
+
+#[derive(Clone, Default)]
+struct KeptView {
+    key: u64,
+    serial: u64,
+    slot: u32,
+    position: u32,
+    framed: Option<Arc<Framed>>,
+}
+
+fn kept_view_key(view: &View) -> u64 {
+    let View::Placed(unordered, resource, desc) = view else { return 0 };
+    let mut h = KeyHasher::default();
+    h.write_u64(u64::from(*unordered));
+    for pair in resource.chunks_exact(2).chain(desc.chunks_exact(2)) {
+        h.write_u64(u64::from(pair[0]) | (u64::from(pair[1]) << 32));
+    }
+    h.finish()
 }
 
 /// A thread's own: the staging slots it took and has not used, its set of
@@ -2591,6 +2631,8 @@ struct Mine {
     /// `heap_told` reservations told.
     heap: Vec<(u64, u64)>,
     heap_told: u64,
+    /// Direct-mapped cache of per-frame placed views created in `set`.
+    kept: Option<Box<[KeptView]>>,
 }
 
 static MINES: Mutex<Vec<Arc<Mutex<Mine>>>> = Mutex::new(Vec::new());
@@ -2619,6 +2661,7 @@ impl Mine {
             made: 0,
             heap: Vec::new(),
             heap_told: u64::MAX,
+            kept: None,
         }
     }
 
@@ -2651,8 +2694,43 @@ impl Mine {
         }
         self.made = 0;
         self.fallback.clear();
+        if let Some(kept) = self.kept.as_mut() {
+            kept.fill(KeptView::default());
+        }
         self.set = FrameSet::new();
         count(N::Sets);
+    }
+
+    #[inline(never)]
+    fn kept(&self, heap: &Heap, view: &View) -> Option<Carried> {
+        let key = kept_view_key(view);
+        let serial = self.set.serial;
+        let at = self.kept.as_deref()?.get(((key >> 40) as usize) % KEPT_VIEWS)?;
+        if at.key != key || at.serial != serial {
+            return None;
+        }
+        let framed = at.framed.as_deref()?;
+        if framed.slot != at.slot || framed.view != *view {
+            return None;
+        }
+        if heap.owner.get(at.slot as usize)?.load(Acquire) != serial {
+            return None;
+        }
+        Some(Carried { index: framed.index, slot: at.slot, serial, position: at.position })
+    }
+
+    #[inline(never)]
+    fn keep(&mut self, view: &View, framed: &Arc<Framed>, slot: u32, position: u32) {
+        let key = kept_view_key(view);
+        let serial = self.set.serial;
+        let kept = self.kept.get_or_insert_with(|| vec![KeptView::default(); KEPT_VIEWS].into_boxed_slice());
+        kept[((key >> 40) as usize) % KEPT_VIEWS] = KeptView {
+            key,
+            serial,
+            slot,
+            position,
+            framed: Some(framed.clone()),
+        };
     }
 
     /// Makes `view`, a placed buffer view of per-frame memory `range`, in a
@@ -4447,5 +4525,22 @@ mod tests {
         let order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
         assert!(!order.live.contains(&sa));
         assert!(!order.live.contains(&sb));
+    }
+
+    #[test]
+    fn kept_view_key_distinguishes_placed_views_and_ignores_non_placed() {
+        let mut r1 = [0u32; 14];
+        r1[0] = BUFFER;
+        r1[2] = 0x1000;
+        let mut r2 = r1;
+        r2[2] = 0x2000;
+        let d = [7u32; 16];
+        let v1 = View::Placed(false, r1, d);
+        let v2 = View::Placed(false, r2, d);
+        let v3 = View::Placed(true, r1, d);
+        assert_ne!(kept_view_key(&v1), kept_view_key(&v2));
+        assert_ne!(kept_view_key(&v1), kept_view_key(&v3));
+        assert_eq!(kept_view_key(&v1), kept_view_key(&View::Placed(false, r1, d)));
+        assert_eq!(kept_view_key(&View::Constant(0x1000, 256)), 0);
     }
 }

@@ -170,7 +170,7 @@ impl Pressure {
 pub(super) fn weight(m: &Module, ty: Ty) -> usize {
     match &m.types[ty.0 as usize] {
         TypeDef::Void | TypeDef::Int(1) | TypeDef::Func(..) => 0,
-        TypeDef::Int(2..=16) => 1,
+        TypeDef::Int(2..=16) | TypeDef::Half => 1,
         TypeDef::Double | TypeDef::Int(33..) | TypeDef::Ptr(..) => 4,
         TypeDef::Float | TypeDef::Int(..) => HALF_REG,
         TypeDef::Struct(Some(name), _) if name == "dx.types.Handle" => HALF_REG,

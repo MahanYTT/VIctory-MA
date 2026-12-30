@@ -4007,6 +4007,219 @@ pub unsafe fn job_worker_dekker_fix(hash: &str, base: usize, size: usize) {
     }
 }
 
+/// Replaces the title's kernel `SetEvent` / `WaitForSingleObject` calls on
+/// `SysDependency` job-pool workers with user-space `WaitOnAddress` /
+/// `WakeByAddressSingle` futex waits, exact-count waking, a brief spin, and
+/// a linked-pool recheck before parking (retail `1.0.2.1`).
+///
+/// Must be installed AFTER `victory_hle::joinwake::install`, which verifies the
+/// unmodified `Job_PoolWakeWorkers` bytes and invokes it by address at runtime.
+///
+/// Controlled by `VICTORY_JOB_FUTEX` (default ON; `0`/`off` disables) and
+/// `VICTORY_SYSDEP_LINKED_RECHECK` (default ON; `0`/`off` disables).
+///
+/// # Safety
+/// `base..base + size` must be the mapped title image for `hash` before any title thread runs.
+pub unsafe fn install_sysdep_futex(hash: &str, base: usize, size: usize) {
+    const WAKE_RVA: usize = 0x4DA_4240;
+    const WAIT_RVA: usize = 0x221_C3B9;
+    const WAKE_ENTRY: &[u8] = &[
+        0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0x71, 0x14, 0x48, 0x85, 0xF6,
+    ];
+    const WAIT_OLD: &[u8] = &[0x48, 0x8B, 0x4E, 0x18, 0xE8, 0x0E, 0xC1, 0xF5, 0xFD];
+
+    if !crate::patch_util::is_retail_1021(hash) {
+        return;
+    }
+    if !job_futex_enabled() {
+        tracing::info!("job workers: user-space futex disabled (VICTORY_JOB_FUTEX=0)");
+        return;
+    }
+    if !victory_gpu::fence::address_wait_available() {
+        tracing::warn!("job workers: WaitOnAddress unavailable, leaving SysDependency on OS events");
+        return;
+    }
+    if WAKE_RVA + WAKE_ENTRY.len() > size || WAIT_RVA + WAIT_OLD.len() > size {
+        return;
+    }
+    SYSDEP_BASE.store(base, Ordering::Release);
+    let mut stub = Vec::with_capacity(17);
+    // mov rcx, rsi; jmp qword ptr [rip+0] -> sysdep_worker_wait(slot)
+    stub.extend_from_slice(&[0x48, 0x89, 0xF1, 0xFF, 0x25, 0, 0, 0, 0]);
+    stub.extend_from_slice(&(sysdep_worker_wait as *const () as usize as u64).to_le_bytes());
+    // SAFETY: idle verified image for `hash`; `WAKE_ENTRY` and `WAIT_OLD` match
+    // instruction boundaries and `job_worker_dekker_fix` ends at `+0x221_C39D`.
+    unsafe {
+        if let Err(e) = victory_loader::detour(
+            base + WAKE_RVA,
+            WAKE_ENTRY,
+            &[],
+            sysdep_wake_workers as *const () as usize,
+            &ORIG_SYSDEP_WAKE,
+        ) {
+            tracing::warn!(%e, "job workers: SysDependency futex wake detour not placed");
+            return;
+        }
+        if let Err(e) = victory_loader::call_stub(base + WAIT_RVA, WAIT_OLD, &stub) {
+            tracing::warn!(%e, "job workers: SysDependency futex wait stub not placed");
+            return;
+        }
+    }
+    SYSDEP_FUTEX_READY.store(true, Ordering::Release);
+    tracing::info!(
+        linked_recheck = sysdep_linked_recheck_enabled(),
+        "job workers: SysDependency futex installed (VICTORY_JOB_FUTEX=1)"
+    );
+}
+
+static SYSDEP_BASE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_SYSDEP_WAKE: AtomicUsize = AtomicUsize::new(0);
+static SYSDEP_FUTEX_READY: AtomicBool = AtomicBool::new(false);
+
+const SYSDEP_SPIN_ITERS: u32 = 16;
+const SYSDEP_WAIT_TIMEOUT_MS: u32 = 15;
+const SYSDEP_SLOT_POOL: usize = 0x08;
+const SYSDEP_POOL_QUEUES: usize = 0x08;
+const SYSDEP_POOL_TOP_PRIORITY: usize = 0x18;
+const SYSDEP_POOL_LINKED: usize = 0x30;
+const SYSDEP_QUEUE_STRIDE: usize = 0x6008;
+const SYSDEP_QUEUE_DEQUEUE: usize = 0x04;
+const SYSDEP_QUEUE_SEQS: usize = 0x08;
+const SYSDEP_QUEUE_MASK: u32 = 0x7FF;
+
+fn job_futex_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::patch_util::env_enabled_by_default("VICTORY_JOB_FUTEX"))
+}
+
+fn sysdep_linked_recheck_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::patch_util::env_enabled_by_default("VICTORY_SYSDEP_LINKED_RECHECK"))
+}
+
+/// # Safety
+/// `slot` must point to a live `SysDependency` worker slot struct.
+unsafe fn sysdep_linked_job_waiting(slot: usize) -> bool {
+    use std::sync::atomic::{AtomicU32, fence};
+    fence(Ordering::SeqCst);
+    // SAFETY: caller guarantees `slot` is a live worker slot.
+    let pool = unsafe { ((slot + SYSDEP_SLOT_POOL) as *const usize).read_volatile() };
+    if pool == 0 {
+        return false;
+    }
+    // SAFETY: `pool` is a live `SysDependency` pool struct.
+    let linked = unsafe { &*((pool + SYSDEP_POOL_LINKED) as *const AtomicUsize) }.load(Ordering::Acquire);
+    if linked == 0 {
+        return false;
+    }
+    // SAFETY: `linked` is a live `SysDependency` pool struct.
+    let top = unsafe { ((linked + SYSDEP_POOL_TOP_PRIORITY) as *const i32).read_volatile() };
+    // SAFETY: `linked` is a live `SysDependency` pool struct.
+    let queues = unsafe { ((linked + SYSDEP_POOL_QUEUES) as *const usize).read_volatile() };
+    if top < 0 || queues == 0 {
+        return false;
+    }
+    (0..=top as usize).rev().any(|priority| {
+        let q = queues + priority * SYSDEP_QUEUE_STRIDE;
+        // SAFETY: `priority <= top` lies within `queues`'s ring array.
+        let dequeue = unsafe { &*((q + SYSDEP_QUEUE_DEQUEUE) as *const AtomicU32) }.load(Ordering::Acquire);
+        let seq_off = SYSDEP_QUEUE_SEQS + 4 * (dequeue & SYSDEP_QUEUE_MASK) as usize;
+        // SAFETY: `dequeue & 0x7FF` bounds the sequence ring entry.
+        let seq = unsafe { &*((q + seq_off) as *const AtomicU32) }.load(Ordering::Acquire);
+        seq == dequeue.wrapping_add(1)
+    })
+}
+
+fn sysdep_wake_slots<'a>(
+    n: usize,
+    ask: i32,
+    word: impl Fn(usize) -> &'a std::sync::atomic::AtomicU32,
+    mut notify: impl FnMut(usize),
+) -> usize {
+    let mut need = i64::from(ask).min(n as i64);
+    std::sync::atomic::fence(Ordering::SeqCst);
+    for i in 0..n {
+        need -= i64::from(word(i).load(Ordering::Acquire));
+    }
+    let mut woken = 0usize;
+    for i in 0..n {
+        if need <= 0 {
+            break;
+        }
+        let a = word(i);
+        if a.load(Ordering::Relaxed) == 0
+            && a.compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed).is_ok()
+        {
+            notify(i);
+            need -= 1;
+            woken += 1;
+        }
+    }
+    woken
+}
+
+extern "system" fn sysdep_wake_workers(pool: usize, count: i32) {
+    if !SYSDEP_FUTEX_READY.load(Ordering::Acquire) || pool == 0 {
+        let orig_addr = ORIG_SYSDEP_WAKE.load(Ordering::Acquire);
+        if orig_addr != 0 {
+            // SAFETY: trampoline saved by `victory_loader::detour` for `Job_PoolWakeWorkers`.
+            let orig: extern "system" fn(usize, i32) = unsafe { std::mem::transmute(orig_addr) };
+            orig(pool, count);
+        }
+        return;
+    }
+    // SAFETY: `pool` is a live `SysDependency` worker pool struct.
+    unsafe {
+        let n = ((pool + 0x14) as *const u32).read() as usize;
+        if n == 0 {
+            return;
+        }
+        let slots = (pool as *const usize).read();
+        if slots == 0 {
+            return;
+        }
+        let word = |i: usize| &*((slots + i * 0x40 + 0x10) as *const std::sync::atomic::AtomicU32);
+        sysdep_wake_slots(n, count, word, |i| {
+            victory_gpu::fence::wake_by_address_single((word(i) as *const std::sync::atomic::AtomicU32).cast());
+        });
+    }
+}
+
+extern "system" fn sysdep_worker_wait(slot: usize) {
+    use std::sync::atomic::AtomicU32;
+    if !SYSDEP_FUTEX_READY.load(Ordering::Acquire) {
+        let base = SYSDEP_BASE.load(Ordering::Relaxed);
+        // SAFETY: fallback to the original title `WaitForSingleObject` wrapper.
+        unsafe {
+            let ev = ((slot + 0x18) as *const usize).read();
+            let wait_fn: extern "system" fn(usize) = std::mem::transmute(base + 0x17_84D0);
+            wait_fn(ev);
+        }
+        return;
+    }
+    // SAFETY: `slot` is a live `SysDependency` worker slot struct.
+    unsafe {
+        let awake = &*((slot + 0x10) as *const AtomicU32);
+        for _ in 0..SYSDEP_SPIN_ITERS {
+            if awake.load(Ordering::Acquire) != 0 {
+                return;
+            }
+            std::hint::spin_loop();
+        }
+        if sysdep_linked_recheck_enabled() && sysdep_linked_job_waiting(slot) {
+            awake.store(1, Ordering::SeqCst);
+            return;
+        }
+        let zero: u32 = 0;
+        let _ = victory_hle::wait_on_address(
+            (awake as *const AtomicU32).cast(),
+            (&raw const zero).cast(),
+            4,
+            SYSDEP_WAIT_TIMEOUT_MS,
+        );
+    }
+}
+
 /// Native `presets.zmt` console preset selector (retail `1.0.2.1`): patches
 /// `CSystemSettings_SelectConsolePreset` (`+0x5B5_6BD1`)
 /// to select the requested preset key (`ps5_pro` = `0xCAFEBABE`, `ps5` = `0xCAFED00D`,
@@ -4290,5 +4503,23 @@ mod backbuffer_budget_tests {
         assert_eq!(parse_console_preset("series_x"), Some(("series_x", 0xBEEF_BABE)));
         assert_eq!(parse_console_preset("series_s"), Some(("series_s", 0xDEAD_BEEF)));
         assert_eq!(parse_console_preset("unknown"), None);
+    }
+
+    #[test]
+    fn sysdep_wake_slots_wakes_only_the_deficit_of_sleeping_workers() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let slots = [AtomicU32::new(1), AtomicU32::new(0), AtomicU32::new(1), AtomicU32::new(0)];
+        let mut woken = Vec::new();
+        // Ask for 3 awake workers when 2 are already awake -> wakes exactly 1 sleeper (index 1).
+        let count = super::sysdep_wake_slots(slots.len(), 3, |i| &slots[i], |i| woken.push(i));
+        assert_eq!(count, 1);
+        assert_eq!(woken, vec![1]);
+        assert_eq!(slots[1].load(Ordering::Relaxed), 1);
+        assert_eq!(slots[3].load(Ordering::Relaxed), 0);
+
+        // Ask for 2 when 3 are already awake -> wakes 0.
+        woken.clear();
+        assert_eq!(super::sysdep_wake_slots(slots.len(), 2, |i| &slots[i], |i| woken.push(i)), 0);
+        assert!(woken.is_empty());
     }
 }

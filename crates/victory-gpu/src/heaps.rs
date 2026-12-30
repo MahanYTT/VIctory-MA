@@ -830,35 +830,52 @@ fn trim_card_spare(growth: Growth, empty: bool, empty_since: Option<u64>, now: u
     empty && growth.allowed(now) && empty_since.is_some_and(|since| now.saturating_sub(since) >= idle_ms)
 }
 
-/// Releases cold, fully empty DEFAULT heaps under local memory pressure.
-/// The pool lock covers the age check and removal, so a racing allocation
-/// either gets the heap and clears its age or searches for another one.
+const CALM_CARD_SPARE_IDLE_MS: u64 = 15_000;
+
+/// Releases cold, fully empty DEFAULT heaps. Under pressure every empty heap
+/// past `card_spare_idle_ms` is released; below target on roomy cards, excess
+/// empty heaps beyond one warm spare per kind are released after
+/// [`CALM_CARD_SPARE_IDLE_MS`] so idle VRAM does not stay pinned indefinitely.
 pub(crate) fn trim_idle_card_spare() {
     let Some(f) = crate::cardmem::figures() else { return };
-    let Some(idle_ms) = card_spare_idle_ms(f, crate::cardmem::tight_budget()) else { return };
+    let pressure_idle = card_spare_idle_ms(f, crate::cardmem::tight_budget());
+    let (idle_ms, keep_warm) = match pressure_idle {
+        Some(ms) => (ms, 0usize),
+        None if f.budget != 0 => (CALM_CARD_SPARE_IDLE_MS, 1usize),
+        None => return,
+    };
     let now = crate::host::now_ms();
-    let mut released: smallvec::SmallVec<[(Kind, Heap); 4]> = smallvec::SmallVec::new();
+    let mut released: smallvec::SmallVec<[(Kind, Heap); 1]> = smallvec::SmallVec::new();
     for kind in CARD_KINDS {
         let mut pool = pool(kind);
         let growth = pool.growth;
+        let mut kept_warm = 0usize;
         let mut removed_chunks = 0u64;
         let mut removed_free = 0u64;
         for slot in &mut pool.heaps {
-            if slot.as_ref().is_some_and(|h| trim_card_spare(growth, h.empty(), h.empty_since, now, idle_ms))
-                && let Some(heap) = slot.take()
-            {
-                removed_chunks += heap.most_chunks;
-                removed_free += heap.free_bytes;
-                released.push((kind, heap));
+            if slot.as_ref().is_some_and(|h| trim_card_spare(growth, h.empty(), h.empty_since, now, idle_ms)) {
+                if kept_warm < keep_warm {
+                    kept_warm += 1;
+                    continue;
+                }
+                if let Some(heap) = slot.take() {
+                    removed_chunks += heap.most_chunks;
+                    removed_free += heap.free_bytes;
+                    released.push((kind, heap));
+                }
             }
         }
         pool.total_most_chunks -= removed_chunks;
         pool.total_free_bytes -= removed_free;
     }
-    // This sweep only runs at or above target. Reclaim before returning,
-    // even if the next memory sample would allow deferral again.
-    for (kind, spare) in released {
-        release(kind, Some(spare));
+    if pressure_idle.is_some() {
+        // Under pressure: reclaim immediately before returning.
+        for (kind, spare) in released {
+            release(kind, Some(spare));
+        }
+    } else if !released.is_empty() {
+        // Calm tier: hand off to deferred heap retirement so the sweep thread never stalls.
+        retire_heaps(released);
     }
 }
 

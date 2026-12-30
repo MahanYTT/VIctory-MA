@@ -569,7 +569,7 @@ impl Module {
     /// reader, or its predecessor for a phi), every phi names each predecessor once, and every
     /// instruction stands in one block. The rewrite's own check: a module that fails it is
     /// not written.
-    fn well_formed(&self) -> Result<(), Why> {
+    pub(super) fn well_formed(&self) -> Result<(), Why> {
         let cfg = self.analyze();
         let rpo = &cfg.rpo;
         let idom = &cfg.idom;

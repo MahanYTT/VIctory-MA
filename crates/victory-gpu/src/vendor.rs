@@ -326,6 +326,11 @@ pub(crate) fn enable_nvapi_op98() {
     emit::sites::set_host_rt_mode(true, emit::sites::TrianglePositions::NvapiOp98, false);
 }
 
+/// Records whether the host D3D12 device supports SM 6.2+ native 16-bit shader ops.
+pub(crate) fn set_native_16bit(supported: bool) {
+    emit::set_host_native_16bit(supported);
+}
+
 /// Before any worker, heap probe or cache key (victory-rdna 830c64b, 48f5910).
 pub(crate) fn init(
     vendor_id: u32,

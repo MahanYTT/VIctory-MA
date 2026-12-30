@@ -1717,6 +1717,52 @@ fn plan_latches(
     guards
 }
 
+/// Exact RDNA2 f32 -> f16 bits matching `f16_emulated` / `f16_short` for constant inputs.
+pub(super) fn f32_to_f16_rdna2(val: f32, rtz: bool) -> u32 {
+    let x = val.to_bits();
+    let sign = (x >> 16) & 0x8000;
+    let a = x & 0x7FFF_FFFF;
+    if a > 0x7F80_0000 {
+        return sign | 0x7E00 | ((a >> 13) & 0x3FF);
+    }
+    if a == 0x7F80_0000 {
+        return sign | 0x7C00;
+    }
+    if a >= 0x3880_0000 {
+        let rebased = a - 0x3800_0000;
+        let normal = if rtz {
+            rebased >> 13
+        } else {
+            let lsb = (rebased >> 13) & 1;
+            (rebased + 0xFFF + lsb) >> 13
+        };
+        let clamped = if normal >= 0x7C00 {
+            if rtz { 0x7BFF } else { 0x7C00 }
+        } else {
+            normal
+        };
+        return sign | clamped;
+    }
+    let e = a >> 23;
+    if e == 0 {
+        return sign;
+    }
+    let s = 126 - e;
+    if s > 31 {
+        return sign;
+    }
+    let mant = (a & 0x7F_FFFF) | 0x80_0000;
+    let q = mant >> s;
+    if rtz {
+        return sign | q;
+    }
+    let s1 = s - 1;
+    let half = (mant >> s1) & 1;
+    let rest = u32::from((mant & ((1u32 << s1) - 1)) != 0);
+    let round = half & (rest | (q & 1));
+    sign | (q + round)
+}
+
 struct Lower<'a> {
     raw: rr_raw::Sites,
     rt_site: Option<u32>,
@@ -4059,6 +4105,21 @@ pub fn host_uses_wave32() -> bool {
         return wave32;
     }
     FORCED_WAVE32.get() || HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
+}
+
+#[cfg(test)]
+pub(crate) struct TestHostWave32Guard(Option<bool>);
+
+#[cfg(test)]
+impl Drop for TestHostWave32Guard {
+    fn drop(&mut self) {
+        TEST_HOST_WAVE32.set(self.0);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_host_wave32(wave32: bool) -> TestHostWave32Guard {
+    TestHostWave32Guard(TEST_HOST_WAVE32.replace(Some(wave32)))
 }
 
 thread_local! {
@@ -7349,59 +7410,48 @@ impl<'a> Lower<'a> {
 
     /// Exact RDNA2 f32 -> f16 bits matching `f16_emulated` / `f16_short` for constant inputs.
     fn f32_to_f16_rdna2(val: f32, rtz: bool) -> u32 {
-        let x = val.to_bits();
-        let sign = (x >> 16) & 0x8000;
-        let a = x & 0x7FFF_FFFF;
-        if a > 0x7F80_0000 {
-            return sign | 0x7E00 | ((a >> 13) & 0x3FF);
-        }
-        if a == 0x7F80_0000 {
-            return sign | 0x7C00;
-        }
-        if a >= 0x3880_0000 {
-            let rebased = a - 0x3800_0000;
-            let normal = if rtz {
-                rebased >> 13
-            } else {
-                let lsb = (rebased >> 13) & 1;
-                (rebased + 0xFFF + lsb) >> 13
-            };
-            let clamped = if normal >= 0x7C00 {
-                if rtz { 0x7BFF } else { 0x7C00 }
-            } else {
-                normal
-            };
-            return sign | clamped;
-        }
-        let e = a >> 23;
-        if e == 0 {
-            return sign;
-        }
-        let s = 126 - e;
-        if s > 31 {
-            return sign;
-        }
-        let mant = (a & 0x7F_FFFF) | 0x80_0000;
-        let q = mant >> s;
-        if rtz {
-            return sign | q;
-        }
-        let s1 = s - 1;
-        let half = (mant >> s1) & 1;
-        let rest = u32::from((mant & ((1u32 << s1) - 1)) != 0);
-        let round = half & (rest | (q & 1));
-        sign | (q + round)
+        f32_to_f16_rdna2(val, rtz)
     }
 
     /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even.
-    /// Keeps VIctory-MA's 1-op `FAST_FP` `legacyF32ToF16` fast path when `fast_fp()` is on;
-    /// otherwise uses [`Self::f16_short`] (19-24 ops, bit-exact) when `VICTORY_F16_NATIVE`
-    /// is live (default), or [`Self::f16_emulated`] (43 ops) when `VICTORY_F16_NATIVE=0`.
+    /// Prefers SM 6.6 native `fptrunc float to half` (`VICTORY_NATIVE_F16_PACK`,
+    /// 1 hardware op for RNE or exact values, 6 ops with exact 1-ULP IEEE-754
+    /// correction for RTZ) when supported by the host device; falls back to
+    /// `legacyF32ToF16` under `FAST_FP`, [`Self::f16_short`] (`VICTORY_F16_NATIVE`),
+    /// or [`Self::f16_emulated`].
     fn f16_bits(&mut self, f: V, rtz: bool, kind: &str, exact: bool) -> V {
         if let Some(val) = self.s.m.float_k(f) {
             return self.s.m.i32(Self::f32_to_f16_rdna2(val, rtz));
         }
+        if let Some(bits) = self.s.m.f32_constant_bits(f) {
+            return self.s.m.i32(Self::f32_to_f16_rdna2(f32::from_bits(bits), rtz));
+        }
         let c = self.cur;
+        use super::f16native::{F16Native, explicit_override, f16_native};
+        let mode = f16_native();
+        if super::native_f16_pack_enabled() && !(explicit_override() && mode == F16Native::Off) {
+            let before = self.s.m.inst_count();
+            let f16t = self.s.m.half();
+            let i16t = self.s.m.int(16);
+            let i32t = self.s.t.i32;
+            let h = self.s.m.cast(c, Cast::FpTrunc, f, f16t);
+            let bits16 = self.s.m.cast(c, Cast::Bitcast, h, i16t);
+            let bits32 = self.s.m.cast(c, Cast::ZExt, bits16, i32t);
+            let r = if !rtz || exact {
+                bits32
+            } else {
+                let f32t = self.s.t.f32;
+                let back = self.s.m.cast(c, Cast::FpExt, h, f32t);
+                let abs_f = self.s.op(c, "unary.f32", Attr::ReadNone, f32t, 6, &[f]);
+                let abs_back = self.s.op(c, "unary.f32", Attr::ReadNone, f32t, 6, &[back]);
+                let over = self.s.m.cmp(c, pred::OGT, abs_back, abs_f);
+                let adj = self.s.m.cast(c, Cast::ZExt, over, i32t);
+                self.s.m.bin(c, Bin::Sub, bits32, adj)
+            };
+            let ops = (self.s.m.inst_count() - before) as u64;
+            self.f16_sites.add(kind, exact, rtz, true, ops);
+            return r;
+        }
         // `legacyF32ToF16` rounds to nearest: a finite value at or past 65520
         // becomes infinity, where round-toward-zero packing (`v_cvt_pkrtz`)
         // gives 65504. HDR colours that large then bloom into white blobs, so
@@ -7411,8 +7461,6 @@ impl<'a> Lower<'a> {
                 .s
                 .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);
         }
-        use super::f16native::{F16Native, explicit_override, f16_native};
-        let mode = f16_native();
         if mode == F16Native::Off || (super::host_is_amd() && !explicit_override()) {
             return self.f16_emulated(f, rtz);
         }

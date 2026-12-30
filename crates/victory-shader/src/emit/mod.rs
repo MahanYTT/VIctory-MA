@@ -228,6 +228,181 @@ pub(crate) const CLASS_CONE_MUL: u32 = 16384;
 
 static RX_9000: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HOST_BLACKWELL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Host SM 6.6 native 16-bit shader op support (`D3D12_FEATURE_DATA_D3D12_OPTIONS4`):
+/// `0` = unknown (allowed), `1` = supported, `2` = unsupported.
+static HOST_NATIVE_16BIT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(test)]
+thread_local! {
+    static NATIVE_F16_PACK_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Records whether the selected host device supports native 16-bit shader ops
+/// (`D3D12_FEATURE_DATA_D3D12_OPTIONS4::Native16BitShaderOpsSupported`).
+pub fn set_host_native_16bit(on: bool) {
+    HOST_NATIVE_16BIT.store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether `VICTORY_NATIVE_F16_PACK` is active (default ON whenever the host
+/// device supports native 16-bit shader ops). Lowers `f32 -> f16` narrowing
+/// directly to SM 6.6 `fptrunc float to half` (1 op for RNE; 6 ops with exact
+/// 1-ULP correction for RTZ) instead of software bit manipulation.
+pub fn native_f16_pack_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = NATIVE_F16_PACK_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    if HOST_NATIVE_16BIT.load(std::sync::atomic::Ordering::Relaxed) == 2 {
+        return false;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("VICTORY_NATIVE_F16_PACK")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn with_native_f16_pack<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = NATIVE_F16_PACK_OVERRIDE.with(|c| c.replace(Some(on)));
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            NATIVE_F16_PACK_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let _reset = Reset(prev);
+    f()
+}
+
+#[cfg(test)]
+thread_local! {
+    static MESH_FOLD_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static MESH_FOLD_V2_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether Wave32 mesh workgroup folding (`VICTORY_MESH_FOLD`, default ON) is enabled.
+pub fn mesh_fold_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = MESH_FOLD_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("VICTORY_MESH_FOLD")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+    })
+}
+
+/// Whether dynamic trip-count capping and uniform read hoisting for folded Wave32
+/// mesh shaders (`VICTORY_MESH_FOLD_V2`, default ON) is enabled.
+pub fn mesh_fold_v2_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = MESH_FOLD_V2_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("VICTORY_MESH_FOLD_V2")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+    })
+}
+
+/// Whether consecutive mesh output store-guard coalescing (`VICTORY_MESH_GUARD_MERGE`,
+/// default ON) is enabled.
+pub fn mesh_guard_merge_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("VICTORY_MESH_GUARD_MERGE")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+    })
+}
+
+/// Whether unread/write-only and sparse groupshared LDS stripping/compaction
+/// (`VICTORY_STRIP_DEAD_LDS`, default ON) is enabled.
+pub fn strip_dead_lds_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("VICTORY_STRIP_DEAD_LDS")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+    })
+}
+
+/// Whether raw-buffer load vectorization and alignment propagation
+/// (`VICTORY_LOAD_VECTORIZE`, default ON) is enabled.
+pub fn load_vectorize_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("VICTORY_LOAD_VECTORIZE")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+    })
+}
+
+/// Whether cross-block uniform heap-descriptor reuse
+/// (`VICTORY_REUSE_DESCRIPTORS`, default ON) is enabled.
+pub fn reuse_descriptors_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("VICTORY_REUSE_DESCRIPTORS")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+    })
+}
+
+/// Whether cross-offset raw SRV load narrowing and coalescing
+/// (`VICTORY_REUSE_RAW_LOADS`, default ON) is enabled.
+pub fn reuse_raw_loads_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("VICTORY_REUSE_RAW_LOADS")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+    })
+}
+
+/// Whether redundant `waveReadLaneFirst` elimination on wave-uniform values
+/// (`VICTORY_UNIFORM_RFL_ELIM`, default ON) is enabled.
+pub fn uniform_read_lane_elim_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("VICTORY_UNIFORM_RFL_ELIM")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+    })
+}
+
+/// Whether Blackwell late read-path optimizations (`VICTORY_READ_PATHS`, default ON)
+/// are enabled.
+pub fn read_paths_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("VICTORY_READ_PATHS")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn with_mesh_fold<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = MESH_FOLD_OVERRIDE.with(|c| c.replace(Some(on)));
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            MESH_FOLD_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let _reset = Reset(prev);
+    f()
+}
+
+#[cfg(test)]
+pub(crate) fn with_mesh_fold_v2<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = MESH_FOLD_V2_OVERRIDE.with(|c| c.replace(Some(on)));
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            MESH_FOLD_V2_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let _reset = Reset(prev);
+    f()
+}
 
 /// Records whether the selected host adapter is an NVIDIA Blackwell (`sm_120`) GPU.
 pub fn set_host_blackwell(on: bool) {

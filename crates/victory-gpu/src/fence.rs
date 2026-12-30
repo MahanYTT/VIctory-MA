@@ -196,6 +196,7 @@ type WaitAddress = unsafe extern "system" fn(*const c_void, *const c_void, usize
 
 struct AddressWait {
     wake: Option<WakeAddress>,
+    wake_single: Option<WakeAddress>,
     wait: Option<WaitAddress>,
 }
 
@@ -213,11 +214,13 @@ fn address_wait() -> &'static AddressWait {
                 module = LoadLibraryW(name.as_ptr());
             }
             if module.is_null() {
-                return AddressWait { wake: None, wait: None };
+                return AddressWait { wake: None, wake_single: None, wait: None };
             }
             type Procedure = unsafe extern "system" fn() -> isize;
             AddressWait {
                 wake: GetProcAddress(module, c"WakeByAddressAll".as_ptr().cast())
+                    .map(|proc| std::mem::transmute::<Procedure, WakeAddress>(proc)),
+                wake_single: GetProcAddress(module, c"WakeByAddressSingle".as_ptr().cast())
                     .map(|proc| std::mem::transmute::<Procedure, WakeAddress>(proc)),
                 wait: GetProcAddress(module, c"WaitOnAddress".as_ptr().cast())
                     .map(|proc| std::mem::transmute::<Procedure, WaitAddress>(proc)),
@@ -226,9 +229,25 @@ fn address_wait() -> &'static AddressWait {
     })
 }
 
+/// True when the host exposes `WaitOnAddress` and `WakeByAddressSingle`.
+pub fn address_wait_available() -> bool {
+    let api = address_wait();
+    api.wait.is_some() && (api.wake_single.is_some() || api.wake.is_some())
+}
+
 pub(crate) fn wake_address(addr: *const c_void) {
     if let Some(wake) = address_wait().wake {
         // SAFETY: the live address is a key for waking blocked threads.
+        unsafe { wake(addr) };
+    }
+}
+
+/// Wakes a single thread waiting on `addr` via `WakeByAddressSingle` (falling
+/// back to `WakeByAddressAll` if only the broadcast symbol is present).
+pub fn wake_by_address_single(addr: *const c_void) {
+    let api = address_wait();
+    if let Some(wake) = api.wake_single.or(api.wake) {
+        // SAFETY: `addr` is used solely as a key for waking a waiter.
         unsafe { wake(addr) };
     }
 }

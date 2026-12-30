@@ -448,10 +448,9 @@ void comp_main()
                                 const float3 _v1 = asfloat(uint3(_p0.w, _p1.xy));
                                 const float3 _v2 = asfloat(uint3(_p1.zw, _p2));
                                 const float3 _raw_n = cross(_v1 - _v0, _v2 - _v0);
-                                rt_count(_rt_cnt_base + 2u, !(dot(_raw_n, _raw_n) > 0.0f));
-                                const float3 _e1 = normalize(_v1 - _v0);
-                                const float3 _e2 = normalize(_v2 - _v0);
-                                const float3 _n_obj = normalize(cross(_e1, _e2));
+                                const float _n2 = dot(_raw_n, _raw_n);
+                                rt_count(_rt_cnt_base + 2u, !(_n2 > 0.0f));
+                                const float3 _n_obj = (_n2 > 0.0f) ? (_raw_n * rsqrt(_n2)) : float3(0.0f, 0.0f, 1.0f);
                                 const float3 _n_ws = mul(_rq_o2w, _n_obj);
                                 const float _s = _rq_front ? 1.0f : -1.0f;
                                 // Preserves exact swizzle: _12180 = y, _12181 = x, _12182 = z.
