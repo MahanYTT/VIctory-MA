@@ -396,7 +396,12 @@ pub fn run(
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
     crate::mods::notify_game_ready(image.base(), image.info().size_of_image as usize, &hash);
-    let _vise_guard = crate::vise::start_for_title(title_dir);
+    let _vise_guard = crate::vise::start_for_title(
+        title_dir,
+        image.base(),
+        image.info().size_of_image as usize,
+    );
+    let _discord_rpc = crate::discord_rpc::start_for_title();
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls, victory_hle::modules::placement::title_thread)? };
     let code = main
@@ -407,6 +412,7 @@ pub fn run(
     victory_hle::modules::lifecycle::drain_saves();
     victory_gpu::dlss::nr::clean_exit(code);
     victory_core::shortcuts::put_back_for_good();
+    drop(_discord_rpc);
     drop(_vise_guard);
     victory_core::logging::shutdown();
     println!("title exited with {code}");

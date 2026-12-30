@@ -101,6 +101,18 @@ Enhanced `victory.exe` includes **native HID support** over **both USB and Bluet
 
 ---
 
+## 2b. Xbox Series X|S / Xbox One / Elite Controllers (Native 4-Motor Impulse Triggers & Advanced Haptics)
+
+Xbox controllers work out of the box over **USB, Xbox Wireless Adapter, and Bluetooth** with **zero external DLLs** (no `SDL3.dll` required):
+
+- **Native 4-Motor Impulse Triggers (`VICTORY_XBOX_WGI=1`, default on):** uses Windows 10/11's built-in `Windows.Gaming.Input` API (`combase.dll`) so the title's left and right **Impulse Trigger** motors fire alongside the heavy/light body motors in one atomic packet (instead of legacy `XInputSetState` dropping both triggers). Falls back automatically to XInput on systems without WGI (such as Wine/Proton).
+- **Advanced Xbox Haptics (`VICTORY_XBOX_HAPTICS=auto`, default on for Xbox pads, build `1.0.2.1`):** unlocks two haptic streams the title already produces that were previously unused on Xbox:
+  1. **`PadHaptics` 48 kHz Stereo Submix → 4-Motor Tactile DSP:** splits the game's haptic audio bus into heavy sub-bass body rumble, mid/high texture & transient kicks, and directional left/right impulse-trigger micro-haptics (footsteps, road grain, gunshots, weather, reloads, impacts) with rotor kick-start compensation and automatic silence decay.
+  2. **Title Trigger Effects & Vehicle Throttle Notch → Impulse Trigger Synthesis:** translates the title's built-in trigger effect objects (`Weapon` break points, `Feedback`/`MultiFeedback`/`Slope` curves including heavy braking and the 70% R2 car throttle notch, and `Vibration`/`MultiVibration`) into position-aware trigger tension, crisp mechanical break snaps, detent clicks, and pulsed trigger vibration.
+- **Customization & Respect for In-Game Mute:** obeys the in-game **Vibration & Haptics Strength** setting (`0` mutes all motors immediately) and cleanly stops all 4 motors on exit. Tune intensity with `VICTORY_XBOX_HAPTICS_GAIN` (`0.0`–`2.5`, default `1.0`), limit to `audio`, `triggers`, or `0`/`native` via `VICTORY_XBOX_HAPTICS`, or set `VICTORY_XBOX_WGI=0` to force 2-motor XInput.
+
+---
+
 ## 3. Other Controllers via SDL3 (Switch Pro, 8BitDo, Generic Bluetooth/USB Pads)
 
 Without extra files, `victory.exe` reads pads through **XInput**, which only sees Xbox controllers (and pads that pretend to be one). A Nintendo Switch Pro Controller, 8BitDo pads in Switch/Android mode, or a generic Bluetooth gamepad can work everywhere else in Windows and still do nothing in the game.

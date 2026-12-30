@@ -22,6 +22,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_LOCAL_PORT: u16 = 17421;
 pub const REPO_URL: &str = "https://github.com/MahanYTT/VIctory-MA";
+pub const DOWNLOAD_URL: &str = "https://github.com/MahanYTT/VIctory-MA/releases/latest";
+/// Discord's official `Grand Theft Auto VI` application ID (snowflake).
+pub const DEFAULT_DISCORD_APP_ID: &str = "1445160676522856458";
+/// Official Grand Theft Auto VI logo hosted on Discord's app-icons CDN.
+pub const DEFAULT_LARGE_IMAGE: &str =
+    "https://cdn.discordapp.com/app-icons/1445160676522856458/251322eb2a778edc62ecce8d791e3701.png?size=512";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RpcConfig {
@@ -47,7 +53,7 @@ impl Default for RpcConfig {
             show_gpu: true,
             show_buttons: true,
             show_elapsed: true,
-            large_image: "logo".into(),
+            large_image: DEFAULT_LARGE_IMAGE.into(),
         }
     }
 }
@@ -60,6 +66,9 @@ impl RpcConfig {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(self.discord_app_id.trim());
+        if raw.is_empty() {
+            return Some(DEFAULT_DISCORD_APP_ID.to_string());
+        }
         if raw.len() >= 17 && raw.len() <= 21 && raw.bytes().all(|b| b.is_ascii_digit()) {
             Some(raw.to_string())
         } else {
@@ -326,12 +335,20 @@ fn run_worker(
         }
 
         // Manage Discord IPC lifecycle (auto-reconnect every 15s, no crash when closed).
+        // While the child `victory.exe` game process is running, yield Discord IPC
+        // ownership to it so both processes never fight over the same activity slot.
         let endpoint = http_server.as_ref().map(|s| s.endpoint.clone());
         if !cfg.discord_enabled {
             discord_client = None;
             latest.discord_connected = false;
             latest.discord_status = "Disabled".into();
             set_status(false, "Disabled", endpoint.clone());
+        } else if latest.playing {
+            discord_client = None;
+            last_connect_try = Instant::now() - Duration::from_secs(30);
+            latest.discord_connected = true;
+            latest.discord_status = "In-game (victory.exe)".into();
+            set_status(true, "In-game (victory.exe)", endpoint.clone());
         } else if let Some(app_id) = cfg.effective_app_id() {
             if discord_client.is_none() && last_connect_try.elapsed() >= Duration::from_secs(15) {
                 last_connect_try = Instant::now();
@@ -404,7 +421,7 @@ mod tests {
     #[test]
     fn rejects_invalid_discord_app_ids() {
         let mut cfg = RpcConfig::default();
-        assert!(cfg.effective_app_id().is_none());
+        assert_eq!(cfg.effective_app_id().as_deref(), Some(DEFAULT_DISCORD_APP_ID));
         cfg.discord_app_id = "abc".into();
         assert!(cfg.effective_app_id().is_none());
         cfg.discord_app_id = "123456789012345678".into();

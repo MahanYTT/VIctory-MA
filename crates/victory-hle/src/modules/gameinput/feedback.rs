@@ -3,7 +3,7 @@
 //! without applying a second gain curve at any other slider position.
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use super::{haptics, playstation};
+use super::{haptics, playstation, xbox_haptics};
 
 // Even generations are audible. Invalidate requests on each edge so even
 // a mute/unmute between worker ticks cannot replay a held effect.
@@ -43,13 +43,17 @@ impl Feedback {
     }
 
     pub(super) fn motors(self, low: u16, high: u16) -> Motors {
+        self.motors_4(low, high, 0, 0)
+    }
+
+    pub(super) fn motors_4(self, low: u16, high: u16, left: u16, right: u16) -> Motors {
         if !self.enabled() {
             return Motors::default();
         }
         Motors {
             generation: Some(self),
             body: (low, high),
-            triggers: (0, 0),
+            triggers: (left, right),
         }
     }
 }
@@ -64,6 +68,7 @@ pub(crate) fn set_feedback_strength(strength: u32) {
         if !next.enabled() {
             playstation::clear_triggers();
             haptics::clear_pending();
+            xbox_haptics::clear();
         }
         tracing::info!(
             strength,
@@ -89,6 +94,10 @@ impl Motors {
 
     pub(super) fn triggers(self) -> (u16, u16) {
         self.at(Feedback::current()).triggers
+    }
+
+    pub(super) fn has_generation(self) -> bool {
+        self.generation.is_some()
     }
 
     fn at(self, now: Feedback) -> Self {

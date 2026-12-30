@@ -717,7 +717,7 @@ impl App {
         };
         let (details, state, started_unix) = if playing {
             (
-                "Playing VIctory-MA".to_string(),
+                "Playing GTA 6 with VIctory-MA".to_string(),
                 format!(
                     "{} · {} · {}{fg_txt}",
                     self.cfg.console.label(),
@@ -734,9 +734,9 @@ impl App {
             )
         } else {
             (
-                "VIctory-MA".to_string(),
+                "Playing GTA 6 with VIctory-MA".to_string(),
                 format!(
-                    "{} · {} · {}{fg_txt}",
+                    "Launcher · {} · {} · {}{fg_txt}",
                     self.cfg.console.label(),
                     self.cfg.resolution_label(),
                     self.cfg.upscaler.label()
@@ -2429,7 +2429,7 @@ fn rpc_config_from(cfg: &DeckConfig) -> RpcConfig {
         show_gpu: cfg.rpc_show_gpu,
         show_buttons: cfg.rpc_show_buttons,
         show_elapsed: true,
-        large_image: "logo".into(),
+        large_image: deck_rpc::DEFAULT_LARGE_IMAGE.into(),
     }
 }
 

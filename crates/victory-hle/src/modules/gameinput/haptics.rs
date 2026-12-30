@@ -252,12 +252,14 @@ unsafe extern "system" fn output_step(group: usize) -> usize {
         cadence::observe(group);
     }
     let feedback = super::Feedback::current();
-    if feedback.enabled() && ACTIVE.load(Ordering::Relaxed) {
+    let ds_active = ACTIVE.load(Ordering::Relaxed);
+    let xbox_active = super::xbox_haptics::audio_active();
+    if feedback.enabled() && (ds_active || xbox_active) {
         let base = IMAGE.load(Ordering::Relaxed);
         // SAFETY: the title's group, on its mixer thread, after the frame's mix and effects.
         unsafe {
             if pad_haptics_group(base) == Some(group) {
-                take(group, feedback);
+                take(group, feedback, ds_active, xbox_active);
             }
         }
     }
@@ -266,11 +268,12 @@ unsafe extern "system" fn output_step(group: usize) -> usize {
     unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize) -> usize>(original)(group) }
 }
 
-/// Copies the group's frame into the ring.
+/// Copies the group's frame into the DualSense audio ring and/or the Xbox
+/// 4-motor tactile DSP synthesizer.
 ///
 /// # Safety
 /// `group` is the title's `PadHaptics` group, during its output step.
-unsafe fn take(group: usize, feedback: super::Feedback) {
+unsafe fn take(group: usize, feedback: super::Feedback, ds_active: bool, xbox_active: bool) {
     // SAFETY: fields of the title's group; its buffers hold FRAME floats each.
     unsafe {
         let channels = std::ptr::read_volatile((group + GROUP_CHANNELS) as *const u32) as usize;
@@ -297,10 +300,14 @@ unsafe fn take(group: usize, feedback: super::Feedback) {
         }
         let left = std::slice::from_raw_parts(left, FRAME);
         let right = std::slice::from_raw_parts(right, FRAME);
-        if let Some(ring) = lock().as_mut()
+        if ds_active
+            && let Some(ring) = lock().as_mut()
             && feedback.allows()
         {
             ring.push(left, right);
+        }
+        if xbox_active {
+            super::xbox_haptics::ingest_audio(feedback, left, right);
         }
     }
 }
@@ -504,24 +511,28 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualProtect,
     };
     let setting = parse_haptics_setting(std::env::var("VICTORY_DS_HAPTICS").ok().as_deref());
-    match hook_disabled_by(setting, super::playstation::mode) {
-        Some(HookDisabledBy::Haptics) => {
-            #[cfg(feature = "diagnostics")]
-            cadence::on_hook(Err(
-                "VICTORY_DS_HAPTICS=0 disables the mixer hook. Restore Auto for haptics and DualSense, then restart.",
-            ));
-            tracing::debug!("haptics: disabled by VICTORY_DS_HAPTICS=0");
-            return;
+    let ds_disabled = hook_disabled_by(setting, super::playstation::mode);
+    let xbox_audio = super::xbox_haptics::wants_audio();
+    if !xbox_audio {
+        match ds_disabled {
+            Some(HookDisabledBy::Haptics) => {
+                #[cfg(feature = "diagnostics")]
+                cadence::on_hook(Err(
+                    "VICTORY_DS_HAPTICS=0 disables the mixer hook. Restore Auto for haptics and DualSense, then restart.",
+                ));
+                tracing::debug!("haptics: disabled by VICTORY_DS_HAPTICS=0");
+                return;
+            }
+            Some(HookDisabledBy::DualSense) => {
+                #[cfg(feature = "diagnostics")]
+                cadence::on_hook(Err(
+                    "VICTORY_DUALSENSE=0 disables the mixer hook with automatic haptics. Restore Auto for DualSense and restart.",
+                ));
+                tracing::debug!("haptics: skipped because VICTORY_DUALSENSE=0");
+                return;
+            }
+            None => {}
         }
-        Some(HookDisabledBy::DualSense) => {
-            #[cfg(feature = "diagnostics")]
-            cadence::on_hook(Err(
-                "VICTORY_DUALSENSE=0 disables the mixer hook with automatic haptics. Restore Auto for DualSense and restart.",
-            ));
-            tracing::debug!("haptics: skipped because VICTORY_DUALSENSE=0");
-            return;
-        }
-        None => {}
     }
     LOG.store(super::playstation::env_flag("VICTORY_HAPTICS_LOG"), Ordering::Relaxed);
     if OUTPUT_STEP + OUTPUT_PROLOGUE.len() > size {
@@ -595,14 +606,20 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         std::ptr::copy_nonoverlapping(patch.as_ptr(), at as *mut u8, patch.len());
         VirtualProtect(at as *const _, patch.len(), old, &mut old);
     }
-    HOOKED.store(true, Ordering::Release);
-    #[cfg(feature = "diagnostics")]
-    cadence::on_hook(Ok(()));
-    if setting == HapticsSetting::ForceOn || super::playstation::present() {
-        start_player();
-    } else {
+    if ds_disabled.is_none() {
+        HOOKED.store(true, Ordering::Release);
+        #[cfg(feature = "diagnostics")]
+        cadence::on_hook(Ok(()));
+        if setting == HapticsSetting::ForceOn || super::playstation::present() {
+            start_player();
+        } else {
+            tracing::info!(
+                "haptics: mixer hook ready (DualSense USB standby + Xbox PadHaptics DSP; VICTORY_DS_HAPTICS=0 / VICTORY_XBOX_HAPTICS=0 disable)"
+            );
+        }
+    } else if xbox_audio {
         tracing::info!(
-            "haptics: mixer hook ready in standby (will start automatically when a PlayStation pad connects; VICTORY_DS_HAPTICS=0 disables)"
+            "haptics: mixer hook active for Xbox PadHaptics 4-motor DSP (VICTORY_XBOX_HAPTICS=0 disables)"
         );
     }
 }

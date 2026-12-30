@@ -52,6 +52,12 @@ The Windows NVIDIA v1.3.0 launcher ignores both files. To override a variable on
 | `VICTORY_HAPTICS_GAIN_DB` | float dB, `-24` to `+24` | `8.0` | Gain in dB applied to the `PadHaptics` USB actuator stream; a value outside the range is clamped to it. Also adjustable live (`0` to `+14 dB`) in `F10 → Controls`. |
 | `VICTORY_HAPTICS_LOG` | `0`, `1` | `0` | Logs `PadHaptics` mixer frame rates, drops, and peak levels every 5 seconds. |
 | `VICTORY_PAD_EFFECTS_LOG` | `0`, `1` | `0` | Logs PS5 R2 vehicle throttle notch state transitions. |
+| `VICTORY_XBOX_WGI` | `0`/`off`, `1`/`on` | `1` (on on Windows) | Uses Windows' built-in `Windows.Gaming.Input` COM API (`combase.dll`) to drive all 4 Xbox motors (body low/high + left/right Impulse Triggers) natively over USB, Xbox Wireless Adapter, and Bluetooth without `SDL3.dll`. Set `0` to force legacy 2-motor XInput fallback. |
+| `VICTORY_XBOX_HAPTICS` | `0`/`off`/`native`, `audio`, `triggers`, `1`/`on`/`auto` | `auto` (full on Xbox pads) | Advanced 4-motor Xbox haptics (build 1.0.2.1): blends the title's `PadHaptics` 48 kHz stereo mixer submix (2-band low/high + directional L/R trigger transient DSP) and title trigger-effect / R2 vehicle-notch objects (weapon break snaps, resistance detent clicks, pulsed vibration) onto Xbox's 4 motors alongside native `SetRumble`. `audio` enables `PadHaptics` DSP only; `triggers` enables trigger-effect synth only; `0`/`native` keeps native 4-motor `SetRumble` only. PlayStation pads stay on their native DualSense path. |
+| `VICTORY_XBOX_HAPTICS_GAIN` | float, `0.0` to `2.5` | `1.0` | Intensity multiplier for synthesized Xbox `PadHaptics` and trigger-effect feedback (clamped to `0.0..=2.5`; leaves the title's native `SetRumble` scale untouched). |
+| `VICTORY_DISCORD_RPC` | `0`/`off`, `1`/`on` | `1` (on) | Shows Discord Rich Presence (**Grand Theft Auto VI** — *"Playing GTA 6 with VIctory-MA"*, official GTA VI logo, active profile/upscaler status, elapsed time, and a **Download VIctory-MA** button) over local Discord IPC (`\\.\pipe\discord-ipc-0..9`). Set `0` to disable. |
+| `VICTORY_DISCORD_BUTTONS` | `0`/`off`, `1`/`on` | `1` (on) | Shows the **Download VIctory-MA** button on Discord Rich Presence. Set `0` to hide the button. |
+| `VICTORY_DISCORD_APP_ID` | 17–21 digit snowflake | `1445160676522856458` | Overrides the Discord Rich Presence application ID (defaults to Discord's official `Grand Theft Auto VI` application). |
 
 ### Display, HDR, Upscaling & Frame Generation
 | Variable | Values | Default | Description |

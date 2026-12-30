@@ -40,6 +40,8 @@ mod ps5_trigger;
 pub(crate) mod sticks;
 mod taps;
 mod touchpad;
+mod xbox_haptics;
+mod xbox_wgi;
 pub(crate) use feedback::set_feedback_strength;
 use feedback::{Feedback, Motors};
 pub(crate) use mnk::aim_settings;
@@ -215,15 +217,21 @@ pub fn stop_playstation_rumble() -> bool {
     }
 }
 
-/// Releases DualSense adaptive triggers, stops rumble on PlayStation pads and
-/// stops USB PadHaptics. Safe from any exit path, more than once.
+/// Releases DualSense adaptive triggers, stops rumble on PlayStation and Xbox
+/// host pads, and stops PadHaptics. Safe from any exit path, more than once.
 pub fn shutdown() {
+    SHUTTING_DOWN.store(true, Ordering::Release);
     #[cfg(windows)]
     {
+        xbox_haptics::stop();
         haptics::stop();
         playstation::stop_rumble();
+        host::stop_all_rumble();
     }
 }
+
+/// Set by [`shutdown`] so the rumble thread stops emitting host I/O on exit.
+static SHUTTING_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub(crate) fn note_input(input: LastInput) {
     LAST_INPUT.store(input.code(), Ordering::Relaxed);
@@ -1667,6 +1675,8 @@ pub struct Hub {
     /// Sets motor speeds on the host; taken by the rumble thread alone.
     rumbler: Mutex<Rumbler>,
     motor_targets: Mutex<Vec<MotorTarget>>,
+    /// Bitmask of host slots `0..PADS` that currently hold a PlayStation pad.
+    ps_slots_mask: std::sync::atomic::AtomicU8,
     /// All four levels and their mute generation move together. Never held over I/O.
     rumble: Mutex<Motors>,
     state: Mutex<State>,
@@ -1702,6 +1712,7 @@ impl Hub {
             devices: std::array::from_fn(|index| Device::new(index, trigger_rumble)),
             rumbler: Mutex::new(source.rumbler()),
             motor_targets: Mutex::new(Vec::new()),
+            ps_slots_mask: std::sync::atomic::AtomicU8::new(0),
             rumble: Mutex::default(),
             source: Mutex::new(source),
             state: Mutex::new(State {
@@ -1743,32 +1754,119 @@ impl Hub {
             victory_tracy::thread_name("gameinput: rumble");
             let mut last = Feedback::default();
             let mut previous = Vec::new();
+            let mut held_base = Motors::default();
+            let mut last_host = [None; PADS];
+            let mut mixer = xbox_haptics::RumbleMixer::default();
             loop {
                 std::thread::sleep(POLL);
-                hub.rumble(&mut last, &mut previous);
+                if SHUTTING_DOWN.load(Ordering::Acquire) {
+                    break;
+                }
+                hub.rumble(
+                    &mut last,
+                    &mut previous,
+                    &mut held_base,
+                    &mut last_host,
+                    &mut mixer,
+                );
             }
         });
         hub
     }
 
-    /// Route the newest motor levels to the active input source.
-    fn rumble(&self, last: &mut Feedback, previous: &mut Vec<MotorTarget>) {
+    /// Route the newest motor levels (plus advanced Xbox 4-motor haptics on
+    /// non-PlayStation host pads) to the active input source.
+    fn rumble(
+        &self,
+        last: &mut Feedback,
+        previous: &mut Vec<MotorTarget>,
+        held_base: &mut Motors,
+        last_host: &mut [Option<Motors>; PADS],
+        mixer: &mut xbox_haptics::RumbleMixer,
+    ) {
+        let now = Feedback::current();
         let wanted = std::mem::take(&mut *lock(&self.rumble));
-        let send = wanted.needs_send(last, Feedback::current());
+        if wanted.has_generation() {
+            *held_base = wanted;
+        }
+        let send_title = wanted.needs_send(last, now);
+        if !now.enabled() {
+            *held_base = Motors::default();
+            mixer.reset();
+        }
+        let synth = mixer.sample(now);
+        let blended_xbox = xbox_haptics::RumbleMixer::blend_motors(now, *held_base, synth);
+
         // Snapshot changes only. Never hold up a poll on slow host I/O.
         let changed = {
             let targets = lock(&self.motor_targets);
             (*targets != *previous).then(|| targets.clone())
         };
-        if !send && changed.is_none() {
+        let current = changed.as_ref().unwrap_or(previous);
+        let ps_mask = self.ps_slots_mask.load(Ordering::Relaxed);
+
+        let xbox_needs_send = current.iter().any(|target| match *target {
+            MotorTarget::Host(slot) if slot < PADS && (ps_mask & (1 << slot)) == 0 => {
+                send_title
+                    || last_host[slot].is_none_or(|prev| {
+                        prev.speeds() != blended_xbox.speeds()
+                            || prev.triggers() != blended_xbox.triggers()
+                    })
+            }
+            _ => false,
+        });
+        if !send_title && !xbox_needs_send && changed.is_none() {
             return;
         }
-        let current = changed.as_ref().unwrap_or(previous);
+
         let mut rumbler = lock(&self.rumbler);
-        motor_updates(previous, current, send.then_some(wanted), |target, output| match target {
-            MotorTarget::Host(slot) => rumbler(slot, output),
-            MotorTarget::Hid(id) => playstation::rumble(id, output),
-        });
+        motor_updates(
+            previous,
+            current,
+            (send_title || xbox_needs_send).then_some(wanted),
+            |target, output| {
+                if !current.contains(&target) {
+                    match target {
+                        MotorTarget::Host(slot) => {
+                            if slot < PADS {
+                                last_host[slot] = None;
+                            }
+                            rumbler(slot, Motors::default());
+                        }
+                        MotorTarget::Hid(id) => playstation::rumble(id, Motors::default()),
+                    }
+                    return;
+                }
+                match target {
+                    MotorTarget::Hid(id) => {
+                        if send_title {
+                            playstation::rumble(id, output);
+                        }
+                    }
+                    MotorTarget::Host(slot) => {
+                        let is_ps = slot < PADS && (ps_mask & (1 << slot)) != 0;
+                        if is_ps {
+                            if send_title {
+                                rumbler(slot, output);
+                            }
+                        } else {
+                            let dirty = send_title
+                                || slot >= PADS
+                                || last_host[slot].is_none_or(|prev| {
+                                    prev.speeds() != blended_xbox.speeds()
+                                        || prev.triggers() != blended_xbox.triggers()
+                                });
+                            if dirty {
+                                rumbler(slot, blended_xbox);
+                                if slot < PADS {
+                                    last_host[slot] = Some(blended_xbox);
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        );
         if let Some(targets) = changed {
             *previous = targets;
         }
@@ -1798,7 +1896,12 @@ impl Hub {
             (pads, host_ids, ps_slots, keys, scripted, script_b)
         };
         auto.sample_into(mode, &pads, &ps_slots, reports, playstation::pads_into);
-        {
+        let ps_mask = ps_slots
+            .iter()
+            .enumerate()
+            .fold(0u8, |mask, (slot, &is_ps)| mask | (u8::from(is_ps) << slot));
+        self.ps_slots_mask.store(ps_mask, Ordering::Relaxed);
+        let (xbox_active, xbox_lt, xbox_rt) = {
             let mut targets = lock(&self.motor_targets);
             if mode == playstation::Mode::Native {
                 let was_native = matches!(targets.first(), Some(MotorTarget::Hid(_)));
@@ -1808,7 +1911,26 @@ impl Hub {
                 }
             }
             auto.motor_targets(mode, &pads, reports, &mut targets);
+            let mut active = false;
+            let (mut lt, mut rt) = (0.0f32, 0.0f32);
+            for &target in targets.iter() {
+                if let MotorTarget::Host(slot) = target
+                    && slot < PADS
+                    && !ps_slots[slot]
+                    && let Some(pad) = pads[slot]
+                {
+                    active = true;
+                    lt = lt.max(pad.left_trigger);
+                    rt = rt.max(pad.right_trigger);
+                }
+            }
+            (active, lt, rt)
+        };
+        if xbox_haptics::set_host_xbox_active(xbox_active) {
+            #[cfg(windows)]
+            playstation::sync_active_hooks();
         }
+        xbox_haptics::update_trigger_positions(xbox_lt, xbox_rt);
         let activity = host_activity(&pads, &ps_slots);
         let physical_zero = pads[0];
         pads[0] = scripted;
@@ -2125,6 +2247,19 @@ fn only_a_successful_current_pad_read_consumes_a_tap() {
     assert!(matches!(reading(out.cast()).value, Value::Pad(p) if p == pressed));
     reading_release(out.cast());
     assert_eq!(hub.state().taps.poll(rest, true, 24_000), rest);
+}
+
+#[cfg(windows)]
+#[test]
+fn host_xbox_device_advertises_all_four_rumble_motors() {
+    let hub = Hub::new(Box::new(host::Host::default()));
+    if xbox_wgi::enabled() {
+        assert_eq!(
+            hub.devices[PAD].info.rumble_motors, 0xF,
+            "Xbox host source must advertise low, high, left trigger, and right trigger motors"
+        );
+    }
+    assert_eq!(hub.devices[KEYBOARD].info.rumble_motors, 0);
 }
 
 /// Counts what a reading call on `device` answers (`stats`).
@@ -2734,26 +2869,58 @@ mod host {
             Some((pad, 0))
         }
 
+        fn trigger_rumble(&self) -> bool {
+            xbox_wgi::enabled()
+        }
+
         fn keys(&mut self) -> Vec<KeyState> {
             keys()
         }
 
         fn rumbler(&self) -> Rumbler {
-            Box::new(|slot, request| {
+            let mut wgi: Option<xbox_wgi::WgiRumble> = None;
+            Box::new(move |slot, request| {
                 // Every slot is asked to rumble; XInput is slow on an empty one.
-                if !CONNECTED[slot].load(Ordering::Relaxed) {
+                let connected =
+                    std::array::from_fn::<bool, PADS, _>(|i| CONNECTED[i].load(Ordering::Relaxed));
+                let Some(dense) = xbox_wgi::dense_slot_index(slot, &connected) else {
                     return;
-                }
+                };
                 let (low, high) = request.speeds();
+                let (lt, rt) = request.triggers();
+                let asked = Instant::now();
+                if xbox_wgi::enabled() {
+                    let backend = wgi.get_or_insert_with(xbox_wgi::WgiRumble::new);
+                    let vib = xbox_wgi::GamepadVibration::from_u16(low, high, lt, rt);
+                    if backend.set(dense, vib) {
+                        stats::set_state(asked.elapsed());
+                        return;
+                    }
+                }
                 let speeds = XINPUT_VIBRATION {
                     wLeftMotorSpeed: low,
                     wRightMotorSpeed: high,
                 };
-                let asked = Instant::now();
                 // SAFETY: a valid vibration; an empty slot just fails.
                 unsafe { XInputSetState(slot as u32, &speeds) };
                 stats::set_state(asked.elapsed());
             })
+        }
+    }
+
+    /// Best-effort immediate zeroing of all connected Xbox / XInput motors on
+    /// exit so no body or impulse trigger motor stays stuck vibrating.
+    pub(super) fn stop_all_rumble() {
+        xbox_wgi::stop_all_now();
+        let zero = XINPUT_VIBRATION {
+            wLeftMotorSpeed: 0,
+            wRightMotorSpeed: 0,
+        };
+        for (slot, connected) in CONNECTED.iter().enumerate() {
+            if connected.load(Ordering::Relaxed) {
+                // SAFETY: a valid zero vibration struct; an empty slot just fails.
+                unsafe { XInputSetState(slot as u32, &zero) };
+            }
         }
     }
 

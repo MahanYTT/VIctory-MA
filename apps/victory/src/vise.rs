@@ -1,8 +1,8 @@
-//! Native VISE (v0.7.1) runtime integration: discovery, lifecycle hosting,
+//! Native VISE (v1.2.2) runtime integration: discovery, lifecycle hosting,
 //! input-capture bridging, and CLI management (`victory vise ...` / `victory get-vise`).
 //!
 //! VISE binaries are never bundled in the repository; `victory get-vise` (and
-//! `victory play` when auto-fetch is enabled) downloads the pinned v0.7.1 bundle
+//! `victory play` when auto-fetch is enabled) downloads the pinned v1.2.2 bundle
 //! from GitHub, verifies every SHA-256 digest, and installs it under
 //! `%LOCALAPPDATA%\victory\vise` (or `$VICTORY_HOME\vise`).
 //!
@@ -10,16 +10,17 @@
 //! an existing VISE installation (`VICTORY_VISE_DIR`, beside `victory.exe`, beside
 //! `game_scarlett_master.exe`, or `%LOCALAPPDATA%\victory\vise`), loads `vise_core.dll`
 //! directly (attaching cleanly without double-loading if a drop-in `xinput1_4.dll`
-//! proxy already bootstrapped it), waits briefly for `VISE_CORE_ACTIVE` so early VFS
-//! and archive hooks attach before the title starts, bridges `vise-menu.asi`'s
-//! `is_menu_open` state into `victory_hle::modules::gameinput`, and shuts VISE down
-//! cleanly via `vise_core_shutdown()` when the title exits.
+//! proxy already bootstrapped it), passes the mapped title image base/size via
+//! `vise_core_set_game_image` for immediate profile matching, waits briefly for
+//! `VISE_CORE_ACTIVE` so early VFS and archive hooks attach before the title starts,
+//! bridges `vise-menu.asi`'s `is_menu_open` state into `victory_hle::modules::gameinput`,
+//! and shuts VISE down cleanly via `vise_core_shutdown()` when the title exits.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-pub const PINNED_VERSION: &str = "0.7.1";
+pub const PINNED_VERSION: &str = "1.2.2";
 
 const DISABLED_MARKER: &str = ".victory-vise-disabled";
 
@@ -163,7 +164,7 @@ pub fn is_disabled_on_disk(dir: &Path) -> bool {
     has_off && !has_on
 }
 
-/// Ensures VISE v0.7.1 is installed under `%LOCALAPPDATA%\victory\vise` when
+/// Ensures VISE v1.2.2 is installed under `%LOCALAPPDATA%\victory\vise` when
 /// launching via `victory play` (skipped if disabled, already installed elsewhere,
 /// or auto-fetch is turned off). Download failures are logged as warnings and never
 /// prevent the game from launching.
@@ -442,7 +443,7 @@ extern "C" fn victory_sandbox_input_capture() -> u32 {
 /// Bootstraps `vise_core.dll` in-process right before `spawn_main` once the title
 /// image is mapped and VIctory-MA's own device/hooks are ready.
 #[cfg(windows)]
-pub fn start_for_title(title_dir: &Path) -> ViseGuard {
+pub fn start_for_title(title_dir: &Path, image_base: usize, image_size: usize) -> ViseGuard {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use std::time::{Duration, Instant};
@@ -501,11 +502,13 @@ pub fn start_for_title(title_dir: &Path) -> ViseGuard {
     };
 
     type BootstrapFn = unsafe extern "C" fn(*const u16) -> i32;
+    type SetGameImageFn = unsafe extern "C" fn(*const c_void, u64);
     type ShutdownFn = unsafe extern "C" fn();
     type GetStatusFn = unsafe extern "C" fn(*mut ViseCoreStatusInfo) -> i32;
 
     // SAFETY: `module` is a live `vise_core.dll` handle; symbol names are NUL-terminated ASCII.
     let bootstrap_ptr = unsafe { GetProcAddress(module, b"vise_core_bootstrap\0".as_ptr()) };
+    let set_game_image_ptr = unsafe { GetProcAddress(module, b"vise_core_set_game_image\0".as_ptr()) };
     let shutdown_ptr = unsafe { GetProcAddress(module, b"vise_core_shutdown\0".as_ptr()) };
     let get_status_ptr = unsafe { GetProcAddress(module, b"vise_core_get_status\0".as_ptr()) };
 
@@ -515,6 +518,13 @@ pub fn start_for_title(title_dir: &Path) -> ViseGuard {
     let get_status: Option<GetStatusFn> = (!get_status_ptr.is_null())
         // SAFETY: exported `vise_core_get_status` matches `unsafe extern "C" fn(*mut ViseCoreStatusInfo) -> i32`.
         .then(|| unsafe { std::mem::transmute(get_status_ptr) });
+
+    if !set_game_image_ptr.is_null() && image_base != 0 && image_size != 0 {
+        // SAFETY: exported `vise_core_set_game_image` matches `unsafe extern "C" fn(*const c_void, u64)`;
+        // the mapped title image remains alive for the full lifetime of the VISE worker.
+        let set_game_image: SetGameImageFn = unsafe { std::mem::transmute(set_game_image_ptr) };
+        unsafe { set_game_image(image_base as *const c_void, image_size as u64) };
+    }
 
     let query_status = || -> Option<ViseCoreStatusInfo> {
         let f = get_status?;
@@ -622,7 +632,7 @@ pub fn start_for_title(title_dir: &Path) -> ViseGuard {
 }
 
 #[cfg(not(windows))]
-pub fn start_for_title(_title_dir: &Path) -> ViseGuard {
+pub fn start_for_title(_title_dir: &Path, _image_base: usize, _image_size: usize) -> ViseGuard {
     ViseGuard {}
 }
 
@@ -631,7 +641,7 @@ pub fn start_for_title(_title_dir: &Path) -> ViseGuard {
 pub enum ViseAction {
     /// Show VISE installation status, version, plugins, and Luau scripts.
     Status,
-    /// Download and install (or upgrade to) VISE v0.7.1.
+    /// Download and install (or upgrade to) VISE v1.2.2.
     Install {
         /// Optional target directory (defaults to `%LOCALAPPDATA%\victory\vise`).
         #[arg(long, value_name = "DIR")]
@@ -854,6 +864,7 @@ pub fn run_command(action: ViseAction) -> Result<()> {
                 "vise-bundle.json",
                 "SHA256SUMS.txt",
                 "Install-VISE.cmd",
+                "Install-VISE.ps1",
                 "Install-VISE.sh",
                 "README.md",
                 DISABLED_MARKER,
@@ -867,10 +878,12 @@ pub fn run_command(action: ViseAction) -> Result<()> {
                 "plugins/vise-luau.asi",
                 "plugins/vise-menu.asi",
                 "plugins/vise-mnk.asi",
+                "plugins/vise-textures.asi",
                 "plugins/vise-vfs.asi",
                 "plugins/.disabled/vise-luau.asi",
                 "plugins/.disabled/vise-menu.asi",
                 "plugins/.disabled/vise-mnk.asi",
+                "plugins/.disabled/vise-textures.asi",
                 "plugins/.disabled/vise-vfs.asi",
                 "plugins/.disabled/vise-console.asi",
                 "plugins/.disabled/hello.asi",
@@ -880,7 +893,7 @@ pub fn run_command(action: ViseAction) -> Result<()> {
                     let _ = std::fs::remove_file(&p);
                 }
             }
-            for sub in ["profiles", "docs", "licenses", "sdk", "tools"] {
+            for sub in ["profiles", "docs", "licenses", "sdk", "tools", "optional"] {
                 let p = dir.join(sub);
                 if p.is_dir() {
                     let _ = std::fs::remove_dir_all(&p);
@@ -903,10 +916,11 @@ mod tests {
     fn parses_bundle_manifest_version() {
         let json = r#"{
   "schema": "vise.bundle_manifest.v1",
-  "version": "0.7.1",
-  "platform": "windows-x64"
+  "version": "1.2.2",
+  "platform": "windows-x64",
+  "features": ["packages", "byte_ranges", "addon_by_key", "needs", "table_merge"]
 }"#;
-        assert_eq!(parse_bundle_version(json).as_deref(), Some("0.7.1"));
+        assert_eq!(parse_bundle_version(json).as_deref(), Some("1.2.2"));
         assert_eq!(parse_bundle_version("{}"), None);
     }
 

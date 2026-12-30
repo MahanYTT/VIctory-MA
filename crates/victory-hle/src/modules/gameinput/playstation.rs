@@ -220,10 +220,11 @@ pub(super) fn enabled() -> bool {
 }
 
 #[cfg(windows)]
-fn sync_active_hooks() {
-    let active = enabled();
-    victory_loader::vehicle_notch::set_active(active);
-    victory_loader::ps5_rumble::set_active(active);
+pub(super) fn sync_active_hooks() {
+    let ps_active = enabled();
+    let xbox_triggers = super::xbox_haptics::triggers_active();
+    victory_loader::vehicle_notch::set_active(ps_active || xbox_triggers);
+    victory_loader::ps5_rumble::set_active(ps_active);
 }
 
 pub(super) fn clear_triggers() {
@@ -595,11 +596,16 @@ pub(super) fn install_hook() {
         return;
     }
     CONNECTED_NOW.store(present(), Ordering::Release);
-    if !hooks_enabled() {
-        tracing::debug!("adaptive triggers: disabled (VICTORY_DS_TRIGGERS=0 or VICTORY_DUALSENSE=0)");
+    let ps_hooks = hooks_enabled();
+    let xbox_triggers = super::xbox_haptics::wants_triggers();
+    if !ps_hooks && !xbox_triggers {
+        tracing::debug!(
+            "adaptive triggers: disabled (VICTORY_DS_TRIGGERS=0/VICTORY_DUALSENSE=0 and VICTORY_XBOX_HAPTICS=0)"
+        );
         return;
     }
     let active = enabled();
+    let notch_active = active || super::xbox_haptics::triggers_active();
     let Some(base) = crate::runtime::main_image() else {
         return;
     };
@@ -642,6 +648,10 @@ pub(super) fn install_hook() {
     ORIGINAL.store(original, Ordering::Release);
     if active {
         tracing::info!("adaptive triggers: forwarding the title's DualSense effects");
+    } else if xbox_triggers {
+        tracing::info!(
+            "adaptive triggers: hooks ready (DualSense standby + Xbox impulse trigger synthesis; VICTORY_XBOX_HAPTICS=0 disables Xbox synth)"
+        );
     } else {
         tracing::info!(
             "adaptive triggers: hooks ready in standby (will activate automatically when a PlayStation pad connects; VICTORY_DS_TRIGGERS=0 disables)"
@@ -651,8 +661,10 @@ pub(super) fn install_hook() {
     // SAFETY: `base` is the mapped title image (`size` bytes) and title
     // code is not running yet.
     unsafe {
-        victory_loader::vehicle_notch::install(base, size, log, active);
-        victory_loader::ps5_rumble::install(base, size, active);
+        victory_loader::vehicle_notch::install(base, size, log, notch_active);
+        if ps_hooks {
+            victory_loader::ps5_rumble::install(base, size, active);
+        }
     }
 }
 
@@ -675,12 +687,14 @@ unsafe extern "system" fn apply_hook(
         unsafe { std::mem::transmute(original) };
     // SAFETY: forwarded from the title's call.
     let result = unsafe { original(pad, list) };
-    if enabled()
+    let ps_active = enabled();
+    let xbox_active = super::xbox_haptics::triggers_active();
+    if (ps_active || xbox_active)
         && !RELEASING.load(Ordering::Acquire)
         && let Some(base) = crate::runtime::main_image()
     {
         // SAFETY: the list is the title's, and `capture` checks every pointer.
-        unsafe { capture(base, list) };
+        unsafe { capture(base, list, ps_active, xbox_active) };
     }
     result
 }
@@ -699,7 +713,7 @@ fn note_target(ty: i32, target: u32) {
 /// Reads the effect objects the title built and keeps the last one of each
 /// trigger. The list is `{ pointer, count }` at `list`.
 #[cfg(windows)]
-unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
+unsafe fn capture(base: usize, list: *const std::ffi::c_void, ps_active: bool, xbox_active: bool) {
     // The title sends an effect when it changes, not every frame: a trigger
     // keeps its effect until the title sends another or releases it.
     if list.is_null() {
@@ -716,7 +730,11 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
         address >= base && address.saturating_add(size) <= base.saturating_add(IMAGE_MAX)
     };
     let feedback = super::Feedback::current();
-    let mut found = lock_triggers(&HOOKED);
+    let mut found = if ps_active {
+        lock_triggers(&HOOKED)
+    } else {
+        Triggers::default()
+    };
     for index in 0..count as usize {
         // SAFETY: checked pointer array.
         let object = unsafe { std::ptr::read_unaligned(objects.add(index)) };
@@ -746,36 +764,48 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
         // Targets: 0 and 1 the rumble motors (they reach the pad as rumble
         // already), 2 L2, 3 R2, 4 the light bar.
         if target == 4 {
-            let colour = match ty {
-                1 => Some([values[0], values[1], values[2]]),
-                2 => Some(LIGHTBAR_DEFAULT),
-                _ => None,
-            };
-            if let Some(colour) = colour {
-                *TITLE_LIGHTBAR
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(colour);
+            if ps_active {
+                let colour = match ty {
+                    1 => Some([values[0], values[1], values[2]]),
+                    2 => Some(LIGHTBAR_DEFAULT),
+                    _ => None,
+                };
+                if let Some(colour) = colour {
+                    *TITLE_LIGHTBAR
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(colour);
+                }
             }
             continue;
         }
-        let slot = match target {
-            2 => &mut found.left,
-            3 => &mut found.right,
-            _ => continue,
-        };
+        if target != 2 && target != 3 {
+            continue;
+        }
         let Some(effect) = super::ps5_trigger::decode(ty, &values) else {
             continue;
         };
-        // A release is no effect: the pad loop sends the pad its release.
-        let bytes = super::ps5_trigger::encode(effect);
-        *slot = if bytes[0] == 0x05 { [0; 11] } else { bytes };
+        if xbox_active {
+            super::xbox_haptics::set_trigger_effect(feedback, target == 3, effect);
+        }
+        if ps_active {
+            let slot = if target == 2 {
+                &mut found.left
+            } else {
+                &mut found.right
+            };
+            // A release is no effect: the pad loop sends the pad its release.
+            let bytes = super::ps5_trigger::encode(effect);
+            *slot = if bytes[0] == 0x05 { [0; 11] } else { bytes };
+        }
     }
     // Always process lightbar events above, even with feedback muted.
-    let mut hooked = HOOKED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if feedback.allows() {
-        *hooked = found;
+    if ps_active {
+        let mut hooked = HOOKED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if feedback.allows() {
+            *hooked = found;
+        }
     }
 }
 

@@ -16,7 +16,7 @@
 
 ---
 
-**VIctory-MA** runs a supported Xbox Series X|S title's **own x86-64 executable natively on Windows** with zero CPU emulation. It maps the binary directly into the host process, translates Xbox D3D12.X calls to PC DirectX 12, recompiles RDNA2 (GFX10) shaders to PC DXIL on the fly, and pairs native PC mouse/keyboard & DualSense controls with **DLSS (SR / RR / NR / FG / MFG)**, **AMD FSR 3.1 / FSR 4**, **Intel XeSS**, **Reflex 2 Frame Warp**, **DXR Ray Tracing**, **Vice Obsidian F10 UI**, and built-in **VISE v0.7.1** scripting & `.asi` plugin hosting.
+**VIctory-MA** runs a supported Xbox Series X|S title's **own x86-64 executable natively on Windows** with zero CPU emulation. It maps the binary directly into the host process, translates Xbox D3D12.X calls to PC DirectX 12, recompiles RDNA2 (GFX10) shaders to PC DXIL on the fly, and pairs native PC mouse/keyboard & DualSense controls with **DLSS (SR / RR / NR / FG / MFG)**, **AMD FSR 3.1 / FSR 4**, **Intel XeSS**, **Reflex 2 Frame Warp**, **DXR Ray Tracing**, **Vice Obsidian F10 UI**, and built-in **VISE v1.2.2** scripting & `.asi` plugin hosting.
 
 > **Asset & Legal Policy:** This repository and its releases contain **no game files, executables, shaders, or assets**, and no proprietary NVIDIA, AMD, Intel, or VISE binaries. You must supply your own legally obtained dump of the supported Xbox Series build (`v1.0.2.1`). This project is not affiliated with or endorsed by the title's developer/publisher, Microsoft, NVIDIA, AMD, or Intel. See [docs/asset-policy.md](docs/asset-policy.md).
 
@@ -43,7 +43,7 @@
    ```
 3. Double-click `victory.exe` (or run `.\victory.exe play`). If Windows SmartScreen warns on an unsigned binary, choose **More info → Run anyway**.
 
-Required external runtimes (**Microsoft D3D12 Agility SDK 1.620.2**, **NVIDIA Streamline / DLSS**, **AMD FidelityFX**, and **VISE v0.7.1**) are fetched automatically on demand and verified before use. Pass `--no-auto-fetch` or set `VICTORY_NO_AUTO_FETCH=1` to disable auto-fetching.
+Required external runtimes (**Microsoft D3D12 Agility SDK 1.620.2**, **NVIDIA Streamline / DLSS**, **AMD FidelityFX**, and **VISE v1.2.2**) are fetched automatically on demand and verified before use. Pass `--no-auto-fetch` or set `VICTORY_NO_AUTO_FETCH=1` to disable auto-fetching.
 
 <details>
 <summary><strong>Optional setup: relocate cache/saves, multi-GPU selection &amp; BIOS tuning</strong></summary>
@@ -93,8 +93,8 @@ $env:VICTORY_ADAPTER = 'RTX 5070 Ti'   # or 'RX 9070 XT', etc.
 - **Modern Upscaling, Denoising & Frame Generation:** NVIDIA DLSS Super Resolution, **DLSS Ray Reconstruction**, opt-in **DLSS 5 Neural Rendering**, **Streamline DLSS FG / MFG**, **NVIDIA Reflex**, experimental **Reflex 2 Frame Warp**, **AMD FSR 3.1 / FSR 4 + FSR FG**, and **Intel XeSS + XeSS FG / XeLL**.
 - **Hardware Ray Tracing & HDR10:** Hooked DXR Tier 1.1 / 1.2 acceleration-structure builder with persistent BLAS packed-index caching, compaction, cross-queue synchronization, and native BT.2020 PQ **HDR10** output.
 - **Live World, Camera & Ultrawide Controls:** Adjust **Draw Distance Scale**, **Crowd Density** (`0%–150%`), **Traffic Density** (`0%–150%`), **Frame-Rate Cap**, **Screen Effects** (rain fix, vignette, aim vignette, dark edges, depth of field, heat haze), live **First-Person Camera (`F7`)** with **First-Person FOV**, and native **Ultrawide / 16:10** resolutions (`3440x1440`, `2560x1600`, `3840x2400`, etc.).
-- **Native PC Input & PlayStation DualSense:** 1:1 raw mouse aiming with live sensitivity hotkeys (`[` / `]`), interactive world-map mouse, keyboard driving, live key rebinding in **F10 → Controls** (`bindings.ini`), DualSense adaptive triggers & audio haptics, and dynamic Xbox / PlayStation / Keyboard button prompts.
-- **Integrated VISE v0.7.1 Script Extender:** Automatic installation, lifecycle hosting, `.asi` plugin & `.luau` script management (`victory.exe vise ...`), and clean input-capture bridging so mod menus never leak controls into gameplay.
+- **Native PC Input, DualSense & Advanced Xbox Haptics:** 1:1 raw mouse aiming with live sensitivity hotkeys (`[` / `]`), interactive world-map mouse, keyboard driving, live key rebinding in **F10 → Controls** (`bindings.ini`), DualSense adaptive triggers & USB audio haptics, native 4-motor Xbox Impulse Triggers (`Windows.Gaming.Input`) with `PadHaptics` + trigger-effect tactile synthesis, and dynamic Xbox / PlayStation / Keyboard button prompts.
+- **Integrated VISE v1.2.2 Script Extender:** Automatic installation, lifecycle hosting, `.asi` plugin & `.luau` script management (`victory.exe vise ...`), and clean input-capture bridging so mod menus never leak controls into gameplay.
 
 <details>
 <summary><strong>Under the hood: GPU, shader translator, VRAM, CPU &amp; DirectStorage engineering</strong></summary>
@@ -136,10 +136,10 @@ See [docs/controls-and-input.md](docs/controls-and-input.md) for full mouse/keyb
 
 ## VISE Script Extender & Mods
 
-VIctory-MA natively integrates **[VISE v0.7.1](https://github.com/letilav0/VISE/releases/tag/v0.7.1)** for `.asi` native plugins and `.luau` scripts (downloaded on demand with SHA-256 verification into `%LOCALAPPDATA%\victory\vise`):
+VIctory-MA natively integrates **[VISE v1.2.2](https://github.com/letilav0/VISE/releases/tag/v1.2.2)** for `.asi` native plugins and `.luau` scripts (downloaded on demand with SHA-256 verification into `%LOCALAPPDATA%\victory\vise`):
 
 ```powershell
-.\victory.exe get-vise                         # Install or verify VISE v0.7.1
+.\victory.exe get-vise                         # Install or verify VISE v1.2.2
 .\victory.exe vise status                      # Show version, active plugins & scripts
 .\victory.exe vise plugins                     # List .asi plugins
 .\victory.exe vise scripts                     # List .luau scripts
@@ -159,8 +159,8 @@ Drop custom `.asi` plugins into `%LOCALAPPDATA%\victory\vise\plugins\` and `.lua
 | `victory.exe` / `victory.exe play [EXE]` | Launch the title with automatic game discovery, runtime setup, and VISE hosting (`--series-s`, `--res`, `--dlss`, `--upscaler`, `--fg-type`, `--framegen`, `--fps`, `--no-vise`, `--no-auto-fetch`) |
 | `victory.exe run <exe> --execute` | Run with explicit low-level options (`--console series-s\|series-x`, `--card-budget <MB>`, `--stream-budget <MB>`) |
 | `victory.exe nv-profile [--status \| --mb 512\|1024\|2048 \| --remove]` | Inspect, set, or reset NVIDIA's driver shader heap (`0x001ABC0F`; Admin required to write; alias `nvprofile`) |
-| `victory.exe get-dlss` / `get-fsr` / `get-d3d12` / `get-mfg` / `get-vise` | Download and verify NVIDIA DLSS/Streamline, AMD FSR 3/4, D3D12 Agility SDK 1.620.2, MFG Unlocker, or VISE v0.7.1 |
-| `victory.exe vise <status\|install\|enable\|disable\|plugins\|scripts\|toggle-plugin\|toggle-script\|uninstall>` | Manage the integrated VISE v0.7.1 runtime, `.asi` plugins, and `.luau` scripts |
+| `victory.exe get-dlss` / `get-fsr` / `get-d3d12` / `get-mfg` / `get-vise` | Download and verify NVIDIA DLSS/Streamline, AMD FSR 3/4, D3D12 Agility SDK 1.620.2, MFG Unlocker, or VISE v1.2.2 |
+| `victory.exe vise <status\|install\|enable\|disable\|plugins\|scripts\|toggle-plugin\|toggle-script\|uninstall>` | Manage the integrated VISE v1.2.2 runtime, `.asi` plugins, and `.luau` scripts |
 | `victory.exe prepare-shaders` / `preload` | Pre-warm the gameplay shader cache offline using the host device's exact cache key |
 | `victory.exe clear-shaders` | Clear cached translated shaders and compiled D3D12 pipeline blobs |
 | `victory.exe config` | Print resolved `game_dir`, `cache_dir`, and `data_dir` paths |

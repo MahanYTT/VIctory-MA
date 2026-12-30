@@ -436,6 +436,16 @@ fn apply_backed_env(cmd: &mut Command, cfg: &DeckConfig) {
     if let Some(overlay) = extra_trimmed(cfg, "perfOverlay").and_then(map_perf_overlay) {
         cmd.env("VICTORY_PERF_OVERLAY", overlay);
     }
+    if !cfg.rpc_discord_enabled {
+        cmd.env("VICTORY_DISCORD_RPC", "0");
+    }
+    if !cfg.rpc_show_buttons {
+        cmd.env("VICTORY_DISCORD_BUTTONS", "0");
+    }
+    let app_id = cfg.rpc_discord_app_id.trim();
+    if !app_id.is_empty() {
+        cmd.env("VICTORY_DISCORD_APP_ID", app_id);
+    }
 }
 
 /// Runs `victory.exe nv-profile --mb 2048 --allow-existing-profile` elevated via UAC,

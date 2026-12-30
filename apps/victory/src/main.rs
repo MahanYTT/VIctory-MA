@@ -14,6 +14,7 @@ mod agility;
 mod census;
 mod constant_heap;
 mod copyback;
+mod discord_rpc;
 mod first_person_fov;
 mod first_person_suite;
 mod heap_events;
@@ -367,9 +368,9 @@ enum Command {
     GetD3d12,
     /// Download MFG Unlocker into `%LOCALAPPDATA%\victory\mfg-unlocker`.
     GetMfg,
-    /// Download and verify VISE v0.7.1 into `%LOCALAPPDATA%\victory\vise`.
+    /// Download and verify VISE v1.2.2 into `%LOCALAPPDATA%\victory\vise`.
     GetVise,
-    /// Manage the integrated VISE v0.7.1 script extender (status, plugins, Luau scripts, enable/disable).
+    /// Manage the integrated VISE v1.2.2 script extender (status, plugins, Luau scripts, enable/disable).
     Vise {
         #[command(subcommand)]
         action: vise::ViseAction,

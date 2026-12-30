@@ -4,7 +4,7 @@
 //! Legcord, WebCord, Flatpak, and Snap socket paths so every Discord-compatible
 //! client works simultaneously without external crates.
 
-use crate::{REPO_URL, RpcConfig, RpcSnapshot};
+use crate::{DEFAULT_LARGE_IMAGE, DOWNLOAD_URL, RpcConfig, RpcSnapshot};
 use serde_json::{Value, json};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
@@ -328,15 +328,21 @@ pub fn build_activity(snap: &RpcSnapshot, cfg: &RpcConfig) -> Value {
         act.insert("timestamps".into(), json!({ "start": snap.started_unix }));
     }
 
-    let large_img = if cfg.large_image.trim().is_empty() {
-        "logo"
-    } else {
-        cfg.large_image.trim()
+    let large_img = {
+        let trimmed = cfg.large_image.trim();
+        if trimmed.is_empty() || trimmed == "logo" {
+            DEFAULT_LARGE_IMAGE
+        } else {
+            trimmed
+        }
     };
     let large_text = if snap.preset.trim().is_empty() {
-        sanitize_text(&format!("VIctory-MA · {}", snap.console))
+        sanitize_text(&format!("Grand Theft Auto VI · VIctory-MA · {}", snap.console))
     } else {
-        sanitize_text(&format!("{} · {}", snap.console, snap.preset))
+        sanitize_text(&format!(
+            "Grand Theft Auto VI · VIctory-MA · {} ({})",
+            snap.console, snap.preset
+        ))
     };
 
     let mut assets = serde_json::Map::new();
@@ -348,7 +354,7 @@ pub fn build_activity(snap: &RpcSnapshot, cfg: &RpcConfig) -> Value {
         act.insert(
             "buttons".into(),
             json!([
-                { "label": "Get VIctory-MA", "url": REPO_URL }
+                { "label": "Download VIctory-MA", "url": DOWNLOAD_URL }
             ]),
         );
     }
@@ -377,7 +383,7 @@ mod tests {
     #[test]
     fn activity_respects_gpu_description_and_github_button_flags() {
         let snap = RpcSnapshot {
-            details: "Playing VIctory-MA".into(),
+            details: "Playing GTA 6 with VIctory-MA".into(),
             gpu: "RTX 4070".into(),
             ..Default::default()
         };
@@ -390,7 +396,9 @@ mod tests {
         let act = build_activity(&snap, &cfg);
         assert!(act["details"].as_str().unwrap().contains("RTX 4070"));
         assert!(!act["assets"]["large_text"].as_str().unwrap().contains("RTX 4070"));
-        assert_eq!(act["buttons"][0]["url"].as_str(), Some(REPO_URL));
+        assert_eq!(act["assets"]["large_image"].as_str(), Some(DEFAULT_LARGE_IMAGE));
+        assert_eq!(act["buttons"][0]["label"].as_str(), Some("Download VIctory-MA"));
+        assert_eq!(act["buttons"][0]["url"].as_str(), Some(DOWNLOAD_URL));
 
         cfg.show_gpu = false;
         cfg.show_buttons = false;
