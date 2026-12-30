@@ -7402,7 +7402,11 @@ impl<'a> Lower<'a> {
             return self.s.m.i32(Self::f32_to_f16_rdna2(val, rtz));
         }
         let c = self.cur;
-        if self.fast_fp() {
+        // `legacyF32ToF16` rounds to nearest: a finite value at or past 65520
+        // becomes infinity, where round-toward-zero packing (`v_cvt_pkrtz`)
+        // gives 65504. HDR colours that large then bloom into white blobs, so
+        // `rtz` keeps the exact sequence below.
+        if self.fast_fp() && !rtz {
             return self
                 .s
                 .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);
@@ -16912,10 +16916,9 @@ impl<'a> Lower<'a> {
             let f = self.fsrc(inst, 0)?;
             return float_result(self, f);
         }
-        let skip_zero_sign = {
-            let (b, i) = self.cur_site;
-            v.clamp || self.shared.fp_clean.dst_no_zero_sign(b, i)
-        };
+        // `fp_clean`'s zero-sign facts describe f32 sign bit 31, not a half's
+        // bit 15: only a clamp makes the sign of a half zero irrelevant here.
+        let skip_zero_sign = v.clamp;
         if float2.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
             let r = match name {

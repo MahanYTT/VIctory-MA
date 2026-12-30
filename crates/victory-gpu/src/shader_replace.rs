@@ -2633,6 +2633,21 @@ mod tests {
     }
 
     #[test]
+    fn submerged_water_volumetrics_take_wave_numbers_from_a_counter() {
+        // The underwater and surfacing white-out (v2026.12.27 to .29): these programs' group
+        // meetings had each wave's slot computed as `SV_GroupIndex / WaveGetLaneCount()`,
+        // which D3D does not promise, and their copies' setup skipped on idle lanes. The
+        // Dec 19 forms number waves by an atomic and set up every lane.
+        for (name, src) in [
+            ("926c46bab3b86bd6", include_str!("../../../shaders/replace/926c46bab3b86bd6.compute.hlsl")),
+            ("a10179ab7eda0dc3", include_str!("../../../shaders/replace/a10179ab7eda0dc3.compute.hlsl")),
+        ] {
+            assert!(src.contains("InterlockedAdd(g_count, 1u, first)"), "{name}: wave number from a counter");
+            assert!(!src.contains("wave_id = idx / lane_count"), "{name}: no wave number from the lane index");
+        }
+    }
+
+    #[test]
     fn sharp_sun_shadows_aliases_reduced_rate_variants_to_full_rate_and_updates_manifest() {
         let mut files = std::collections::HashMap::new();
         files.insert(super::SUN_SHADOW_TILED_1RPP, test_file(10));

@@ -137,31 +137,18 @@ struct Volume { float3 a, b, c; float4 d, e; };
 float lo16(uint w) { return f16tof32(w & 0xFFFFu); }
 float hi16(uint w) { return f16tof32(w >> 16u); }
 
-// Record r: its 11 dwords at byte 44 r (0x488-0x490, 0xacc-0xb1c), vectorized to 3 loads.
+// Record r: its 11 dwords at byte 44 r (0x488-0x490, 0xacc-0xb1c).
 Volume load_volume(ByteAddressBuffer records, uint shift, uint r)
 {
-    uint base = r * RECORD_BYTES;
-    uint4 p0 = records.Load4(shifted(base, shift));
-    uint4 p1 = records.Load4(shifted(base + 16u, shift));
-    uint3 p2 = records.Load3(shifted(base + 32u, shift));
+    uint w[11];
+    [unroll] for (uint i = 0u; i < 11u; ++i) w[i] = records.Load(shifted(r * RECORD_BYTES + 4u * i, shift));
     Volume v;
-    v.a = float3(hi16(p1.y), lo16(p1.y), asfloat(p1.z));
-    v.b = float3(hi16(p1.w), lo16(p1.w), asfloat(p2.x));
-    v.c = float3(hi16(p2.y), lo16(p2.y), asfloat(p2.z));
-    v.d = float4(hi16(p0.x), hi16(p0.y), hi16(p0.z), asfloat(p0.w));
-    v.e = float4(lo16(p0.x), lo16(p0.y), lo16(p0.z), asfloat(p1.x));
+    v.a = float3(hi16(w[5]), lo16(w[5]), asfloat(w[6]));
+    v.b = float3(hi16(w[7]), lo16(w[7]), asfloat(w[8]));
+    v.c = float3(hi16(w[9]), lo16(w[9]), asfloat(w[10]));
+    v.d = float4(hi16(w[0]), hi16(w[1]), hi16(w[2]), asfloat(w[3]));
+    v.e = float4(lo16(w[0]), lo16(w[1]), lo16(w[2]), asfloat(w[4]));
     return v;
-}
-
-// Mode 2 only needs the 2D planes (dwords 5..10 at +20..+43), skipping 45% of record bandwidth.
-void load_volume_2d(ByteAddressBuffer records, uint shift, uint r, out float3 a, out float3 b, out float3 c)
-{
-    uint base = r * RECORD_BYTES + 20u;
-    uint4 p0 = records.Load4(shifted(base, shift));
-    uint2 p1 = records.Load2(shifted(base + 16u, shift));
-    a = float3(hi16(p0.x), lo16(p0.x), asfloat(p0.y));
-    b = float3(hi16(p0.z), lo16(p0.z), asfloat(p0.w));
-    c = float3(hi16(p1.x), lo16(p1.x), asfloat(p1.y));
 }
 
 // A plane in x and y at (x, y): fma(a, x, legacy(b, y)) + c (0x5a8-0x638, 0xc18-0xcac).
@@ -242,13 +229,12 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
                 for (uint rec = 0u;;)
                 {
                     ++rec;                                      // 0xac0, 0xbe4
-                    float3 va, vb, vc;
-                    load_volume_2d(records, rs, rec, va, vb, vc);
-                    in00 |= sign_all(plane2(va, minx, miny), plane2(vb, minx, miny), plane2(vc, minx, miny));
-                    in10 |= sign_all(plane2(va, maxx, miny), plane2(vb, maxx, miny), plane2(vc, maxx, miny));
-                    in01 |= sign_all(plane2(va, minx, maxy), plane2(vb, minx, maxy), plane2(vc, minx, maxy));
-                    in11 |= sign_all(plane2(va, maxx, maxy), plane2(vb, maxx, maxy), plane2(vc, maxx, maxy));
-                    if ((in00 & in10 & in01 & in11) != 0u || rec == count) break;
+                    Volume v = load_volume(records, rs, rec);   // 0xacc-0xb80
+                    in00 |= sign_all(plane2(v.a, minx, miny), plane2(v.b, minx, miny), plane2(v.c, minx, miny));
+                    in10 |= sign_all(plane2(v.a, maxx, miny), plane2(v.b, maxx, miny), plane2(v.c, maxx, miny));
+                    in01 |= sign_all(plane2(v.a, minx, maxy), plane2(v.b, minx, maxy), plane2(v.c, minx, maxy));
+                    in11 |= sign_all(plane2(v.a, maxx, maxy), plane2(v.b, maxx, maxy), plane2(v.c, maxx, maxy));
+                    if (rec == count) break;                    // 0xd00
                 }
             }
             bool all = in00 != 0u && in10 != 0u && in01 != 0u && in11 != 0u;
@@ -314,11 +300,10 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
                 for (uint rec = 0u;;)
                 {
                     Volume v = load_volume(records, rs, rec + 1u);  // 0x478-0x4f4
-                    uint in2_xy[4];
-                    in2_xy[0] = sign_all(plane2(v.a, minx, miny), plane2(v.b, minx, miny), plane2(v.c, minx, miny));
-                    in2_xy[1] = sign_all(plane2(v.a, maxx, miny), plane2(v.b, maxx, miny), plane2(v.c, maxx, miny));
-                    in2_xy[2] = sign_all(plane2(v.a, minx, maxy), plane2(v.b, minx, maxy), plane2(v.c, minx, maxy));
-                    in2_xy[3] = sign_all(plane2(v.a, maxx, maxy), plane2(v.b, maxx, maxy), plane2(v.c, maxx, maxy));
+                    float a00 = plane2(v.a, minx, miny), b00 = plane2(v.b, minx, miny), c00 = plane2(v.c, minx, miny);
+                    float a10 = plane2(v.a, maxx, miny), b10 = plane2(v.b, maxx, miny), c10 = plane2(v.c, maxx, miny);
+                    float a01 = plane2(v.a, minx, maxy), b01 = plane2(v.b, minx, maxy), c01 = plane2(v.c, minx, maxy);
+                    float a11 = plane2(v.a, maxx, maxy), b11 = plane2(v.b, maxx, maxy), c11 = plane2(v.c, maxx, maxy);
                     // 0x63c-0xa0c: corner k at (k & 1 ? max x : min x, k & 2 ? max y : min y,
                     // min z + (k & 4 ? max z - min z : 0)).
                     [unroll] for (uint k = 0u; k < 8u; ++k)
@@ -326,12 +311,15 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
                         float z = (((k >> 2u) & 1u) != 0u ? dz : 0.0f) + minz;
                         float x = (k & 1u) != 0u ? maxx : minx;
                         float y = (k & 2u) != 0u ? maxy : miny;
+                        uint in2 = (k & 3u) == 0u ? sign_all(a00, b00, c00)
+                                 : (k & 3u) == 1u ? sign_all(a10, b10, c10)
+                                 : (k & 3u) == 2u ? sign_all(a01, b01, c01)
+                                 : sign_all(a11, b11, c11);
                         uint in3 = (asuint(plane3(v.d, x, y, z)) & asuint(plane3(v.e, x, y, z))) >> 31u;
-                        inside[k] |= in2_xy[k & 3u] & in3;
+                        inside[k] |= in2 & in3;
                     }
                     ++rec;                                      // 0xa10
-                    if ((inside[0] & inside[1] & inside[2] & inside[3]
-                       & inside[4] & inside[5] & inside[6] & inside[7]) != 0u || rec == count) break;
+                    if (rec == count) break;                    // 0xa14
                 }
             }
             bool all = true, none = true;
@@ -340,23 +328,11 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
         }
     }
 
-    // 0xf68-0xfb0: wave-aggregated append (up to 32x fewer global UAV atomics).
+    // 0xf68-0xfb0: the append.
     uint ae = table_entry(0x20u);                                // 0xf68
     RWByteAddressBuffer args = ResourceDescriptorHeap[min(ae, NULL_SLOT)];
-    uint ae_shift = view_shift(ae);
-    uint old = 0u;
-    [unroll] for (uint c_ = 0u; c_ < 3u; ++c_)
-    {
-        bool match = (cls == c_);
-        uint n = WaveActiveCountBits(match);
-        if (n != 0u)
-        {
-            uint base = 0u;
-            if (WaveIsFirstLane()) args.InterlockedAdd((c_ << 6u) + ae_shift, n, base);
-            base = WaveReadLaneFirst(base);
-            if (match) old = base + WavePrefixCountBits(match);
-        }
-    }
+    uint old;
+    args.InterlockedAdd((cls << 6u) + view_shift(ae), 1u, old);
     RWBuffer<float4> list = ResourceDescriptorHeap[min(table_entry(0x40u), NULL_SLOT)];   // 0xf78
     list[min(cb1.z * cls + old, MAX_ELEMENT)] = asfloat((ty << 16u) | tx).xxxx;
 }

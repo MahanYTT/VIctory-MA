@@ -13005,9 +13005,11 @@ impl Module {
                             } else {
                                 match &self.insts[id as usize].op {
                                     Op::Bin(Bin::SDiv | Bin::UDiv | Bin::URem, ..) => 3,
-                                    Op::Call(f, _) => {
+                                    Op::Call(f, args) => {
                                         let name = self.funcs[*f as usize].name.as_str();
-                                        if name.starts_with("dx.op.unary.") {
+                                        if self.is_derivative_call(*f, args) {
+                                            0
+                                        } else if name.starts_with("dx.op.unary.") {
                                             2
                                         } else if name.starts_with("dx.op.cbufferLoadLegacy.")
                                             && !self.is_const_cbuf_load(id)
@@ -13175,17 +13177,22 @@ impl Module {
                 uses[u as usize] += 1;
             }
         }
-        let is_safe_passthrough = |id: u32, insts: &[Inst], funcs: &[Func]| -> bool {
+        let is_derivative = |args: &[V], consts: &[(Ty, Const)]| -> bool {
+            matches!(args.first(), Some(V::Const(k))
+                if matches!(consts.get(*k as usize), Some((_, Const::Int(code))) if (83..=86).contains(code)))
+        };
+        let is_safe_passthrough = |id: u32, insts: &[Inst], funcs: &[Func], consts: &[(Ty, Const)]| -> bool {
             match &insts[id as usize].op {
-                Op::Call(f, _) => {
+                Op::Call(f, args) => {
                     if effect(&funcs[*f as usize]) != Effect::Pure {
                         return false;
                     }
                     let name = funcs[*f as usize].name.as_str();
                     let short = name.strip_prefix("dx.op.").unwrap_or(name);
-                    // Pure lane-local math intrinsics only (derivatives have Effect::Lanes
-                    // so Effect::Pure already excludes them; also exclude handles & cbuffer loads).
-                    (short.starts_with("unary.") && !short.contains("deriv"))
+                    // Pure lane-local math intrinsics only. Screen-space derivatives
+                    // (`dx.op.unary.f32` opcodes 83..=86) are `ReadNone` too, but read
+                    // the quad's other lanes: a select pushed into one changes them.
+                    (short.starts_with("unary.") && !is_derivative(args, consts))
                         || short.starts_with("unaryBits.")
                         || short.starts_with("binary.")
                         || short.starts_with("tertiary.")
@@ -13336,7 +13343,7 @@ impl Module {
                     };
                     if uses[u as usize] != 1
                         || seen_gen[u as usize] == stamp
-                        || !is_safe_passthrough(u, &self.insts, &self.funcs)
+                        || !is_safe_passthrough(u, &self.insts, &self.funcs, &self.consts)
                     {
                         continue;
                     }
@@ -20388,6 +20395,37 @@ mod pr3145_tests {
                 "dead inner select must not rewrite shared bitcast operand to false arm"
             );
         }
+    }
+
+    #[test]
+    fn narrow_guarded_selects_keeps_selects_feeding_derivatives() {
+        // `outer = select(c, ddx(select(c, x, y)), z)`: the inner select cannot be
+        // narrowed to `x` through the derivative. `DerivCoarseX` (opcode 83) reads
+        // the quad's other lanes, whose `c` may be false, so it must still see `y`
+        // there. Its function is `dx.op.unary.f32`: no "deriv" in the name.
+        let Kit { mut m, b: entry, pure: _, reads, writes } = kit();
+        let f32t = m.float();
+        let i32t = m.int(32);
+        let (k0, k1, k2) = (m.i32(0), m.i32(1), m.i32(2));
+        let c_src = m.call(entry, reads, vec![k0, k0]);
+        let x_i = m.call(entry, reads, vec![k1, k1]);
+        let y_i = m.call(entry, reads, vec![k2, k2]);
+        let c = m.cmp(entry, pred::NE, c_src, k0);
+        let x = m.cast(entry, Cast::Bitcast, x_i, f32t);
+        let y = m.cast(entry, Cast::Bitcast, y_i, f32t);
+        let inner = m.select(entry, c, x, y);
+        let ddx = m.emit_dx_op(entry, "unary.f32", Attr::ReadNone, f32t, 83, &[inner]);
+        let zf = m.f32(0);
+        let outer = m.select(entry, c, ddx, zf);
+        let out = m.cast(entry, Cast::Bitcast, outer, i32t);
+        m.call(entry, writes, vec![out, k0]);
+        m.terminate(entry, Term::Ret);
+
+        m.narrow_guarded_selects();
+
+        let V::Inst(d) = ddx else { panic!("derivative is an instruction") };
+        let Op::Call(_, args) = &m.insts[d as usize].op else { panic!("derivative is a call") };
+        assert_eq!(args.last().copied(), Some(inner), "the derivative must keep reading the select");
     }
 
     #[test]
