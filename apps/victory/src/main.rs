@@ -43,6 +43,7 @@ mod translate;
 mod tupdate;
 mod vise;
 mod visual_fixes;
+mod water_pace;
 mod weather;
 
 use std::path::PathBuf;
