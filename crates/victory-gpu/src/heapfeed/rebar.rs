@@ -4,15 +4,26 @@
 //! Writes announced fed-heap bytes straight into persistently mapped ReBAR
 //! VRAM with zero global mutex, zero staging copies, and zero copy-queue sync:
 //! - Writes `< 256 B` buffer in a per-thread 16 KiB write-back [`CoalesceBuf`]
-//!   coordinated across threads by a 4 KiB `PAGE_OWNER` hash directory so
-//!   overlapping cross-thread writes preserve exact happens-before order.
-//! - Writes `>= 256 B` flush any colliding 4 KiB page slots, enter a sharded
+//!   coordinated across threads by the [`OWNER`] directory of 256-byte
+//!   granules, so overlapping cross-thread writes preserve exact
+//!   happens-before order.
+//! - Writes `>= 256 B` flush the slots that own any of their granules, enter a sharded
 //!   2-slot atomic in-flight epoch, and copy directly to ReBAR VRAM; the
 //!   `SeqCst` atomic decrement on exit drains x86-64 Write-Combining buffers.
 //! - `HostList::close()` calls [`flush_current_thread`] so recording threads
 //!   drain their small-write rings in parallel, and `heapfeed::cut()` calls
 //!   [`sync_before_submit`] right before `ExecuteCommandLists` to flush any
 //!   remaining thread slots and wait for prior-epoch direct writes.
+//!
+//! Why the granules are that small: all recording threads take their constants
+//! from the title's one frame heap, piece after piece, so a page of 4 KiB holds
+//! the pieces of several threads at a time. With an owner per page (until 31 Dec
+//! 2026) an announcement that met another thread's page wrote out that thread's
+//! whole buffer under its lock and made it wait there: 0.8 of a core on an
+//! eight-core processor went into [`written`], [`flush_slot`] and the waiting.
+//! Constants lie 256 bytes apart (the console's and D3D12's rule for a constant
+//! buffer), so threads hardly ever meet in a granule of that size, and where two
+//! do write the same bytes they still meet as before.
 
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -172,20 +183,29 @@ fn wait_in_flight(slot: usize) {
 const COALESCE_MAX: usize = 256;
 const COALESCE_CAP: usize = 16 * 1024;
 const COALESCE_MAX_RUNS: usize = 64;
-const COALESCE_MAX_PAGES: usize = 128;
+/// Granules a buffer can own: those its bytes fill, and one more at each end of a run.
+const COALESCE_MAX_GRANULES: usize = COALESCE_CAP / GRANULE + 2 * COALESCE_MAX_RUNS;
 const MAX_COALESCE_SLOTS: usize = 64;
 const NO_COALESCE_SLOT: usize = usize::MAX;
-const PAGE_BUCKETS: usize = 32768;
-const PAGE_SHIFT: usize = 12;
+const GRANULE_SHIFT: usize = 8;
+/// A buffered write is shorter ([`COALESCE_MAX`]), so it lies in two at most.
+const GRANULE: usize = 1 << GRANULE_SHIFT;
+const _: () = assert!(COALESCE_MAX <= GRANULE);
+/// As many as a `u16` names. Neighbours are spread far apart by the hash, and a
+/// run of them meets no bucket twice before most are taken.
+const BUCKETS: usize = 1 << 16;
+/// The longest direct write whose granules are looked up one by one; a longer
+/// one has every buffer written out.
+const LOOKED_UP_MOST: usize = 256 * 1024;
 
 #[inline]
-fn hash_page(page: usize) -> usize {
-    ((page as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 49) as usize
+fn hash_granule(granule: usize) -> usize {
+    ((granule as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 48) as usize
 }
 
 #[inline]
-fn page_bucket(vram_off: usize) -> usize {
-    hash_page(vram_off >> PAGE_SHIFT)
+fn bucket(vram_off: usize) -> usize {
+    hash_granule(vram_off >> GRANULE_SHIFT)
 }
 
 /// Lightweight per-slot lock (uncontended inline CAS, condvar slow path).
@@ -292,9 +312,9 @@ struct CoalesceBuf {
     heap_stop: usize,
     data_used: usize,
     run_count: usize,
-    owned_pages_len: usize,
+    owned_len: usize,
     runs: [CoalesceRun; COALESCE_MAX_RUNS],
-    owned_pages: [u16; COALESCE_MAX_PAGES],
+    owned: [u16; COALESCE_MAX_GRANULES],
     data: [u8; COALESCE_CAP],
 }
 
@@ -306,9 +326,9 @@ impl CoalesceBuf {
             heap_stop: 0,
             data_used: 0,
             run_count: 0,
-            owned_pages_len: 0,
+            owned_len: 0,
             runs: [CoalesceRun::EMPTY; COALESCE_MAX_RUNS],
-            owned_pages: [0; COALESCE_MAX_PAGES],
+            owned: [0; COALESCE_MAX_GRANULES],
             data: [0; COALESCE_CAP],
         }
     }
@@ -334,29 +354,29 @@ impl CoalesceBuf {
 
     #[inline]
     fn can_fit(&self, vram_off: usize, n: usize, p0: usize, p1: usize, my_tid: u8) -> bool {
-        let new_pages = usize::from(PAGE_OWNER[p0].load(Ordering::Relaxed) != my_tid)
-            + usize::from(p1 != p0 && PAGE_OWNER[p1].load(Ordering::Relaxed) != my_tid);
-        if self.owned_pages_len + new_pages > COALESCE_MAX_PAGES {
+        let more = usize::from(OWNER[p0].load(Ordering::Relaxed) != my_tid)
+            + usize::from(p1 != p0 && OWNER[p1].load(Ordering::Relaxed) != my_tid);
+        if self.owned_len + more > COALESCE_MAX_GRANULES {
             return false;
         }
         self.can_fit_data(vram_off, n)
     }
 
     #[inline]
-    fn record_owned_page(&mut self, bucket: u16) {
-        debug_assert!(self.owned_pages_len < COALESCE_MAX_PAGES);
-        self.owned_pages[self.owned_pages_len] = bucket;
-        self.owned_pages_len += 1;
+    fn record_owned(&mut self, bucket: u16) {
+        debug_assert!(self.owned_len < COALESCE_MAX_GRANULES);
+        self.owned[self.owned_len] = bucket;
+        self.owned_len += 1;
     }
 
     #[inline]
-    fn release_owned_pages(&mut self, my_tid: u8) {
-        for i in 0..self.owned_pages_len {
-            let bucket = self.owned_pages[i] as usize;
-            debug_assert_eq!(PAGE_OWNER[bucket].load(Ordering::Relaxed), my_tid);
-            PAGE_OWNER[bucket].store(0, Ordering::Release);
+    fn release_owned(&mut self, my_tid: u8) {
+        for i in 0..self.owned_len {
+            let bucket = self.owned[i] as usize;
+            debug_assert_eq!(OWNER[bucket].load(Ordering::Relaxed), my_tid);
+            OWNER[bucket].store(0, Ordering::Release);
         }
-        self.owned_pages_len = 0;
+        self.owned_len = 0;
     }
 
     #[inline]
@@ -468,7 +488,9 @@ static COALESCE_SLOTS: [CoalesceSlot; MAX_COALESCE_SLOTS] =
     [const { CoalesceSlot::new() }; MAX_COALESCE_SLOTS];
 static SLOT_ALLOCATED: AtomicU64 = AtomicU64::new(0);
 static COALESCE_PENDING: AtomicU64 = AtomicU64::new(0);
-static PAGE_OWNER: [AtomicU8; PAGE_BUCKETS] = [const { AtomicU8::new(0) }; PAGE_BUCKETS];
+/// Whose buffer holds bytes of the granules that fall on a bucket: the slot's
+/// index and one, or 0 for nobody's.
+static OWNER: [AtomicU8; BUCKETS] = [const { AtomicU8::new(0) }; BUCKETS];
 
 #[cold]
 #[inline(never)]
@@ -542,7 +564,7 @@ fn my_coalesce_slot_if_assigned() -> usize {
 fn flush_slot_locked(slot_idx: usize, buf: &mut CoalesceBuf) {
     let my_tid = (slot_idx + 1) as u8;
     if buf.run_count == 0 {
-        buf.release_owned_pages(my_tid);
+        buf.release_owned(my_tid);
         return;
     }
     let mapped = buf.mapped_base as *mut u8;
@@ -559,7 +581,7 @@ fn flush_slot_locked(slot_idx: usize, buf: &mut CoalesceBuf) {
         }
     });
     drop(_guard);
-    buf.release_owned_pages(my_tid);
+    buf.release_owned(my_tid);
     COALESCE_PENDING.fetch_and(!(1u64 << slot_idx), Ordering::Release);
 }
 
@@ -600,15 +622,15 @@ fn flush_overlapping_slots(off: usize, len: usize) {
     if len == 0 {
         return;
     }
-    let first_page = off >> PAGE_SHIFT;
-    let last_page = off.saturating_add(len - 1) >> PAGE_SHIFT;
-    if last_page - first_page + 1 > 64 {
+    if len > LOOKED_UP_MOST {
         flush_all_coalesce();
         return;
     }
+    let first = off >> GRANULE_SHIFT;
+    let last = off.saturating_add(len - 1) >> GRANULE_SHIFT;
     let mut flushed_mask = 0u64;
-    for page in first_page..=last_page {
-        let owner = PAGE_OWNER[hash_page(page)].load(Ordering::Acquire);
+    for granule in first..=last {
+        let owner = OWNER[hash_granule(granule)].load(Ordering::Acquire);
         if owner != 0 {
             let slot = (owner - 1) as usize;
             let bit = 1u64 << slot;
@@ -634,8 +656,8 @@ fn try_coalesce_rebar(
     }
     let my_tid = (slot_idx + 1) as u8;
     let vram_off = a - start;
-    let p0 = page_bucket(vram_off);
-    let p1 = page_bucket(vram_off + n - 1);
+    let p0 = bucket(vram_off);
+    let p1 = bucket(vram_off + n - 1);
     for _ in 0..4 {
         let mut buf = COALESCE_SLOTS[slot_idx].lock();
         if buf.run_count > 0
@@ -646,14 +668,14 @@ fn try_coalesce_rebar(
         if buf.run_count > 0 && !buf.can_fit(vram_off, n, p0, p1, my_tid) {
             flush_slot_locked(slot_idx, &mut buf);
         }
-        let o0 = PAGE_OWNER[p0].load(Ordering::Acquire);
+        let o0 = OWNER[p0].load(Ordering::Acquire);
         if o0 != 0 && o0 != my_tid {
             drop(buf);
             flush_slot((o0 - 1) as usize);
             continue;
         }
         let o1 = if p1 != p0 {
-            PAGE_OWNER[p1].load(Ordering::Acquire)
+            OWNER[p1].load(Ordering::Acquire)
         } else {
             o0
         };
@@ -663,8 +685,8 @@ fn try_coalesce_rebar(
             continue;
         }
         if o0 == 0 {
-            match PAGE_OWNER[p0].compare_exchange(0, my_tid, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => buf.record_owned_page(p0 as u16),
+            match OWNER[p0].compare_exchange(0, my_tid, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => buf.record_owned(p0 as u16),
                 Err(other) => {
                     drop(buf);
                     if other != 0 && other != my_tid {
@@ -675,11 +697,11 @@ fn try_coalesce_rebar(
             }
         }
         if p1 != p0 && o1 == 0 {
-            match PAGE_OWNER[p1].compare_exchange(0, my_tid, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => buf.record_owned_page(p1 as u16),
+            match OWNER[p1].compare_exchange(0, my_tid, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => buf.record_owned(p1 as u16),
                 Err(other) => {
                     if buf.run_count == 0 {
-                        buf.release_owned_pages(my_tid);
+                        buf.release_owned(my_tid);
                     }
                     drop(buf);
                     if other != 0 && other != my_tid {
@@ -717,6 +739,15 @@ fn direct_write_rebar(start: usize, mapped_base: usize, a: usize, n: usize) {
     // ReBAR `GPU_UPLOAD` VRAM and `start <= a < a + n <= stop`.
     let dst = unsafe { (mapped_base as *mut u8).add(a - start) };
     super::take(a, dst, n);
+}
+
+/// The `n` bytes of title memory at `a`, on their way to the card: a few into
+/// this thread's buffer, more of them straight there.
+#[inline]
+fn put(start: usize, stop: usize, mapped_base: usize, a: usize, n: usize) {
+    if n >= COALESCE_MAX || !try_coalesce_rebar(start, stop, mapped_base, a, n) {
+        direct_write_rebar(start, mapped_base, a, n);
+    }
 }
 
 #[inline]
@@ -760,11 +791,7 @@ pub(super) fn written(start: usize, stop: usize, from: usize, to: usize, event: 
         let skip = own.unwrap_or(&[]);
         for_each_outside(from, to, skip, |a, b| {
             let n = b - a;
-            if n < COALESCE_MAX && try_coalesce_rebar(start, stop, mapped_base, a, n) {
-                // Buffered in this thread's 16 KiB WB coalesce ring.
-            } else {
-                direct_write_rebar(start, mapped_base, a, n);
-            }
+            put(start, stop, mapped_base, a, n);
             kept += n;
             super::count(2 * event as usize, 1);
             super::count(2 * event as usize + 1, n as u64);
@@ -818,5 +845,125 @@ mod tests {
         let mut drained = Vec::new();
         buf.drain_runs(|off, bytes| drained.push((off, bytes.to_vec())));
         assert_eq!(drained, vec![(100, vec![1, 2, 3, 4, 5, 6, 7, 8]), (300, vec![9, 10])]);
+    }
+
+    /// The slots are the process's, and so one test at a time looks at them.
+    static ALONE: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn neighbouring_granules_fall_on_buckets_of_their_own() {
+        let mut taken = vec![false; BUCKETS];
+        for granule in 5000..5000 + 16 * 1024 {
+            assert!(!std::mem::replace(&mut taken[hash_granule(granule)], true), "{granule}");
+        }
+    }
+
+    #[test]
+    fn a_buffer_owns_no_more_granules_than_it_has_room_to_name() {
+        // The most a full buffer can reach: runs that each begin and end within a granule.
+        let run = COALESCE_CAP / COALESCE_MAX_RUNS;
+        assert!(COALESCE_MAX_RUNS * (run / GRANULE + 2) <= COALESCE_MAX_GRANULES);
+    }
+
+    /// Two threads whose pieces alternate in one page, as those of the title's
+    /// frame heap do, do not write out each other's buffers.
+    #[test]
+    fn threads_that_write_next_to_each_other_keep_their_buffers() {
+        // As far apart as constants lie, whatever a granule is.
+        const APART: usize = 256;
+        let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        let title: Vec<u8> = (0..8192usize).map(|i| i as u8).collect();
+        let mut card = vec![0u8; title.len()];
+        let (start, mapped) = (title.as_ptr() as usize, card.as_mut_ptr() as usize);
+        let stop = start + title.len();
+        let both = std::sync::Barrier::new(2);
+        let kept = std::thread::scope(|s| {
+            let writers = [0, 1].map(|me| {
+                let both = &both;
+                s.spawn(move || {
+                    for piece in 0..16 {
+                        both.wait();
+                        put(start, stop, mapped, start + (2 * piece + me) * APART, 64);
+                    }
+                    both.wait();
+                    COALESCE_SLOTS[my_coalesce_slot()].lock().run_count
+                })
+            });
+            writers.map(|w| w.join().expect("a writer"))
+        });
+        assert_eq!(kept, [16, 16]);
+        // Each thread wrote its own out as it ended.
+        for piece in 0..32 {
+            let at = piece * APART;
+            assert_eq!(card[at..at + 64], title[at..at + 64]);
+            assert!(card[at + 64..at + APART].iter().all(|&b| b == 0));
+        }
+    }
+
+    #[test]
+    fn the_later_of_two_threads_bytes_stay_whoever_writes_out_last() {
+        let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        let title: Vec<AtomicU8> = (0..1024).map(|_| AtomicU8::new(1)).collect();
+        let mut card = vec![0u8; title.len()];
+        let (start, mapped) = (title.as_ptr() as usize, card.as_mut_ptr() as usize);
+        let stop = start + title.len();
+        let both = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                put(start, stop, mapped, start + 200, 100); // over the end of a granule
+                both.wait();
+                both.wait();
+                flush_slot(my_coalesce_slot());
+            });
+            s.spawn(|| {
+                both.wait();
+                title.iter().for_each(|b| b.store(2, Ordering::Relaxed));
+                put(start, stop, mapped, start + 280, 100);
+                flush_slot(my_coalesce_slot());
+                both.wait();
+            });
+        });
+        assert!(card[200..280].iter().all(|&b| b == 1) && card[280..380].iter().all(|&b| b == 2));
+    }
+
+    /// Threads take turns at changing pieces of any size anywhere and announcing
+    /// them, and write out their own buffers now and then. In the end the card
+    /// has what the title has.
+    #[test]
+    fn whatever_threads_write_in_turn_the_card_ends_with_the_titles_bytes() {
+        let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        const LEN: usize = 24 * 1024;
+        let title: Vec<AtomicU8> = (0..LEN).map(|_| AtomicU8::new(0)).collect();
+        let mut card = vec![0u8; LEN];
+        let (start, mapped) = (title.as_ptr() as usize, card.as_mut_ptr() as usize);
+        let turn = Mutex::new(0x1234_5678_9abc_def1u64);
+        std::thread::scope(|s| {
+            for _ in 0..6 {
+                s.spawn(|| {
+                    for _ in 0..4000 {
+                        let mut turn = turn.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut next = || {
+                            *turn ^= *turn << 13;
+                            *turn ^= *turn >> 7;
+                            *turn ^= *turn << 17;
+                            (*turn >> 11) as usize
+                        };
+                        let most = if next() % 8 == 0 { 3000 } else { 300 };
+                        let n = 1 + next() % most;
+                        let at = next() % (LEN - n);
+                        let value = next() as u8;
+                        title[at..at + n].iter().for_each(|b| b.store(value, Ordering::Relaxed));
+                        put(start, start + LEN, mapped, start + at, n);
+                        if next() % 50 == 0 {
+                            flush_slot(my_coalesce_slot());
+                        }
+                    }
+                });
+            }
+        });
+        flush_all_coalesce();
+        let differ = title.iter().zip(&card).filter(|(t, c)| t.load(Ordering::Relaxed) != **c).count();
+        assert_eq!(differ, 0);
+        assert!(OWNER.iter().all(|o| o.load(Ordering::Relaxed) == 0), "a granule is still owned");
     }
 }

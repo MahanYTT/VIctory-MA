@@ -943,8 +943,14 @@ impl FeedTimer {
     }
 }
 
+/// Counts for [`line`], which only a build with diagnostics can log. Elsewhere
+/// it is nothing: every recording thread comes here for every piece it
+/// announces, and the shared counters went from core to core for no reader.
+#[inline]
 fn count(at: usize, n: u64) {
-    COUNTS[at].fetch_add(n, Ordering::Relaxed);
+    if cfg!(feature = "diagnostics") {
+        COUNTS[at].fetch_add(n, Ordering::Relaxed);
+    }
 }
 
 /// Upload buffers made for the feed since the start: arenas, buffers of
