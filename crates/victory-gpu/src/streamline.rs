@@ -371,7 +371,7 @@ pub fn status() -> Option<String> {
 /// Sets Streamline up for `device`: right after the host device is made,
 /// before any swap chain.
 pub(crate) fn init(device: &ID3D12Device) {
-    load_mfg_unlocker();
+    load_mfg_unlocker(None);
     load_dlss_int8();
     let found = API.get_or_init(|| load(device));
     match found {
@@ -385,13 +385,49 @@ pub(crate) fn init(device: &ID3D12Device) {
     }
 }
 
+/// Most generated frames per title frame the card's own DLSS-G gives without
+/// an unlocker: 3 (4x) on Blackwell, 1 (2x) on Ada, none before.
+fn native_dlssg_most(adapter: &str) -> u32 {
+    if crate::vendor::blackwell(adapter) {
+        3
+    } else if crate::vendor::ada(adapter) {
+        1
+    } else {
+        0
+    }
+}
+
+/// An unlocker found by `victory.exe`'s runtime discovery (not one the user
+/// named) is left out when the run asks for no more DLSS generated frames than
+/// the card gives on its own: it adds NGX/DXGI detours for nothing, and with
+/// mod loaders hooking the same present chain it was seen in a present hang on
+/// an RTX 4060 Ti asking for 2x.
+fn auto_unlocker_redundant(auto_wired: bool, native_most: u32, asked: u32) -> bool {
+    auto_wired && asked <= native_most
+}
+
 /// Loads the DLL requested by the user for the life of the process. Title
-/// startup calls this before creating an NVIDIA device. `init` also calls
-/// it before `slInit`.
-pub(crate) fn load_mfg_unlocker() {
+/// startup calls this before creating an NVIDIA device (with the adapter's
+/// name). `init` also calls it before `slInit`.
+pub(crate) fn load_mfg_unlocker(adapter: Option<&str>) {
     static LOAD: std::sync::Once = std::sync::Once::new();
     LOAD.call_once(|| {
         let Some(path) = std::env::var_os("VICTORY_MFG_UNLOCKER").filter(|p| !p.is_empty()) else { return };
+        let auto_wired = std::env::var("VICTORY_MFG_UNLOCKER_AUTO").is_ok_and(|v| v.trim() == "1");
+        if let Some(name) = adapter {
+            let native = native_dlssg_most(name);
+            let asked = crate::dlssfg::asked_dlss_generated();
+            if auto_unlocker_redundant(auto_wired, native, asked) {
+                tracing::info!(
+                    adapter = name.trim_end_matches('\0'),
+                    asked_generated = asked,
+                    native_most = native,
+                    "MFG Unlocker: found but not loaded; this card's own DLSS frame generation covers what is asked \
+                     (set VICTORY_MFG_UNLOCKER to the DLL to force it)"
+                );
+                return;
+            }
+        }
         if dlss_int8_wanted() && dlss_int8_fg() {
             tracing::info!(
                 "MFG Unlocker: not loaded; DLSS INT8 provides frame generation (the two crash together; VICTORY_DLSS_INT8_FG)"
@@ -1493,6 +1529,23 @@ mod tests {
         assert!(super::unlocker_multiplier(true, None));
         assert!(super::unlocker_multiplier(true, Some("0")));
         assert!(!super::unlocker_multiplier(true, Some(" 1 ")));
+    }
+
+    #[test]
+    fn discovered_unlocker_is_skipped_only_where_native_dlssg_covers_the_ask() {
+        use super::{auto_unlocker_redundant, native_dlssg_most};
+        assert_eq!(native_dlssg_most("NVIDIA GeForce RTX 4060 Ti"), 1);
+        assert_eq!(native_dlssg_most("NVIDIA GeForce RTX 5070 Ti"), 3);
+        assert_eq!(native_dlssg_most("NVIDIA GeForce RTX 3080"), 0);
+        // RTX 40 at 2x, RTX 50 at up to 4x, or FG off: the card does it alone.
+        assert!(auto_unlocker_redundant(true, 1, 1));
+        assert!(auto_unlocker_redundant(true, 3, 3));
+        assert!(auto_unlocker_redundant(true, 0, 0));
+        // MFG beyond the card's own, or RTX 20/30 frame generation, keeps it.
+        assert!(!auto_unlocker_redundant(true, 1, 2));
+        assert!(!auto_unlocker_redundant(true, 0, 1));
+        // A DLL the user named is always loaded.
+        assert!(!auto_unlocker_redundant(false, 3, 1));
     }
 
     #[test]

@@ -276,6 +276,12 @@ pub fn ask_generator(which: Option<u32>) {
     );
 }
 
+/// Generated frames per title frame asked for at startup when the generator is
+/// DLSS (`frame_generator` unset or `dlss`), else `0`.
+pub(crate) fn asked_dlss_generated() -> u32 {
+    if matches!(ASKED_GENERATOR.load(Relaxed), 0 | 1) { ASKED.load(Relaxed) } else { 0 }
+}
+
 /// Multiplier (`2..=4`) requested via `settings.ini` when `frame_generator = xess`
 /// (`3`) and `frame_generation` is non-zero (`1..=3` generated frames), else `0`.
 pub(crate) fn asked_xess_multiplier() -> u32 {

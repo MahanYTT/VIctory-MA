@@ -208,7 +208,12 @@ pub fn auto_wire_runtime_paths(title_dir: &Path) {
         && let Some(dll) = find_single_dll(&mfg_candidates)
     {
         // SAFETY: runs single-threaded at startup before title or GPU worker threads spawn.
-        unsafe { std::env::set_var("VICTORY_MFG_UNLOCKER", &dll) };
+        unsafe {
+            std::env::set_var("VICTORY_MFG_UNLOCKER", &dll);
+            // Marks it as discovered, not named by the user, so the GPU layer may
+            // leave it out where the card's own DLSS-G covers what is asked.
+            std::env::set_var("VICTORY_MFG_UNLOCKER_AUTO", "1");
+        }
     }
 }
 

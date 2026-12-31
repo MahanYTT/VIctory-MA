@@ -205,6 +205,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "VICTORY_DISCORD_RPC",
     "VICTORY_DISCORD_APP_ID",
     "VICTORY_DISCORD_BUTTONS",
+    "VICTORY_MFG_UNLOCKER_AUTO",
     // Store entitlements, the DirectStorage cap and queue/thread layout.
     "VICTORY_OWNED",
     "VICTORY_DSTORAGE_CACHE_GB",

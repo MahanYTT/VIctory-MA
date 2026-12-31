@@ -412,7 +412,7 @@ fn glass_override(value: Result<String, std::env::VarError>) -> (Option<bool>, &
     }
 }
 
-fn ada(name: &str) -> bool {
+pub(crate) fn ada(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
     let mut words = name.split_ascii_whitespace();
     words.clone().any(|word| word == "ADA")
@@ -426,7 +426,7 @@ fn ada(name: &str) -> bool {
             }))
 }
 
-fn blackwell(name: &str) -> bool {
+pub(crate) fn blackwell(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
     let mut words = name.split_ascii_whitespace();
     words.clone().any(|word| word == "BLACKWELL")

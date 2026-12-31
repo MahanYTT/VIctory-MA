@@ -2843,7 +2843,11 @@ fn checked_device(
         static PREPARE: std::sync::Once = std::sync::Once::new();
         PREPARE.call_once(|| {
             if usage == HostUse::Gameplay {
-                crate::streamline::load_mfg_unlocker();
+                // SAFETY: a live DXGI adapter.
+                let name = unsafe { adapter.GetDesc1() }
+                    .ok()
+                    .map(|desc| String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_owned());
+                crate::streamline::load_mfg_unlocker(name.as_deref());
                 crate::streamline::load_dlss_int8();
             }
             #[cfg(feature = "aftermath")]
