@@ -914,6 +914,24 @@ const LOCAL_WAVE_BODY: &[(u64, usize, usize)] = include!("by_hash/local_wave_bod
 const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
 const SUBMERGED_VOLUME_COLUMNS: u64 = 0x926c_46ba_b3b8_6bd6;
 
+/// Programs behind the traced reflections that took the colour of a ray nobody traced this
+/// frame. Each reads a texel's ray and then, at the same texel, its colour. A ray of all ones
+/// is none, and bit 29 ([`NOT_TRACED`]) marks one that the frame's ray budget left out: nobody
+/// wrote its colour, which is still an earlier frame's, or what else lay in that memory. That
+/// showed as stale specks and smears in mirrors, puddles and glass as the camera moved.
+/// Everywhere else these programs ask for the bit; at the one compare named here each asks for
+/// all ones alone. There such a ray now counts as none, and the program goes its own way for a
+/// texel without a ray. (Which programs and where: from a GPL-3.0-or-later port.)
+const UNTRACED_RAYS: &[(u64, usize)] = include!("by_hash/untraced_rays.rs");
+
+/// The mark of a ray that was not traced this frame. (All ones, no ray at all, has it too.)
+pub(super) const NOT_TRACED: u32 = 1 << 29;
+
+fn untraced_rays_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_UNTRACED_RAYS").ok().as_deref().map(str::trim) != Some("0"))
+}
+
 fn cube_arrays_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_CUBE_ARRAYS").ok().as_deref().map(str::trim) != Some("0"))
@@ -960,6 +978,8 @@ pub(super) struct Lowering {
     pub submerged_volume_columns: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
+    /// [`UNTRACED_RAYS`].
+    pub untraced_ray: Option<usize>,
 }
 
 /// The lowering details of the program in `c`.
@@ -986,6 +1006,7 @@ fn lowering_of(h: u64) -> Lowering {
         rounded_points: ROUNDED_POINT_SAMPLES.contains(&h) && rounded_point_samples_on(),
         submerged_volume_columns: h == SUBMERGED_VOLUME_COLUMNS && submerged_volume_columns_on(),
         uint_buffer: classifier_flags(h, classifier_uint()),
+        untraced_ray: UNTRACED_RAYS.iter().find(|e| e.0 == h && untraced_rays_on()).map(|e| e.1),
     }
 }
 
@@ -1044,6 +1065,7 @@ thread_local! {
             rounded_points: false,
             submerged_volume_columns: false,
             uint_buffer: None,
+            untraced_ray: None,
         }) };
 }
 
@@ -1268,7 +1290,7 @@ fn rules_for_in(container: &[u8], sound_legacy_muls: &[u64]) -> [u8; 32] {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
             bounded_scalar_reads, cube_array_sample, local_wave_body, rounded_points,
-            submerged_volume_columns, uint_buffer,
+            submerged_volume_columns, uint_buffer, untraced_ray,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -1307,6 +1329,10 @@ fn rules_for_in(container: &[u8], sound_legacy_muls: &[u64]) -> [u8; 32] {
         }
         if submerged_volume_columns {
             f.u64(16);
+        }
+        if let Some(offset) = untraced_ray {
+            f.u64(23);
+            f.usize(offset);
         }
         any = true;
     }

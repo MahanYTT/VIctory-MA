@@ -1782,5 +1782,37 @@ const SUN_CULL: (&[u32], &[u32]) = include!("sun_cull.rs");
         every_host: true,
         words: SUN_CULL.1,
     },
+    // The overhead cables' shadows in the sun (b12378ffe9f04728, 3387be8088dd650d,
+    // 29eeed3da617c470: MSNC_VS_Cable_Cascade and two builds of MSTS_VS_PNTri_Cascade).
+    //
+    // They draw the cables into the sun's shadow maps and hold a cable's radius to 2 cm at
+    // most (`v_min_f32 radius, 0.02, radius`), which the programs that draw the cable itself
+    // do not. Past the first cascade that is thinner than a texel of the map, so the shadow
+    // on the road came out in dashes and was gone a little farther away. Held to 3 cm at
+    // least it stays a line. (From a GPL-3.0-or-later port.)
+    Code {
+        len: 1856,
+        fnv: 0xb123_78ff_e9f0_4728,
+        from: 0x460,
+        to: 0x468,
+        every_host: true,
+        words: &[0x200A_0AFF, 0x3CF5_C28F], // v_max_f32 v5, 0.03, v5
+    },
+    Code {
+        len: 3648,
+        fnv: 0x3387_be80_88dd_650d,
+        from: 0x464,
+        to: 0x46c,
+        every_host: true,
+        words: &[0x201E_08FF, 0x3CF5_C28F], // v_max_f32 v15, 0.03, v4
+    },
+    Code {
+        len: 3648,
+        fnv: 0x29ee_ed3d_a617_c470,
+        from: 0x464,
+        to: 0x46c,
+        every_host: true,
+        words: &[0x201E_08FF, 0x3CF5_C28F], // v_max_f32 v15, 0.03, v4
+    },
 ]
 }
