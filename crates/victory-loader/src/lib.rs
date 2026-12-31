@@ -26,6 +26,8 @@ mod console_insn;
 mod counter_polls;
 mod crash;
 mod parachute_guard;
+mod script_reads;
+mod title_faults;
 mod detour;
 pub mod ps5_rumble;
 pub mod vehicle_notch;
@@ -49,6 +51,7 @@ pub use crash::{
     PsoStage, with_pso_context,
 };
 pub use parachute_guard::enable_parachute_guard;
+pub use title_faults::{TitleFaults, enable_title_faults, title_fault_news};
 pub use after::call_after;
 pub use detour::{DetourError, call_site, call_stub, detour, jump_stub, near_data, patch, replace};
 pub use prepare::{PrepareError, PreparedImage, prepare, prepare_owned};

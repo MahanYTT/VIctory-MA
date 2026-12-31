@@ -36,6 +36,8 @@ mod shader;
 mod spin_fixes;
 mod stability;
 mod subrender;
+mod title_fast;
+mod title_limits;
 mod title_opt;
 mod translate;
 mod tupdate;

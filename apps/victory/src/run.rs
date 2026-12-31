@@ -22,6 +22,32 @@ fn start_pgo_flusher() {
     });
 }
 
+/// Turns the guard of the title's known faults on (`victory_loader`,
+/// `title_faults`), and has a thread say in the log what it answered: the
+/// exception handler itself only counts.
+fn title_faults(hash: &str, base: usize) {
+    if !crate::patch_util::env_enabled_by_default("VICTORY_TITLE_FAULTS") {
+        tracing::info!("title faults: guard off (VICTORY_TITLE_FAULTS=0)");
+        return;
+    }
+    let skip = std::env::var("VICTORY_TITLE_FAULTS_SKIP").unwrap_or_default();
+    let Some(found) = victory_loader::enable_title_faults(hash, base, &skip) else {
+        return;
+    };
+    tracing::info!(places = found.live, left_alone = ?found.changed, "title faults: guard on");
+    let told = std::thread::Builder::new().name("victory-title-faults".into()).spawn(|| {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            if let Some(news) = victory_loader::title_fault_news() {
+                tracing::warn!("title faults: the title went on: {news}");
+            }
+        }
+    });
+    if let Err(e) = told {
+        tracing::warn!(error = %e, "title faults: answered without a word in the log");
+    }
+}
+
 pub fn run(
     exe: &Path,
     unimplemented: Unimplemented,
@@ -381,9 +407,14 @@ pub fn run(
         crate::first_person_suite::install(&hash, image.base(), image_size);
         crate::occlusion_recomp::install(&hash, image.base(), image_size);
         crate::hooks::console_preset(&hash, image.base(), image_size);
+        crate::title_fast::install(&hash, image.base(), image_size);
+        crate::title_limits::install(&hash, image.base(), image_size);
         crate::hooks::hold_watchdog(&hash, image.base(), image_size);
     }
     crate::title_opt::install(&hash, image.base(), image.info());
+    // After everything of ours that patches the title: a place one of them
+    // changed is left alone.
+    title_faults(&hash, image.base());
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
