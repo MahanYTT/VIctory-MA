@@ -409,6 +409,9 @@ pub fn run(
         crate::hooks::console_preset(&hash, image.base(), image_size);
         crate::title_fast::install(&hash, image.base(), image_size);
         crate::title_limits::install(&hash, image.base(), image_size);
+        crate::list_room::install(&hash, image.base(), image_size);
+        crate::drawn_beside::install(&hash, image.base(), image_size);
+        crate::wheel_contacts::install(&hash, image.base(), image_size);
         crate::water_pace::install(&hash, image.base(), image_size);
         crate::hooks::hold_watchdog(&hash, image.base(), image_size);
     }

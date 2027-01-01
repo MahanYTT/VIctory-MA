@@ -204,7 +204,12 @@ const fn slot(at: usize, field: u64, code: &'static [Code]) -> Place {
     }
 }
 
-static PLACES: [Place; 21] = [
+/// A read of the way into a road junction where the lookup answer is not tested.
+const fn junction(at: usize, then: usize, code: &'static [Code], what: &'static str) -> Place {
+    Place { name: "junction", at, fault: read(Reg::Rax, 0x8c), answer: Answer::At(then, None), code, what }
+}
+
+static PLACES: [Place; 26] = [
     // Three tables are asked for a streamed object, and only the first two
     // answers are tested. 255 is the kind the caller's own table answers
     // "none" for. Met at the end of loading, on some PCs at every start.
@@ -364,6 +369,43 @@ static PLACES: [Place; 21] = [
     items(0x96_79b9, 0x1c, &[(0x96_79b4, 8, 0xc417_521b_5b17_0f23)]),
     items(0x96_7af3, 0x10, &[(0x96_7aee, 12, 0xc4ae_8afa_a933_2d19)]),
     items(0x96_7c4e, 0x10, &[(0x96_7c49, 12, 0x42f9_3310_7095_5756)]),
+    // A walk over an object's parts checks the part for one question, then
+    // reads what it belongs to unchecked. Seen right after a teleport; skip
+    // to the next part as when it belongs to nothing.
+    Place {
+        name: "gone",
+        at: 0xf4_e711,
+        fault: read(Reg::Rax, 0x58),
+        answer: Answer::At(0xf4_e887, None),
+        code: &[(0xf4_e711, 8, 0xed7c_f1b1_2704_8753), (0xf4_e887, 11, 0x807d_ae4b_6e30_63a6)],
+        what: "a part of an object was gone as the title walked through them: skipped",
+    },
+    // Distance and ETA to a vehicle's destination junction read the looked-up
+    // way-in without checking if the junction unloaded (e.g. after teleport).
+    junction(
+        0x4f4_a401,
+        0x4f4_a419,
+        &[(0x4f4_a401, 16, 0x0fec_5f5a_da79_d18a), (0x4f4_a419, 5, 0xa239_e021_3023_331d)],
+        "a vehicle's junction was gone while computing arrival time: no time",
+    ),
+    junction(
+        0x4f4_a598,
+        0x4f4_a4a3,
+        &[(0x4f4_a598, 12, 0xc41b_99a6_58ec_c1b7), (0x4f4_a4a3, 4, 0x2b8f_63ee_33d5_a5df)],
+        "a vehicle's junction was gone while computing way in: unknown",
+    ),
+    junction(
+        0x4f4_a5bb,
+        0x4f4_a4a3,
+        &[(0x4f4_a5bb, 12, 0x5d44_8fa0_1ea9_3b65), (0x4f4_a4a3, 4, 0x2b8f_63ee_33d5_a5df)],
+        "a vehicle's junction was gone while computing time to it: unknown",
+    ),
+    junction(
+        0x4f4_a603,
+        0x4f4_a742,
+        &[(0x4f4_a603, 12, 0xe3f7_308d_f2a9_cc09), (0x4f4_a742, 7, 0x5236_6b1c_4c91_b3f1)],
+        "a vehicle's junction was gone as it set out: treated as no way in",
+    ),
 ];
 
 /// The name of [`crate::script_reads`] among those that can be left alone.

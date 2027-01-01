@@ -15,11 +15,13 @@ mod census;
 mod constant_heap;
 mod copyback;
 mod discord_rpc;
+mod drawn_beside;
 mod first_person_fov;
 mod first_person_suite;
 mod heap_events;
 mod hooks;
 mod inspect;
+mod list_room;
 mod mips;
 mod mods;
 mod native_bundle;
@@ -45,6 +47,7 @@ mod vise;
 mod visual_fixes;
 mod water_pace;
 mod weather;
+mod wheel_contacts;
 
 use std::path::PathBuf;
 
