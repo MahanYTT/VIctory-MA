@@ -374,9 +374,9 @@ enum Command {
     GetD3d12,
     /// Download MFG Unlocker into `%LOCALAPPDATA%\victory\mfg-unlocker`.
     GetMfg,
-    /// Download and verify VISE v1.2.2 into `%LOCALAPPDATA%\victory\vise`.
+    /// Download and verify VISE v1.2.6 into `%LOCALAPPDATA%\victory\vise`.
     GetVise,
-    /// Manage the integrated VISE v1.2.2 script extender (status, plugins, Luau scripts, enable/disable).
+    /// Manage the integrated VISE v1.2.6 script extender (status, plugins, Luau scripts, enable/disable).
     Vise {
         #[command(subcommand)]
         action: vise::ViseAction,

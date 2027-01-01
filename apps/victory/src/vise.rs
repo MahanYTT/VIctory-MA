@@ -1,8 +1,8 @@
-//! Native VISE (v1.2.2) runtime integration: discovery, lifecycle hosting,
+//! Native VISE (v1.2.6) runtime integration: discovery, lifecycle hosting,
 //! input-capture bridging, and CLI management (`victory vise ...` / `victory get-vise`).
 //!
 //! VISE binaries are never bundled in the repository; `victory get-vise` (and
-//! `victory play` when auto-fetch is enabled) downloads the pinned v1.2.2 bundle
+//! `victory play` when auto-fetch is enabled) downloads the pinned v1.2.6 bundle
 //! from GitHub, verifies every SHA-256 digest, and installs it under
 //! `%LOCALAPPDATA%\victory\vise` (or `$VICTORY_HOME\vise`).
 //!
@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-pub const PINNED_VERSION: &str = "1.2.2";
+pub const PINNED_VERSION: &str = "1.2.6";
 
 const DISABLED_MARKER: &str = ".victory-vise-disabled";
 
@@ -164,7 +164,7 @@ pub fn is_disabled_on_disk(dir: &Path) -> bool {
     has_off && !has_on
 }
 
-/// Ensures VISE v1.2.2 is installed under `%LOCALAPPDATA%\victory\vise` when
+/// Ensures VISE v1.2.6 is installed under `%LOCALAPPDATA%\victory\vise` when
 /// launching via `victory play` (skipped if disabled, already installed elsewhere,
 /// or auto-fetch is turned off). Download failures are logged as warnings and never
 /// prevent the game from launching.
@@ -641,7 +641,7 @@ pub fn start_for_title(_title_dir: &Path, _image_base: usize, _image_size: usize
 pub enum ViseAction {
     /// Show VISE installation status, version, plugins, and Luau scripts.
     Status,
-    /// Download and install (or upgrade to) VISE v1.2.2.
+    /// Download and install (or upgrade to) VISE v1.2.6.
     Install {
         /// Optional target directory (defaults to `%LOCALAPPDATA%\victory\vise`).
         #[arg(long, value_name = "DIR")]
@@ -916,11 +916,11 @@ mod tests {
     fn parses_bundle_manifest_version() {
         let json = r#"{
   "schema": "vise.bundle_manifest.v1",
-  "version": "1.2.2",
+  "version": "1.2.6",
   "platform": "windows-x64",
   "features": ["packages", "byte_ranges", "addon_by_key", "needs", "table_merge"]
 }"#;
-        assert_eq!(parse_bundle_version(json).as_deref(), Some("1.2.2"));
+        assert_eq!(parse_bundle_version(json).as_deref(), Some("1.2.6"));
         assert_eq!(parse_bundle_version("{}"), None);
     }
 

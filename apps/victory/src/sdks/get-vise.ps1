@@ -1,8 +1,8 @@
-# Fetches VISE v1.2.2 (github.com/letilav0/VISE, MIT-licensed script extender, Luau runtime,
-# ViceHook 0.34.0 compatibility layer, runtime VFS, texture replacer, and in-game trainer menu; ~19.5 MB) into
+# Fetches VISE v1.2.6 (github.com/letilav0/VISE, MIT-licensed script extender, Luau runtime,
+# ViceHook 0.34.0 compatibility layer, runtime VFS, texture replacer, and in-game trainer menu; ~20 MB) into
 # %LOCALAPPDATA%\victory\vise (or $env:VICTORY_HOME\vise, or the folder -To names).
 # The ZIP archive and its core runtime binaries are verified against the exact SHA-256 digests
-# published with VISE v1.2.2 (SHA256SUMS.txt). User configuration files (vise.ini,
+# published with VISE v1.2.6 (SHA256SUMS.txt). User configuration files (vise.ini,
 # plugins\vise-menu-settings.json, plugins\vise-mnk.ini, plugins\vise-vfs.ini), user mods\
 # assets, custom scripts\, and disabled plugin/script states are preserved across upgrades.
 param(
@@ -21,22 +21,23 @@ $dir = if ($To) {
     Join-Path $env:LOCALAPPDATA 'victory\vise'
 }
 
-$version = '1.2.2'
+$version = '1.2.6'
 $prefix = "VISE-Runner-Bundle-$version-windows-x64/"
-$packageHash = '06F92C6684E45F3EB51930889DB33A2E8033FBECB0DD18BD5C2AB4086C249CDD'
-$coreHash    = 'A6651556D28A47E885C646D39A0126F80BF26DF468030CBD034B14EC56A455A9'
+$packageHash = 'C375EF5C80E5476807806F024A486E712086D36AF450512FFC001B3A68D5CA62'
+$coreHash    = '23E03D545D035F12FCA1C4FB7EBE0189FDE93EC9ABDC05D090D768D27DA47471'
 $url = "https://github.com/letilav0/VISE/releases/download/v$version/VISE-Runner-Bundle-$version-windows-x64.zip"
 
 $pinnedHashes = @{
     'vise_core.dll'             = $coreHash
-    'ViceHook.dll'              = '2A006C2FB1532A7D496FD7C6753493864BA6A39E03C024C3022D40CC6000497A'
-    'xinput1_4.dll'             = 'F8A26120AE1C9B181015F38B3100DB9C3CAEF97576C24A3360761A4E44A3A9E6'
-    'vise-bundle.json'          = '0E29491DDE216DE04F5FA871E2A29C51F6054FA0BDCC54BCB7C7ABEE3E29DF81'
-    'plugins/vise-luau.asi'     = 'EF5F02FE979E9C710A0E7053BAEA1F783DFBF9B8A508637EA6A77AC6A59354C3'
-    'plugins/vise-menu.asi'     = '86F99490B0FBA2D9E6A101AB8466478AA1923494486E96DD6968B8D673CE7109'
-    'plugins/vise-mnk.asi'      = 'D15C9A01DFE212B16E0E11CC2F842B8C5348DC85A4128FDF856C3943BD8543C9'
-    'plugins/vise-textures.asi' = 'A9AE49E05D2FB6021BADFAB1DD6D779444023D4B58D41BB3CAA7931F04CE5F08'
-    'plugins/vise-vfs.asi'      = 'D143925CC244FE4201F402201348C50FF61C713034AF8B404C506ADB28B62A9F'
+    'ViceHook.dll'              = '9601410066BD8BFD4F40D069972FFA2706D121235BD91A5B8E9824D48D17FE3B'
+    'xinput1_4.dll'             = '65EBDC7931C4EFF836ED067900D8BCB9CC9C8FDA685F62106C89F6823CB4470C'
+    'vise-bundle.json'          = 'DB64E8624B0E9AC6607F79337BB99EACD91A9C0FB9898A75F813746AEF00A813'
+    'plugins/vise_table_merge.dll' = '7274B42A1C2F692C7F4AE519CB3F3094AD1D4666195B778273CE3777BC7410D3'
+    'plugins/vise-luau.asi'     = '97BD4FF2A135A669027AC0A16FE5317CE6F3E572BB0346722080C98D23222D42'
+    'plugins/vise-menu.asi'     = '7BA441F9F10879B9DA9C702BF73E5FA2F5FFED47BAB8261D73AC2FF09027BD2C'
+    'plugins/vise-mnk.asi'      = 'D88FA876CBA1F2313448100560003636D94DE8EC6435C196BB143E84799AD22C'
+    'plugins/vise-textures.asi' = '68B1E7C4D46B7D737A66D5D0320923E1D3D1A5C10A405F0D98232CFC9A879DBE'
+    'plugins/vise-vfs.asi'      = '610A24D869B7E11DA7FDEAC76E85E3957B78158D233080419552BC1B1677C6EE'
 }
 
 $coreTarget = Join-Path $dir 'vise_core.dll'
@@ -49,7 +50,7 @@ if ((Test-Path -LiteralPath $coreTarget) -and
     exit 0
 }
 
-Write-Host "VISE v$version (MIT-licensed script extender & mod framework), from github.com/letilav0/VISE (~19.5 MB):"
+Write-Host "VISE v$version (MIT-licensed script extender & mod framework), from github.com/letilav0/VISE (~20 MB):"
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
 $part = Join-Path $dir "VISE-Runner-Bundle-$version-windows-x64.zip.part"
 $stage = Join-Path $dir ".stage-vise-$version-$PID"
